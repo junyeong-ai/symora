@@ -17,6 +17,7 @@ use crate::cli::response::{
     CallHierarchyOutput, INDEXING_DEGRADED, LocationOutput, NOT_CALLABLE, REFERENCES_DERIVED,
     ReferenceCount, Section, share,
 };
+use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
 use crate::cli::{FileSymbols, SymbolBackend, declarations_of, declared_in, names_one};
 use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
@@ -975,6 +976,8 @@ struct Measured {
     derive_from: Option<Vec<Location>>,
     /// Where it runs, for a constructor run by calling its type.
     constructions: Option<Constructions>,
+    /// What its count, or its callers, leave out.
+    uncounted: Option<Uncounted>,
     /// What left the row without its count, where a hint names it.
     refs_failure: Option<RowFailure>,
     /// What left the row without its callers, apart from a count it lacks.
@@ -1026,6 +1029,8 @@ async fn analyze_hunks(
         ));
     }
     let answers = &answers;
+    let supertypes = Supertypes::new(app.lsp.as_ref(), app.output.root());
+    let supertypes = &supertypes;
     let mut measured: Vec<Measured> = futures::stream::iter(rows)
         .map(|row| async move {
             match row {
@@ -1034,6 +1039,7 @@ async fn analyze_hunks(
                     named: Vec::new(),
                     derive_from: None,
                     constructions: None,
+                    uncounted: None,
                     refs_failure: None,
                     callers_failure: None,
                 },
@@ -1045,6 +1051,7 @@ async fn analyze_hunks(
                 } => {
                     analyze_symbol_impact(
                         app,
+                        supertypes,
                         &answers[answer],
                         &file,
                         &symbol,
@@ -1125,6 +1132,11 @@ async fn analyze_hunks(
             }
         }
     }
+    let uncounted: Vec<Uncounted> = measured
+        .iter_mut()
+        .filter_map(|row| row.uncounted.take())
+        .collect();
+    hints.extend(supertypes.hints(&uncounted));
     let failed = |failure: fn(&Measured) -> Option<&RowFailure>| {
         measured
             .iter()
@@ -1382,6 +1394,7 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
 /// callers asked at that same position.
 async fn analyze_symbol_impact(
     app: &App,
+    supertypes: &Supertypes<'_>,
     answer: &FileSymbols,
     file: &Path,
     sym: &Symbol,
@@ -1396,6 +1409,14 @@ async fn analyze_symbol_impact(
 
     let constructions = match &outcome {
         Ok(Some(analysis)) => analysis.constructions().cloned(),
+        _ => None,
+    };
+    let given = match callers {
+        Some(CallerSource::CallHierarchy) => Given::ReferencesAndCallers,
+        _ => Given::References,
+    };
+    let uncounted = match &outcome {
+        Ok(Some(analysis)) => supertypes.uncounted_of(analysis, given).await,
         _ => None,
     };
     let sites = constructions
@@ -1475,6 +1496,7 @@ async fn analyze_symbol_impact(
         named,
         derive_from,
         constructions,
+        uncounted,
         refs_failure,
         callers_failure,
     }

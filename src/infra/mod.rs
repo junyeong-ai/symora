@@ -53,6 +53,35 @@ pub fn hides_text(error: &std::io::Error) -> bool {
     hides_content(error) && error.kind() != std::io::ErrorKind::InvalidData
 }
 
+/// What `work` returns for each share of `items`: a thread to a core, up to
+/// eight, each given a share of its own.
+pub fn in_shares<T: Sync, R: Send>(
+    items: &[T],
+    work: impl Fn(&mut dyn Iterator<Item = &T>) -> R + Sync,
+) -> Vec<R> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(8)
+        .min(items.len())
+        .max(1);
+    std::thread::scope(|scope| {
+        let work = &work;
+        let handles: Vec<_> = (0..workers)
+            .map(|worker| {
+                scope.spawn(move || work(&mut items.iter().skip(worker).step_by(workers)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| {
+                handle
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

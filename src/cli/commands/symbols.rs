@@ -9,6 +9,7 @@ use crate::app::App;
 use crate::cli::commands::common::parse_symbol_kind;
 use crate::cli::response::disclosure::{Cap, CoverageReason, LowerBound, RowFailure, with_cap};
 use crate::cli::response::{ReferenceCount, Section, SymbolOutput, SymbolSource};
+use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::shell_arg;
 use crate::cli::{FileSymbols, OutputContext, OutputError, resolve_project_file};
 use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
@@ -136,9 +137,14 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
 
             let total = declarations.len();
             let listed = &declarations[..total.min(limit)];
-            let counts = match args.refs {
-                true => Some(count_references(app, &abs_path, &answer, listed).await),
-                false => None,
+            let supertypes = Supertypes::new(app.lsp.as_ref(), ctx.root());
+            let (counts, uncounted) = match args.refs {
+                true => {
+                    let (counts, uncounted) =
+                        count_references(app, &supertypes, &abs_path, &answer, listed).await;
+                    (Some(counts), uncounted)
+                }
+                false => (None, Vec::new()),
             };
             // Every row is of this one file, so of this one member.
             let member = counts
@@ -162,6 +168,7 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
 
             let mut hints: Vec<String> = member.into_iter().map(|q| q.hint).collect();
             hints.extend(unreferenced_hint(&items));
+            hints.extend(supertypes.hints(&uncounted));
             if let Some(counts) = &counts {
                 hints.extend(uncounted_hints(listed, counts, ctx));
             }
@@ -220,26 +227,34 @@ fn countable<'a>(symbols: &'a [Symbol], out: &mut Vec<&'a Symbol>) {
 
 /// Each listed declaration's references, asked where the language server
 /// reads that declaration ([`FileSymbols::served_as`]): a count taken at a
-/// position it reads as another declaration would be that declaration's.
+/// position it reads as another declaration would be that declaration's. With
+/// them, what each count leaves out ([`Supertypes`]).
 async fn count_references(
     app: &App,
+    supertypes: &Supertypes<'_>,
     file: &Path,
     answer: &FileSymbols,
     listed: &[Symbol],
-) -> ReferenceCounts {
+) -> (ReferenceCounts, Vec<Uncounted>) {
     let mut targets = Vec::new();
     countable(listed, &mut targets);
-    futures::stream::iter(targets.into_iter().cloned())
+    let (counts, uncounted): (_, Vec<_>) = futures::stream::iter(targets.into_iter().cloned())
         .map(|symbol: Symbol| async move {
             let key = (symbol.location.line, symbol.location.column);
             let outcome = answer
                 .references_of(app.lsp.as_ref(), file, &symbol, app.root())
                 .await;
-            (key, ReferenceCount::of(&outcome, app.test_scope()))
+            let uncounted = match &outcome {
+                Ok(Some(analysis)) => supertypes.uncounted_of(analysis, Given::References).await,
+                _ => None,
+            };
+            let count = ReferenceCount::of(&outcome, app.test_scope());
+            ((key, count), uncounted)
         })
         .buffered(REFERENCE_COUNT_CONCURRENCY)
-        .collect()
-        .await
+        .unzip()
+        .await;
+    (counts, uncounted.into_iter().flatten().collect())
 }
 
 /// What left each listed declaration without a count, where that is a

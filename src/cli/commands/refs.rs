@@ -7,6 +7,7 @@ use crate::cli::analysis::LocationAnalysis;
 use crate::cli::python_members::{Qualifier, qualifier};
 use crate::cli::response::disclosure::{Cap, with_cap};
 use crate::cli::response::{LocationOutput, RefsOutput, Section, TargetOutput};
+use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::symbol_discovery::is_single_file_concentration;
 use crate::cli::utils::{read_line_at, read_lines_around, shell_arg};
 use crate::models::lsp::FindSymbolsOptions;
@@ -115,6 +116,11 @@ pub async fn execute(args: RefsArgs, app: &App) -> Result<()> {
                 ));
             }
             hints.extend(analysis.member_reach_hint());
+            hints.extend(
+                Supertypes::new(app.lsp.as_ref(), root)
+                    .hints_of(&analysis, Given::References)
+                    .await,
+            );
             hints.extend(analysis.anchor().inbound_hints(root, "references"));
             ctx.print_success(RefsOutput {
                 target,

@@ -12,6 +12,7 @@ use crate::cli::response::{
     BodyOmission, CallHierarchyOutput, LocationOutput, PositionOutput, RefOutput, Section,
     TargetOutput, TestOutput, TypeInfoOutput,
 };
+use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::{find_named_at_position, find_symbol_at_position, shell_arg};
 use crate::cli::{LocationArg, OutputError};
 
@@ -274,6 +275,9 @@ async fn fetch_context(
         apply_section_bodies(lsp, root, remaining, callees.as_mut(), types.as_mut()).await;
     }
 
+    let uncounted = Supertypes::new(lsp, root)
+        .hints_of(&analysis, Given::ReferencesAndCallers)
+        .await;
     ContextOutput {
         target,
         coverage_gaps: Vec::new(),
@@ -281,6 +285,7 @@ async fn fetch_context(
         hints: analysis
             .member_reach_hint()
             .into_iter()
+            .chain(uncounted)
             .chain(analysis.anchor().outside_project_hint(root, "references"))
             .collect(),
         callers,

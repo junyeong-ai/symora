@@ -208,38 +208,18 @@ pub(super) fn tests_of(
     // Each worker parses with a reader of its own: one shared reader holds
     // one parser per language behind a lock, and a module most of a suite
     // imports leaves a few hundred test files to parse.
-    let workers = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(8)
-        .min(importers.len())
-        .max(1);
-    let read: Vec<(Vec<TestFileOutput>, Vec<PathBuf>)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|worker| {
-                let (importers, names, paths, target) = (&importers, &names, &paths, target);
-                scope.spawn(move || {
-                    let extractor = ImportExtractor::new();
-                    let mut items = Vec::new();
-                    let mut unread = Vec::new();
-                    for record in importers.iter().skip(worker).step_by(workers) {
-                        match names.read(record, target, &extractor, paths, max_file_bytes) {
-                            Ok(Some(evidence)) => items.push(listed(record, evidence)),
-                            Ok(None) => {}
-                            Err(path) => unread.push(path),
-                        }
-                    }
-                    (items, unread)
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .map(|handle| {
-                handle
-                    .join()
-                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-            })
-            .collect()
+    let read = crate::infra::in_shares(&importers, |share| {
+        let extractor = ImportExtractor::new();
+        let mut items = Vec::new();
+        let mut unread = Vec::new();
+        for record in share {
+            match names.read(record, target, &extractor, &paths, max_file_bytes) {
+                Ok(Some(evidence)) => items.push(listed(record, evidence)),
+                Ok(None) => {}
+                Err(path) => unread.push(path),
+            }
+        }
+        (items, unread)
     });
     for (items, unread) in read {
         found.items.extend(items);

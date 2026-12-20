@@ -14,6 +14,7 @@ use crate::cli::response::disclosure::{Cap, OutsideCallables, with_cap};
 use crate::cli::response::{
     CallHierarchyOutput, NOT_CALLABLE, REFERENCES_DERIVED, Section, TargetOutput,
 };
+use crate::cli::supertypes::{Given, Supertypes};
 use crate::error::LspError;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Location, Symbol};
@@ -96,6 +97,10 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
         true => None,
         false => Some(app.lsp.incoming_calls(&anchor.file, line, column).await),
     };
+    let given = match &hierarchy {
+        Some(Ok(_)) => Given::Callers,
+        _ => Given::DerivedCallers,
+    };
     let (mut callers, indexing, mut derived) = match hierarchy {
         Some(Ok(calls)) => (calls.data, calls.indexing, false),
         // A transient error surfaces as an error, never as a silently
@@ -170,6 +175,11 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
             None => constructions.sites = None,
         }
         hints.push(constructions.hint(&symbol.name));
+    }
+    if let Some(symbol) = &anchor.symbol {
+        let supertypes = Supertypes::new(app.lsp.as_ref(), ctx.root());
+        let row = supertypes.uncounted(&anchor.file, symbol, given).await;
+        hints.extend(supertypes.hints(&[row]));
     }
     hints.extend(outside.hint());
     hints.extend(anchor.inbound_hints(ctx.root(), "callers"));

@@ -45,8 +45,9 @@ pub struct BlastRadius {
     /// Present only when the anchor is dynamically dispatched (a
     /// trait/interface method, or the interface itself). The call-hierarchy
     /// counts then exclude callers reached through implementations, so they
-    /// are a lower bound. Absence means the graph is complete for this
-    /// anchor.
+    /// are a lower bound. Absence says nothing of the other direction: calls
+    /// made through a supertype the anchor implements are named in the
+    /// response's hints ([`crate::cli::supertypes`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_dispatch: Option<DynamicDispatch>,
     pub callers_by_depth: Vec<DepthBucket>,

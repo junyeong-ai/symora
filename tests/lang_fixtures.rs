@@ -1196,6 +1196,101 @@ fn rust_analyzer_diagnostics_answer_for_each_edit() {
     assert_eq!(page["status"], "unconfirmed", "{page}");
 }
 
+/// pyright counts a use through a base class or a Protocol at that type's
+/// declaration, so an implementation's answer names the declaration and the
+/// one asked there lists the use.
+#[test]
+#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
+fn pyright_uses_through_a_supertype_are_named_where_they_are_counted() {
+    if !pyright_on_path() {
+        return;
+    }
+    let repo = repository(&[
+        (
+            "store.py",
+            "from typing import Protocol\n\n\nclass Saver(Protocol):\n    \
+             def save(self) -> bool: ...\n\n\nclass Base:\n    def ping(self) -> int:\n        \
+             return 1\n\n\nclass Store(Base):\n    def save(self) -> bool:\n        return True\n\n    \
+             def ping(self) -> int:\n        return 2\n",
+        ),
+        (
+            "use.py",
+            "from store import Base, Saver\n\n\ndef sync(target: Saver) -> bool:\n    \
+             return target.save()\n\n\ndef poke(base: Base) -> int:\n    return base.ping()\n",
+        ),
+    ]);
+    let mut session = McpSession::new(Some(repo.path()));
+    for (line, above, supertype, caller) in [
+        (14, 5, "`Saver/save` (store.py:5:9, a Protocol", "sync"),
+        (17, 9, "`Base/ping` (store.py:9:9)", "poke"),
+    ] {
+        settled(
+            &mut session,
+            "find_callers",
+            json!({"file": "store.py", "line": above}),
+            |page| page["items"][0]["name"] == caller,
+            "pyright has read the file that uses the supertype",
+        );
+        for tool in ["find_callers", "find_references"] {
+            let page = session
+                .call(tool, json!({"file": "store.py", "line": line}))
+                .remove(0);
+            assert_eq!(page["count"], 0, "{tool}: {page}");
+            assert!(
+                page["hints"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|hint| hint.as_str().unwrap().contains(supertype)),
+                "{tool}: {page}"
+            );
+        }
+    }
+}
+
+/// rust-analyzer confirms its workspace, so the zero it gives an
+/// implementation used only through its trait carries no marker: the answer
+/// names the trait's declaration, and a delete asked to verify there are no
+/// references refuses.
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused() {
+    if !rust_analyzer_on_path() {
+        return;
+    }
+    let repo = repository(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"trait_fixture\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "pub trait Saver {\n    fn save(&self) -> bool;\n}\n\npub struct Store;\n\n\
+             impl Saver for Store {\n    fn save(&self) -> bool {\n        true\n    }\n}\n\n\
+             pub fn sync(target: &dyn Saver) -> bool {\n    target.save()\n}\n",
+        ),
+    ]);
+    let mut session = McpSession::new(Some(repo.path()));
+    let at = json!({"file": "src/lib.rs", "line": 8});
+    let page = settled(
+        &mut session,
+        "find_references",
+        at.clone(),
+        |page| page.get("indexing").is_none(),
+        "rust-analyzer confirms its workspace",
+    );
+    assert_eq!(page["count"], 0, "{page}");
+    let named = |text: &Value| text.to_string().contains("`Saver/save` (src/lib.rs:2:8)");
+    assert!(named(&page["hints"]), "{page}");
+
+    let mut arguments = at;
+    arguments["expect_no_references"] = json!(true);
+    arguments["dry_run"] = json!(true);
+    let refused = session.call("delete_symbol", arguments).remove(0);
+    assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+    assert!(named(&refused["error"]["hint"]), "{refused}");
+}
+
 /// rust-analyzer sends an impl block as an object, the kind LSP gives a
 /// value; it reads as an `impl`, as the grammar reads it, named for the type
 /// it implements, so its members are `Circle/area` and `Circle[impl]` selects

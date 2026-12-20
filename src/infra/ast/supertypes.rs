@@ -1,0 +1,336 @@
+//! The supertypes a type's declaration names, and the Protocols a Python file
+//! declares, as the syntax tree reads them.
+//!
+//! Only languages whose server was checked to leave the uses made through a
+//! supertype out of an implementation's are read: Python (pyright 1.1.414)
+//! and Rust (rust-analyzer) out of references and call hierarchy, C++
+//! (clangd) out of call hierarchy alone. tsserver counts those through a
+//! supertype the declaration names, so its languages are not read; nor is any
+//! whose server was not checked.
+
+use tree_sitter::{Language as Grammar, Node, Parser, Tree};
+
+use super::LineStarts;
+use super::call_sites::{python_callee, scalar_start};
+use crate::models::symbol::Language;
+
+/// A name as it is written, with its 1-indexed line and Unicode-scalar column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WrittenName {
+    pub name: String,
+    pub line: u32,
+    pub column: u32,
+}
+
+impl WrittenName {
+    fn of(content: &str, node: Node) -> Self {
+        let (line, column) = scalar_start(content, node);
+        Self {
+            name: content[node.byte_range()].to_string(),
+            line,
+            column,
+        }
+    }
+}
+
+/// The supertypes a type's declaration writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NamedSupertypes {
+    pub names: Vec<WrittenName>,
+    /// One is written as something other than a name, as a call is
+    /// (`namedtuple(…)`), so it is in no `names`.
+    pub unnamed: bool,
+}
+
+/// A Python class that names `Protocol` among its bases, which is what makes
+/// it one (PEP 544), and what its body declares. An alias of `Protocol` is
+/// not followed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PythonProtocol {
+    pub class: WrittenName,
+    pub methods: Vec<WrittenName>,
+    /// Its annotated attributes, which a class has to hold too to satisfy it.
+    pub attributes: Vec<String>,
+}
+
+/// The supertypes of the type whose body declares the member named at a
+/// position; `None` where no type does, as none declares a function's local
+/// function, and in a language not read here.
+pub fn supertypes_of_member(
+    content: &str,
+    language: Language,
+    line: u32,
+    column: u32,
+) -> Option<NamedSupertypes> {
+    named_at(content, language, line, column, |name| {
+        let mut node = name;
+        while let Some(parent) = node.parent() {
+            if is_type(parent) {
+                return Some(parent);
+            }
+            if is_function_body(parent) {
+                return None;
+            }
+            node = parent;
+        }
+        None
+    })
+}
+
+/// The supertypes of the type whose own name stands at a position.
+pub fn supertypes_of_type(
+    content: &str,
+    language: Language,
+    line: u32,
+    column: u32,
+) -> Option<NamedSupertypes> {
+    named_at(content, language, line, column, |name| {
+        name.parent()
+            .filter(|parent| is_type(*parent) && parent.child_by_field_name("name") == Some(name))
+    })
+}
+
+fn named_at<'t>(
+    content: &str,
+    language: Language,
+    line: u32,
+    column: u32,
+    holder: impl for<'a> Fn(Node<'a>) -> Option<Node<'a>>,
+) -> Option<NamedSupertypes> {
+    let tree = parse(content, language)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let node = tree
+        .root_node()
+        .named_descendant_for_byte_range(at, at + 1)
+        .and_then(holder)?;
+    let written = written_supertypes(node);
+    let names: Vec<Node> = written.iter().copied().filter_map(last_name).collect();
+    Some(NamedSupertypes {
+        unnamed: names.len() < written.len(),
+        names: names
+            .into_iter()
+            .map(|name| WrittenName::of(content, name))
+            // Typing forms rather than classes: neither holds a member.
+            .filter(|base| {
+                language != Language::Python || !matches!(&*base.name, "Protocol" | "Generic")
+            })
+            .collect(),
+    })
+}
+
+/// Every Protocol `content`, a Python file, declares.
+pub fn python_protocols(content: &str) -> Vec<PythonProtocol> {
+    let Some(tree) = parse(content, Language::Python) else {
+        return Vec::new();
+    };
+    let mut protocols = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        if node.kind() == "class_definition"
+            && let (Some(name), Some(body)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("body"),
+            )
+            && written_supertypes(node)
+                .into_iter()
+                .filter_map(last_name)
+                .any(|base| &content[base.byte_range()] == "Protocol")
+        {
+            let mut protocol = PythonProtocol {
+                class: WrittenName::of(content, name),
+                methods: Vec::new(),
+                attributes: Vec::new(),
+            };
+            let mut cursor = body.walk();
+            for statement in body.named_children(&mut cursor) {
+                let declared = match statement.kind() {
+                    "decorated_definition" => statement.child_by_field_name("definition"),
+                    "expression_statement" => statement.named_child(0),
+                    _ => Some(statement),
+                };
+                let Some(declared) = declared else { continue };
+                match declared.kind() {
+                    "function_definition" => protocol.methods.extend(
+                        declared
+                            .child_by_field_name("name")
+                            .map(|name| WrittenName::of(content, name)),
+                    ),
+                    "assignment" if declared.child_by_field_name("type").is_some() => {
+                        protocol.attributes.extend(
+                            declared
+                                .child_by_field_name("left")
+                                .map(|name| content[name.byte_range()].to_string()),
+                        )
+                    }
+                    _ => {}
+                }
+            }
+            protocols.push(protocol);
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    protocols.sort_by_key(|protocol| (protocol.class.line, protocol.class.column));
+    protocols
+}
+
+fn parse(content: &str, language: Language) -> Option<Tree> {
+    let grammar: Grammar = match language {
+        Language::Python => tree_sitter_python::LANGUAGE.into(),
+        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
+        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
+        _ => return None,
+    };
+    let mut parser = Parser::new();
+    parser.set_language(&grammar).ok()?;
+    parser.parse(content, None)
+}
+
+/// A declaration that names supertypes and holds members. A Rust trait names
+/// supertraits, whose members it cannot declare again, so it is none.
+fn is_type(node: Node) -> bool {
+    matches!(
+        node.kind(),
+        "class_definition" | "impl_item" | "class_specifier" | "struct_specifier"
+    )
+}
+
+fn is_function_body(node: Node) -> bool {
+    match node.kind() {
+        "compound_statement" => true,
+        "block" => node
+            .parent()
+            .is_some_and(|parent| matches!(parent.kind(), "function_definition" | "function_item")),
+        _ => false,
+    }
+}
+
+/// What a type's declaration writes each of its supertypes as.
+fn written_supertypes(node: Node) -> Vec<Node> {
+    let mut cursor = node.walk();
+    let written: Vec<Node> = match node.kind() {
+        "class_definition" => node
+            .child_by_field_name("superclasses")
+            .into_iter()
+            .flat_map(|bases| {
+                let mut cursor = bases.walk();
+                bases.named_children(&mut cursor).collect::<Vec<_>>()
+            })
+            .collect(),
+        "impl_item" => node.child_by_field_name("trait").into_iter().collect(),
+        _ => node
+            .named_children(&mut cursor)
+            .filter(|child| child.kind() == "base_class_clause")
+            .flat_map(|clause| {
+                let mut cursor = clause.walk();
+                clause.named_children(&mut cursor).collect::<Vec<_>>()
+            })
+            .collect(),
+    };
+    written
+        .into_iter()
+        .filter(|written| {
+            !written.is_extra()
+                && !matches!(written.kind(), "keyword_argument" | "access_specifier")
+        })
+        .collect()
+}
+
+/// The last name a supertype is written with: `Base` in `pkg.Base[T]`,
+/// `Saver` in `impl store::Saver<T> for`.
+fn last_name(written: Node) -> Option<Node> {
+    match written.kind() {
+        "type_identifier" => Some(written),
+        "scoped_type_identifier" | "qualified_identifier" | "template_type" => {
+            written.child_by_field_name("name").and_then(last_name)
+        }
+        "generic_type" => written.child_by_field_name("type").and_then(last_name),
+        _ => python_callee(written),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The supertypes of the type declaring the member `save`, and whether one
+    /// is written as no name; `None` where no type declares it.
+    #[test]
+    fn a_members_type_names_its_supertypes() {
+        use Language::{Cpp, Python, Rust};
+
+        type Named<'a> = Option<(&'a [(&'a str, u32, u32)], bool)>;
+        let cases: [(Language, &str, Named); 10] = [
+            (
+                Python,
+                "class 가게(pkg.Base[int], Mixin, metaclass=Meta):\n    @cached\n    \
+                 def save(self): ...\n",
+                Some((&[("Base", 1, 14), ("Mixin", 1, 25)], false)),
+            ),
+            (
+                Rust,
+                "impl<T> io::Saver<T> for Store {\n    fn save(&self) {}\n}\n",
+                Some((&[("Saver", 1, 13)], false)),
+            ),
+            (
+                Cpp,
+                "struct Store : public ns::Saver, Box<int> {\n  \
+                 bool save() override { return true; }\n};\n",
+                Some((&[("Saver", 1, 27), ("Box", 1, 34)], false)),
+            ),
+            (
+                Python,
+                "class A(namedtuple('A', 'x'), B):\n    def save(self): ...\n",
+                Some((&[("B", 1, 31)], true)),
+            ),
+            (
+                Python,
+                "class A(Generic[T], typing.Protocol):\n    def save(self): ...\n",
+                Some((&[], false)),
+            ),
+            (
+                Python,
+                "def make():\n    class A(B):\n        def save(self): ...\n",
+                Some((&[("B", 2, 13)], false)),
+            ),
+            (Rust, "impl S { fn save() {} }", Some((&[], false))),
+            (Rust, "trait T: U { fn save(); }", None),
+            (Python, "def save(): ...\n", None),
+            (
+                Python,
+                "class A(B):\n    def f(self):\n        def save(): ...\n",
+                None,
+            ),
+        ];
+        for (language, content, expected) in cases {
+            let before = &content[..content.find("save").unwrap()];
+            let line = before.matches('\n').count() as u32 + 1;
+            let column = before.rsplit('\n').next().unwrap().chars().count() as u32 + 1;
+            let read = supertypes_of_member(content, language, line, column);
+            let read = read.as_ref().map(|read| {
+                let names = read.names.iter();
+                let names: Vec<_> = names.map(|n| (&*n.name, n.line, n.column)).collect();
+                (names, read.unnamed)
+            });
+            let expected = expected.map(|(names, unnamed)| (names.to_vec(), unnamed));
+            assert_eq!(read, expected, "{content}");
+        }
+    }
+
+    #[test]
+    fn a_protocol_is_read_with_what_satisfying_it_takes() {
+        let content = "class Saver(Protocol[T]):\n    path: str\n    LIMIT = 3\n    @property\n    \
+                       def size(self) -> int: ...\n    def save(self) -> bool: ...\n\n\n\
+                       class Base(typing.Protocol): ...\nclass Store(Saver): ...\n";
+        let read = python_protocols(content);
+        let names: Vec<&str> = read.iter().map(|p| p.class.name.as_str()).collect();
+        assert_eq!(names, ["Saver", "Base"], "a subclass of one is none");
+        let methods: Vec<(&str, u32, u32)> = read[0]
+            .methods
+            .iter()
+            .map(|m| (m.name.as_str(), m.line, m.column))
+            .collect();
+        assert_eq!(methods, [("size", 5, 9), ("save", 6, 9)]);
+        assert_eq!(read[0].attributes, ["path"]);
+    }
+}

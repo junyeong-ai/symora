@@ -11,6 +11,7 @@ use crate::cli::response::disclosure::LowerBound;
 use crate::cli::response::{
     AffectedFileOutput, ImpactOutput, RefOutput, TargetOutput, TestCoverageOutput,
 };
+use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::symbol_discovery::is_single_file_concentration;
 use crate::cli::utils::shell_arg;
 use crate::constants::defaults::{CALL_GRAPH_MAX_DEPTH, IMPACT_DEFAULT_DEPTH, IMPACT_FILES_LIMIT};
@@ -124,11 +125,15 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
                     }
                     .hint()
                 });
+            let uncounted = Supertypes::new(app.lsp.as_ref(), root)
+                .hints_of(&analysis, Given::ReferencesAndCallers)
+                .await;
             let response = ImpactOutput {
                 hints: walk_timed_out
                     .into_iter()
                     .chain(member.iter().map(|q| q.hint.clone()))
                     .chain(analysis.member_reach_hint())
+                    .chain(uncounted)
                     .chain(analysis.anchor().outside_project_hint(root, "references"))
                     .collect(),
                 coverage_gaps: member.iter().map(Qualifier::coverage_gap).collect(),

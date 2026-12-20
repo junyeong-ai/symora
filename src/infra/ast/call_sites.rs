@@ -52,7 +52,7 @@ fn python_called_names(content: &str) -> Option<HashSet<(u32, u32)>> {
 /// attribute a member access ends in, and what a subscript (a generic's
 /// parameters) is applied to. A call of anything else — a call's result, a
 /// lambda — calls no name.
-fn python_callee(function: Node) -> Option<Node> {
+pub(super) fn python_callee(function: Node) -> Option<Node> {
     match function.kind() {
         "identifier" => Some(function),
         "attribute" => function
@@ -66,7 +66,7 @@ fn python_callee(function: Node) -> Option<Node> {
 }
 
 /// Where a node starts, as a 1-indexed line and Unicode-scalar column.
-fn scalar_start(content: &str, node: Node) -> (u32, u32) {
+pub(super) fn scalar_start(content: &str, node: Node) -> (u32, u32) {
     let point = node.start_position();
     let byte = node.start_byte();
     let line_start = byte.saturating_sub(point.column);

@@ -317,7 +317,7 @@ impl Constructions {
 /// `Circle(…)` and `Circle::new(…)` as references to the constructor or the
 /// `new` function itself, so they need no reading of the type's; other
 /// languages are left out until a server's answer for them is checked.
-fn runs_through_its_type(language: Language, name: &str) -> bool {
+pub(crate) fn runs_through_its_type(language: Language, name: &str) -> bool {
     language == Language::Python && matches!(name, "__init__" | "__new__")
 }
 
@@ -864,7 +864,7 @@ pub fn callers_from_references<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     use std::collections::HashMap;
@@ -950,14 +950,15 @@ mod tests {
     /// Serves canned per-file symbol trees and per-position definitions —
     /// the two reads anchor resolution makes. Everything else is unreachable
     /// from `resolve_anchor` and panics loudly if that ever changes.
-    struct AnchorStub {
-        symbols_by_file: HashMap<PathBuf, Vec<Symbol>>,
-        definitions: HashMap<(PathBuf, u32, u32), Definition>,
+    #[derive(Default)]
+    pub(crate) struct AnchorStub {
+        pub(crate) symbols_by_file: HashMap<PathBuf, Vec<Symbol>>,
+        pub(crate) definitions: HashMap<(PathBuf, u32, u32), Definition>,
         references: HashMap<(PathBuf, u32, u32), Vec<Location>>,
         /// The indexing state the definitions are answered under.
         indexing: Option<IndexingDegradation>,
         /// What every definition is answered with instead, where set.
-        definition_failure: Option<fn() -> LspError>,
+        pub(crate) definition_failure: Option<fn() -> LspError>,
     }
 
     fn func(file: &str, name: &str, line: u32, name_col: u32, end_line: u32) -> Symbol {
@@ -986,7 +987,7 @@ mod tests {
     }
 
     /// A definition the server names alone.
-    fn definition(location: Location, is_self: bool) -> Definition {
+    pub(crate) fn definition(location: Location, is_self: bool) -> Definition {
         Definition {
             candidates: vec![location.clone()],
             location,

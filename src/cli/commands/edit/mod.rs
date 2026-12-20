@@ -17,6 +17,7 @@ use crate::app::App;
 use crate::cli::python_members::qualifier;
 use crate::cli::response::disclosure::{Cap, with_cap};
 use crate::cli::response::{LineRange, Section};
+use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::shell_arg;
 use crate::models::lsp::IndexingDegradation;
 use crate::models::symbol::{Language, Symbol};
@@ -151,8 +152,9 @@ pub enum EditCommand {
         /// Make verified reference-freedom a precondition: refuse the delete
         /// (no write) unless the reference check verified zero references
         /// outside the deleted span. Fail-closed: an unsupported or failed
-        /// check, or a zero computed under degraded indexing, also refuses.
-        /// Evaluated on dry runs too.
+        /// check, a zero computed under degraded indexing, or one that leaves
+        /// out uses made through a supertype, also refuses. Evaluated on dry
+        /// runs too.
         #[arg(long)]
         expect_no_references: bool,
 
@@ -571,7 +573,7 @@ async fn delete_symbol(
                 section.hints.insert(0, member.hint.clone());
                 section.coverage_gaps.push(member.coverage_gap());
             }
-            output.dangling_references = Some(section);
+            output.dangling_references = Some(*section);
         }
         ReferenceCheck::Unverifiable(status) => output.references_status = Some(status),
         ReferenceCheck::Unplaced => output.references_status = Some("unavailable"),
@@ -623,9 +625,12 @@ enum ReferenceCheck {
     /// The lookup ran; the section lists span-filtered dangling
     /// references and carries the `indexing` marker when the count is a
     /// lower bound, and `refs_command` lists the same references.
+    /// `uncounted` says what the section's count leaves out, as its hints
+    /// do, and is empty where nothing is known to be.
     Checked {
-        section: Section<crate::cli::response::LocationOutput>,
+        section: Box<Section<crate::cli::response::LocationOutput>>,
         refs_command: String,
+        uncounted: Vec<String>,
     },
     /// The lookup could not run; the status string is the
     /// `references_status` value emitted on `EditOutput`
@@ -733,6 +738,10 @@ async fn check_dangling_references(
             .await,
         ));
     }
+    let supertypes = Supertypes::new(app.lsp.as_ref(), app.output.root());
+    let above = supertypes.uncounted(file, symbol, Given::References).await;
+    let uncounted = supertypes.hints(&[above]);
+    section.hints.extend(uncounted.iter().cloned());
     let refs_command = format!(
         "symora refs -- {}",
         shell_arg(&format!(
@@ -756,8 +765,9 @@ async fn check_dangling_references(
         );
     }
     ReferenceCheck::Checked {
-        section,
+        section: Box::new(section),
         refs_command,
+        uncounted,
     }
 }
 
@@ -808,6 +818,7 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
         ReferenceCheck::Checked {
             section,
             refs_command,
+            ..
         } if section.count > 0 => {
             let count = section.count;
             let message = match section.indexing {
@@ -833,6 +844,7 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
         ReferenceCheck::Checked {
             section,
             refs_command,
+            uncounted,
         } => match section.indexing {
             Some(degradation) => anyhow::bail!(refuse(
                 format!(
@@ -853,6 +865,17 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
                          `{refs_command}` yourself and rerun without --expect-no-references."
                     ),
                 },
+            )),
+            None if !uncounted.is_empty() => anyhow::bail!(refuse(
+                format!(
+                    "Delete of '{symbol_name}' refused: the reference count of 0 may leave \
+                     out uses made through a supertype, which does not verify the no-references \
+                     precondition"
+                ),
+                format!(
+                    "{}. Check those yourself and rerun without --expect-no-references.",
+                    uncounted.join(". ")
+                ),
             )),
             None => Ok(()),
         },
@@ -1078,14 +1101,26 @@ mod tests {
     }
 
     /// The only state that satisfies the no-references precondition: the
-    /// check ran, found zero dangling references, with no degradation.
+    /// check ran, found zero dangling references, with no degradation, and
+    /// knows of no use that zero leaves out.
     #[test]
     fn no_references_guard_passes_on_verified_zero() {
-        let check = ReferenceCheck::Checked {
-            section: Section::new(vec![]),
+        let check = |uncounted| ReferenceCheck::Checked {
+            section: Box::new(Section::new(vec![])),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            uncounted,
         };
-        assert!(ensure_no_dangling_references("process", &check).is_ok());
+        assert!(ensure_no_dangling_references("process", &check(Vec::new())).is_ok());
+        let through = vec!["Uses through `Saver/save`: symora refs -- 'a.rs:2:8'".to_string()];
+        let refused: crate::cli::OutputError =
+            ensure_no_dangling_references("process", &check(through.clone()))
+                .unwrap_err()
+                .into();
+        assert!(matches!(
+            refused.code,
+            crate::cli::ErrorCode::PreconditionFailed
+        ));
+        assert!(refused.hint.unwrap().contains(&through[0]));
     }
 
     /// Dangling references refuse with the pre-cap total in the message
@@ -1094,8 +1129,9 @@ mod tests {
     fn no_references_guard_refuses_dangling_references() {
         use crate::cli::{ErrorCode, OutputError};
         let check = ReferenceCheck::Checked {
-            section: Section::with_total(Vec::new(), 2),
+            section: Box::new(Section::with_total(Vec::new(), 2)),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
         let out: OutputError = err.into();
@@ -1152,8 +1188,11 @@ mod tests {
         use crate::cli::{ErrorCode, OutputError};
         use crate::models::lsp::IndexingDegradation;
         let check = ReferenceCheck::Checked {
-            section: Section::new(vec![]).with_indexing(Some(IndexingDegradation::TimedOut)),
+            section: Box::new(
+                Section::new(vec![]).with_indexing(Some(IndexingDegradation::TimedOut)),
+            ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
         let out: OutputError = err.into();
@@ -1163,8 +1202,11 @@ mod tests {
         assert!(out.hint.unwrap().contains("retrying may help"));
 
         let check = ReferenceCheck::Checked {
-            section: Section::new(vec![]).with_indexing(Some(IndexingDegradation::Unconfirmed)),
+            section: Box::new(
+                Section::new(vec![]).with_indexing(Some(IndexingDegradation::Unconfirmed)),
+            ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            uncounted: Vec::new(),
         };
         let out: OutputError = ensure_no_dangling_references("process", &check)
             .unwrap_err()
@@ -1181,9 +1223,12 @@ mod tests {
         use crate::cli::{ErrorCode, OutputError};
         use crate::models::lsp::IndexingDegradation;
         let check = ReferenceCheck::Checked {
-            section: Section::with_total(Vec::new(), 3)
-                .with_indexing(Some(IndexingDegradation::TimedOut)),
+            section: Box::new(
+                Section::with_total(Vec::new(), 3)
+                    .with_indexing(Some(IndexingDegradation::TimedOut)),
+            ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
         let out: OutputError = err.into();

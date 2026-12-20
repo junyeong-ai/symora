@@ -9,6 +9,7 @@ pub mod location;
 pub mod output;
 pub mod python_members;
 pub mod response;
+pub mod supertypes;
 pub mod symbol_discovery;
 pub mod utils;
 

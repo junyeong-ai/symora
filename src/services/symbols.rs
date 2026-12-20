@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Parser, Query, QueryCursor, Tree};
 
+use crate::infra::ast::LineStarts;
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 
 /// A parser and its compiled extraction query for one language, built the
@@ -3300,35 +3301,6 @@ const ALIASES: &[&str] = &[
     // C++
     "namespace_alias_definition",
 ];
-
-/// Where each line of a file starts, to turn a 1-indexed line and
-/// Unicode-scalar column into the byte its syntax tree is addressed by.
-struct LineStarts<'a> {
-    content: &'a str,
-    starts: Vec<usize>,
-}
-
-impl<'a> LineStarts<'a> {
-    fn new(content: &'a str) -> Self {
-        let starts = std::iter::once(0)
-            .chain(content.match_indices('\n').map(|(newline, _)| newline + 1))
-            .collect();
-        Self { content, starts }
-    }
-
-    /// The byte at `column` of `line`, or the end of the line one past its
-    /// last character; `None` past that.
-    fn byte(&self, line: u32, column: u32) -> Option<usize> {
-        let start = *self.starts.get(line.checked_sub(1)? as usize)?;
-        let rest = &self.content[start..];
-        let text = &rest[..rest.find('\n').unwrap_or(rest.len())];
-        text.char_indices()
-            .map(|(byte, _)| byte)
-            .chain([text.len()])
-            .nth(column.checked_sub(1)? as usize)
-            .map(|byte| start + byte)
-    }
-}
 
 /// Whether a declaration belongs to a body rather than standing for itself:
 /// a function or method encloses it, or an [`ANONYMOUS_BODIES`] body does that
