@@ -1,26 +1,17 @@
 # Symora — Agent Guide
 
-Symora is a code-intelligence backend that an AI agent drives over two surfaces: a JSON-emitting CLI (`symora …`) and an MCP server (`symora mcp serve`). Both surfaces share one in-process command layer, so anything that holds for the CLI also holds for the MCP tool of the same shape.
-
-This file contains repo-wide invariants. Module-specific rules live in nested `CLAUDE.md` files under `src/` and load on demand when you read files in those directories.
+Symora is a code-intelligence backend that AI agents drive through a JSON-emitting CLI (`symora …`) and an MCP server (`symora mcp serve`). Both run one in-process command layer, so a command's behaviour and output are the same on either.
 
 ## Invariants
 
-**1. Position indexing is asymmetric and encoding-aware.**
-CLI inputs and JSON outputs use 1-indexed lines and 1-indexed Unicode-scalar columns. LSP wire values are 0-indexed, with columns in the server's negotiated `positionEncoding` (utf-8/utf-16) — a column is transcoded through the boundary converter, not merely shifted by one. A wrong direction, or a raw wire offset that escapes the converter, silently misplaces every reference, anchor, and edit. Detail: `.claude/rules/position-indexing.md`.
+Source comments cite these by number, so keep the numbers.
 
-**2. JSON output is the public API.**
-Field names, presence rules, and the shared list-response shape are stable contracts (the canonical field set lives in `.claude/rules/json-output-stability.md`). Treat renames the same way you'd treat a breaking signature change. Don't add decorative fields; an agent has to parse every key you emit.
-
-**3. Daemon and direct execution must agree.**
-The same command in the same repo must produce the same meaning whether it ran through `daemon serve` or in-process. Config loading, shared LSP deadlines, fallback paths, and error mapping agree across the mode boundary. Startup and retries consume the same budget; daemon RPCs forward the remaining allowance. Source application must finish or report partial application rather than being aborted midway by that LSP deadline.
-
-**4. Fallback only when it raises success without misleading.**
-A fallback that returns plausible but wrong data is worse than a clear "unsupported" message. When an LSP server lacks a capability, surface that in the response — don't synthesize one to hide it.
+1. **Positions are transcoded.** CLI input and JSON output use 1-indexed lines and 1-indexed Unicode-scalar columns; a language server's columns are offsets in the encoding it negotiated. A ±1 shift passes every ASCII test and then puts an edit in the wrong place on the first line holding a wider character. See `.claude/rules/position-indexing.md`.
+2. **JSON output is the public API.** Renaming or removing a field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on. See `.claude/rules/json-output-stability.md`.
+3. **Daemon and in-process runs mean the same.** Configuration, deadlines, fallbacks and error mapping agree across the two. Startup and retries spend one budget, and a daemon request carries what remains of it. That deadline never stops a source write midway: a write finishes or reports what it applied.
+4. **No plausible substitute.** Where a server lacks a capability or a source could not be read, the response says so. A fallback that can return wrong data is worse than `unsupported`.
 
 ## Validation
-
-For changes to Rust behavior, dependencies, or build logic:
 
 ```bash
 cargo fmt
@@ -28,9 +19,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-For documentation or comment-only changes, validate local links, rule path references, and changed examples or output claims against the matching binary. Check Rust formatting when Rust files are touched and skill frontmatter when a skill changes. Changes to bundled agent instructions also exercise the affected workflow. The CLI skill (`.claude/skills/symora/SKILL.md`) and the MCP playbook (`src/mcp/instructions.rs`), with the tool descriptions it leaves per-tool detail to (`src/mcp/tools/catalog.rs`), tell agents the same things for their own surfaces, so a change to what one says is checked against the other. Rebuilds and full suites are needed when executable behavior changes, rather than for prose alone.
+Prose needs no build; check a changed example or output claim against the binary. The exceptions are the skill and the MCP playbook, which the binary embeds and tests check: run `cargo test`, and try the workflow the change affects. After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other.
 
-A change to the language-server layer or daemon also runs real-server suites: install rust-analyzer, then prepare the Python fixture and its pinned pyright:
+A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, then:
 
 ```bash
 (cd tests/fixtures/python/monorepo && npm ci --ignore-scripts && uv sync --frozen)
@@ -38,20 +29,27 @@ PATH="$PWD/tests/fixtures/python/monorepo/node_modules/.bin:$PATH" \
   cargo test --test lang_fixtures --test parity -- --include-ignored
 ```
 
-The tests point `XDG_CONFIG_HOME` at an empty directory, so a version manager's shim that reads its global configuration there, as mise's does, cannot start `node`, and pyright never answers `initialize`: put the interpreter's own directory on `PATH` ahead of the shim.
+Put `node`'s own directory on `PATH` ahead of a version manager's shim: the tests hide the shim's global configuration, so it cannot start `node` and pyright never answers.
 
-A test that reaches a daemon runs its own copy of the binary. A daemon is per installation (executable path), so without a private copy a daemon that a manual run of the same build left behind, started under another environment, would answer the test.
+Write a test so that it can fail, and inject the defect once to see it:
 
-A unit test sees none of the developer's user-level state: `services::dist::paths` gives each test thread a home under `/dev/null`, where no configuration exists and nothing can be created. A unit test that writes where a run writes in the user's home holds a `test_home::TestHome` over a temporary directory.
+- A test that skips where the environment cannot produce its condition (permission bits do not bind root) probes the environment itself, never the output under test.
+- An assertion that a field is absent first establishes that the command succeeded (`json_ok`), since an `error` response lacks every field.
+- A test that reaches a daemon runs its own copy of the binary: a daemon belongs to an executable's path, so one a manual run left behind would answer.
 
-For behavior changes, also exercise the affected commands against this repo (`cargo build` then `./target/debug/symora …`) and at least one external repo. Don't bake local-only repository assumptions into tests or docs, and name no outside repository in code, comments, docs, tests or commit messages: state a measurement by what was measured (a 4,000-file Python workspace), not by whose.
+## Publishing
 
-Two ways a test here passes without testing anything, both worth checking for by injecting the defect and watching it fail. A test that skips itself when the environment cannot produce the condition — most of them, since permission bits do not constrain root — must decide that by probing the environment directly (`read_dir` on the blocked path, `pyright --version`), never by reading the output under test; a guard that consults the answer takes a defect for the environment and passes in silence. And an assertion that a field is ABSENT must first establish the command succeeded (`json_ok`), because an `{"error": ...}` response is missing every field and satisfies it just as well.
+- Pushing a `v*` tag publishes release binaries that `symora self update` installs. The release workflow runs no tests, so tag only a commit whose CI passed.
+- This repository is public. Name no outside repository in code, comments, docs, tests or commit messages; state a measurement by what was measured (a 4,000-file Python workspace).
+
+## Where knowledge goes
+
+State a behaviour once, in the doc comment of the declaration that implements it. A guide or rule holds only what spans files or what an edit would break without warning. Do not repeat a doc comment, a test or a command inventory there.
+
+`.claude/skills/symora/SKILL.md` (CLI), `src/mcp/instructions.rs` and `src/mcp/tools/catalog.rs` (MCP) tell agents the same things for two surfaces: check a change to one against the others.
 
 ## Anti-goals
 
-- Adding parallel command surfaces when an existing one can be extended.
-- Tuning a heuristic from one attractive example without repeated evidence.
-- Output changes that make agent parsing harder.
-- Documenting derivable structure (file paths, command inventories, line counts).
-- Backwards-compatibility shims. The on-disk schema bumps `PRAGMA user_version` and recovers; CLI flags evolve cleanly.
+- A parallel command where an existing one can be extended.
+- A heuristic tuned from one example.
+- A compatibility shim. A changed index schema is rebuilt, and flags change outright.

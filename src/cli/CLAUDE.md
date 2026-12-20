@@ -1,35 +1,26 @@
 # CLI command layer
 
-Commands emit typed values through `OutputContext`; CLI and MCP share those commands. The JSON contract is in `.claude/rules/json-output-stability.md`.
+The MCP tools run these same commands, so an option or output change here also touches `src/mcp/tools/`.
 
-Suggested commands encode dynamic arguments with `utils::shell_arg`. Place options before `--` and positional values after it; use `--flag=value` for dynamic option values.
+- **Suggested commands.** An agent runs a `next_commands` entry or hint as printed. Encode every dynamic argument with `utils::shell_arg`, put positional values after `--`, and write option values as `--flag=value`.
+- **Search scope.** Every search resolves `--path` through `resolve_search_paths` and applies it to each source, each qualifier and each follow-up it suggests; a source left unconfined inflates the count. `diff-impact --path` is the exception: its values are git pathspecs, and one may name a file the diff deleted, so it is never checked on disk.
+- **Ranking.** `symbol_rank` orders every symbol surface by how the text matches. Do not read intent from a query's length or suffix.
 
-## Results and discovery
+## Which declaration a location means
 
-Shape lower bounds, coverage, currency, hints, and remedies through `response::disclosure`. These are distinct facts: unread input bounds the consulted sources; missing languages qualify coverage; stale rows and tree currency describe index freshness. Derive each from the source outcome rather than asserting it at a call site. Keep causes with their remedies when capping advice.
+A wrong answer here edits or counts another symbol, and nothing downstream can tell.
 
-Every search resolves `--path` through `search::common::resolve_search_paths`, confines each of its sources and the qualifiers they raise before counting, and carries the same paths into the follow-ups it advises. The resolver refuses a path the project's ignore rules exclude, so no search answers about one; symbol search also refuses a hidden one, since the index holds nothing under it. `diff-impact --path` is not resolved on disk: its values are git pathspecs, which git matches against each side of the diff's files, since a path the diff deleted is one a review names; it refuses only a pathspec git matches nothing in the project with, and carries the paths into its follow-ups as searches do.
+- Commands about a symbol resolve their location through `anchor_of`, and declaration edits through `utils::symbol_nav`. Without a column, a line means the declaration on it, else the innermost one enclosing it. With a column, it means exactly that token: an unrelated body token never falls back to the enclosing declaration.
+- What the symbol tree does not list (a local, a parameter) is a `binding`, never an invented symbol.
+- Read `--symbol` and `[kind]` through `PathPattern`, so a server's nested tree, the flat AST and index rows match alike.
+- Where the grammar supplied a declaration the server's tree lacks, ask the server about it only through `FileSymbols::served_as`. A count taken at a position the server reads as something else belongs to another declaration; report it `unavailable`.
+- `refs`, `context` and `impact` project from one `LocationAnalysis`. Classify a reference as test code by position (`TestClassifier`), not by its file.
+- Walk callers and callees through `call_graph::walk`, whose sorted frontier keeps daemon and in-process answers identical.
 
-`symbol_discovery` owns ranking, language detection, and steering. Textual exactness precedes path suffix, prefix, and substring matches; test scope and kind only break ties within those tiers. Do not infer query intent from ASCII word length or identifier suffixes. `map file` lists a file's tests only on evidence — an import its language's rules attribute to the file, its package's build, a region compiled only under test — never a shared name, and a reference those rules leave open names no file.
+## Writing source
 
-## Locations and references
+A mistake here destroys a user's uncommitted work.
 
-Resolve a symbol-level command's location through `commands::common::anchor_of`, and a declaration edit's through the shared `utils::symbol_nav` rules.
-
-- Without a column, select the declaration on the line, otherwise the innermost enclosing declaration, including its decorators/attributes/docs.
-- With a column, select a name span or resolve that exact token through LSP definitions. A header keyword/whitespace may address its declaration when no definition resolves; an empty body position addresses nothing. Never select an enclosing declaration for an unrelated body token.
-- Match returned definitions to declaration name spans. Locals, parameters, module/file positions, and positions outside name spans are bindings rather than invented symbols. Preserve the existing self-definition handling and disclosed residuals for servers without precise name spans.
-- `declared_in` supplies computed symbol paths. Keep exact, anchored-suffix, leaf, and wildcard matching consistent for nested LSP trees and flat AST declarations: read every pattern through `PathPattern`, whose `[kind]` qualifier selects that kind on every source, index rows included, and leave a declaration without a name to its position.
-- The grammar's reading answers, as the index and `--deterministic` read the file, where the server's tree holds nothing on a `--symbol` path (`declared_addressing`), lacks the declaration a column-less line addresses, on it or enclosing it (`declared_at_line`, shared by edits and `anchor_of`), or places no symbol at an edit's column that names the grammar's declaration there (`declared_at`). A server symbol names a declaration where their names share a character and it covers no other declaration's name that one does not hold (`names_one`). Ask the server about a grammar-answered declaration only where it reads that one (`FileSymbols::served_as`): its symbol that names it, or any definition it names at the grammar's position; elsewhere report the count or check `unavailable`, since one taken there answers for another declaration.
-
-`LocationAnalysis` owns project-local references excluding the resolved declaration. Refs, context, and impact project from that same set. Per-position test classification belongs to `TestScope`; whole-file classification is for file summaries and ranking. Outside-project declarations still receive this project's inbound references and the matching disclosure.
-
-Incoming/outgoing traversals share `call_graph::walk`, including deterministic frontier order, visited sets, depth/fan-out limits, and failed-hop markers. `diff-impact` assigns changed lines through `symbol_nav::members_at_line`, reads deleted declarations from the base revision, and types each row by whether the grammar's reading of each revision declares its identity, never by hunk shape.
-
-## Mutations and execution
-
-All source writes go through `commands/edit/`: project-boundary validation, revision checks, previews, and typed output. Range batches share validated original-document byte offsets for application and metadata. Resolve CLI stdin before acquiring the write lock; MCP content is literal, including `-`.
-
-LSP edits from rename and code actions use `apply_text_edits` / `apply_workspace_edits`. Source writes use `write_file` with observed content and retain the edit lock through resolution/application. Preserve revision hashes and check them again before replacement. `atomic_write` without a source precondition is for host configuration. Dry runs hold no write lock; multi-file application preflights and reports earlier applied files on failure.
-
-Agent-facing options must stay aligned with the curated MCP catalog and handlers; lifecycle and config commands remain CLI-only, and `doctor` reaches MCP only as the read-only `check_language_support`. Remove a superseded path in the change that replaces it.
+- Every source write goes through `commands/edit/`: `write_file` with the content the edit was planned on, under the lock from `lock_edits` held from resolution to the last write. `atomic_write` checks no prior content and is only for host configuration.
+- Language-server edits go through `apply_workspace_edits`, which checks every file before writing any and names those already written when a later one fails.
+- Read stdin before taking the lock. A dry run takes none.

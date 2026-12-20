@@ -15,8 +15,7 @@ use anyhow::{Result, anyhow};
 use super::host::{Env, FileAction, HostTarget, ServerSpec};
 use super::writers::{Edit, json_remove, json_upsert, toml_remove, toml_upsert};
 // Reuse the one audited, crash-safe file writer (O_EXCL staging + fsync +
-// rename) rather than a second, weaker implementation — per the "no second
-// file-writing implementation" rule in src/cli/CLAUDE.md.
+// rename) rather than a second, weaker implementation.
 use crate::cli::commands::edit::atomic_write;
 use crate::services::dist::have;
 
