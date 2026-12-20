@@ -113,6 +113,9 @@ pub(super) async fn rename(
     let new_name = new_name.to_string();
     let file = file.to_path_buf();
     let manager = Arc::clone(&service.manager);
+    // Taken before the first attempt and held through every retry and server
+    // restart: a later attempt reading newer content would give an edit set
+    // for text the caller never named a position in.
     let expected_hash =
         crate::infra::hash_content(&read_file_validated(&file, max_file_size).await?);
 

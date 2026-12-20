@@ -42,7 +42,10 @@ pub enum IndexingState {
     Unconfirmed,
 }
 
-/// The events that may move [`IndexingState`]. Every state change goes
+/// The events that may move [`IndexingState`]. Only a server's own workspace
+/// status confirms it: a rename applies unasked once the marker is gone, so
+/// one cleared on a log line, a publish or finished progress leaves the code
+/// half renamed where the edit set was short. Every state change goes
 /// through `IndexingState::on_event` — there is no other write path — so
 /// the legal transitions live in exactly one testable place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

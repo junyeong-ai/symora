@@ -3489,6 +3489,10 @@ fn extract_declaration(
         .collect()
 }
 
+/// Whether the declaration itself is visible outside its file, `None` where
+/// its syntax does not settle that: a JavaScript or TypeScript declaration
+/// written without `export` may be exported by name elsewhere, unless its form
+/// cannot be.
 fn declaration_visibility(
     node: Node,
     symbol: &Symbol,

@@ -7,7 +7,7 @@ Symora is a code-intelligence backend that AI agents drive through a JSON-emitti
 Source comments cite these by number, so keep the numbers.
 
 1. **Positions are transcoded.** CLI input and JSON output use 1-indexed lines and 1-indexed Unicode-scalar columns; a language server's columns are offsets in the encoding it negotiated. A ±1 shift passes every ASCII test and then puts an edit in the wrong place on the first line holding a wider character. See `.claude/rules/position-indexing.md`.
-2. **JSON output is the public API.** Renaming or removing a field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on. See `.claude/rules/json-output-stability.md`.
+2. **JSON output is the public API.** Renaming or removing a field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on. See `src/cli/CLAUDE.md`.
 3. **Daemon and in-process runs mean the same.** Configuration, deadlines, fallbacks and error mapping agree across the two. Startup and retries spend one budget, and a daemon request carries what remains of it. That deadline never stops a source write midway: a write finishes or reports what it applied.
 4. **No plausible substitute.** Where a server lacks a capability or a source could not be read, the response says so. A fallback that can return wrong data is worse than `unsupported`.
 

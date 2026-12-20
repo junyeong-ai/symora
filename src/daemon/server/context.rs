@@ -215,6 +215,7 @@ pub(super) async fn restart_project(projects: &ProjectsMap, project: &str) -> Pr
         }
         guard.remove(path).unwrap()
     };
+    // Outside the map's lock, which every other project's request takes.
     context.stop().await;
     ProjectRestartStatus::Restarted
 }

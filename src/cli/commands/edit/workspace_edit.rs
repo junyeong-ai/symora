@@ -11,10 +11,9 @@ use crate::utils::char_to_byte_index;
 use super::write::{validate_file_for_edit, write_file};
 use super::{EditPreview, stale_revision};
 
-/// Apply workspace edits from LSP to actual files.
-/// Used by rename and actions apply commands.
-///
-/// Returns the number of files modified and details of changes.
+/// Apply a server's workspace edit, and give what changed in each file. Every
+/// file is checked before any is written; a write that then fails names the
+/// files already written, which a retry of the whole edit would edit again.
 pub fn apply_workspace_edits(
     changes: &[FileChangeWithEdits],
     guard: &EditPreview,

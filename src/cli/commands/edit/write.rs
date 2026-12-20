@@ -48,10 +48,16 @@ pub(super) fn validate_file_for_edit(path: &Path, for_write: bool) -> Result<()>
 /// the worst case is an orphaned staging file, which the drop guard removes
 /// on every in-process failure path. Staging next to the target (not in a
 /// temp dir) keeps the rename on one filesystem, where it is atomic.
+///
+/// It replaces whatever the target holds, so it is for host configuration
+/// alone; a source edit goes through [`write_file`].
 pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<()> {
     write_file(target, content, None)
 }
 
+/// The project's one edit at a time, held from resolving what to edit to the
+/// last write. Standard input is read before it is taken, or a slow writer
+/// keeps every other edit out; a dry run takes none.
 pub(crate) fn lock_edits(root: &Path) -> Result<FileLock> {
     let state = crate::services::state_dir::create(root)?;
     match FileLock::exclusive(&state.join("edit.lock"))? {
@@ -62,6 +68,8 @@ pub(crate) fn lock_edits(root: &Path) -> Result<FileLock> {
     }
 }
 
+/// [`atomic_write`], refused where the target no longer holds `expected`, the
+/// content the edit was planned on.
 pub(crate) fn write_file(target: &Path, content: &str, expected: Option<&str>) -> Result<()> {
     let target = target
         .canonicalize()

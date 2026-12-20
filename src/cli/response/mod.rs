@@ -832,10 +832,10 @@ mod tests {
         assert!(parsed.hints.is_empty());
     }
 
-    /// The full set of keys is the public list contract
-    /// (`.claude/rules/json-output-stability.md`). Pinning it here means a
-    /// new envelope field can't slip in silently — adding one is a
-    /// deliberate, breaking change that updates this assertion too.
+    /// The full set of keys is the public list contract (CLAUDE.md
+    /// invariant 2). Pinning it here means a new envelope field can't slip
+    /// in silently — adding one is a deliberate, breaking change that updates
+    /// this assertion too.
     #[test]
     fn full_envelope_has_exactly_the_contract_keys() {
         let mut section = Section::with_total(vec![1, 2], 9)

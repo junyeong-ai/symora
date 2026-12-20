@@ -1,3 +1,6 @@
+/// Raised, with [`SCHEMA_STAMP`], by any change to the shape. A build moves a
+/// file of another version aside and starts a new one, so no statement
+/// migrates one.
 pub const SCHEMA_VERSION: i32 = 8;
 
 /// What each connection holds for itself, a reader's as much as the writer's.

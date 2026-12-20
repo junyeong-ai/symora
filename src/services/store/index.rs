@@ -102,7 +102,9 @@ impl BuildScope {
     }
 
     /// The languages whose files a build under this scope indexes — the
-    /// content search's coverage.
+    /// content search's coverage, which a search takes as settled without
+    /// asking a server: a language named here whose rows a build leaves out
+    /// reads as absent.
     fn content_languages(&self) -> Vec<Language> {
         match self {
             Self::All => indexed_languages(),

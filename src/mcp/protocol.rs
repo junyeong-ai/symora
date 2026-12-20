@@ -22,7 +22,9 @@ pub struct ToolDefinition {
 }
 
 impl ToolDefinition {
-    /// A tool that never writes source files.
+    /// A tool that never writes source files. The read-only profile hides and
+    /// refuses tools by this hint alone, so a writer built here writes under
+    /// the profile a user chose to prevent it.
     pub fn read_only(name: &'static str, description: &'static str, input_schema: Value) -> Self {
         Self::build(name, description, input_schema, true)
     }
