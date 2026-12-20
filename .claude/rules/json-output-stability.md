@@ -23,7 +23,7 @@ CLI JSON is the public API, and an MCP tool returns the same JSON. This rule hol
 ## Shape
 
 - A list that grows with the repository or with findings is a `Section<T>`, whose doc comments define its fields. A bounded summary or ranking may be an array.
-- A field that qualifies a list precedes the object's lists, so a reader that sees only the head of a response still has it. Declare fields in that order, and add a new qualifier to `QUALIFIERS` in `tests/common/mod.rs`, which checks only the names it lists.
+- A field that qualifies a list precedes the object's lists, so a reader that sees only the head of a response still has it. Declare every field that is no list before the lists. The integration tests hold each response they parse to that (`tests/common/mod.rs`); a new array that qualifies the lists, as `hints` does, joins `QUALIFYING` there.
 - An item states its own position flat (`file`, `line`, `column`, the column at the name's start, which the next query takes) by flattening `LocationOutput`. A related position (`call_site`, `definition`, `target`) is nested in the same shape, without `file` where the item already names it. An end the source did not state is omitted.
 - Omit what is unknown. A zero, an empty string or an empty list reads as a fact: a count not taken is absent, with a `*_status` that says why.
 - A command that returns source names its body paths through `print_source`, so the size fitter drops whole bodies before items. Never find bodies by key name, and never cut a string or emit invalid JSON to meet the size target.

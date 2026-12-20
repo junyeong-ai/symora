@@ -21,40 +21,32 @@ pub fn no_global_config() -> PathBuf {
     PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("no-global-config")
 }
 
-/// The fields that qualify a list (`.claude/rules/json-output-stability.md`).
-const QUALIFIERS: &[&str] = &[
-    "config_errors",
-    "error",
-    "truncated",
-    "stale",
-    "incomplete",
-    "indexing",
-    "coverage_gaps",
-    "unread_paths",
-    "unmeasured_files",
-    "bodies_included",
-    "body_omitted",
-    "refs_status",
-    "callers_status",
-    "refs_status_counts",
-    "callers_status_counts",
-    "hints",
-    "next_commands",
-];
+/// An object's lists: an array, or a `Section`, whose `items` is one. Advice
+/// (`hints`, `next_commands`), `config_errors`, `coverage_gaps` and the paths
+/// an answer is short by qualify the lists, so they are none.
+fn is_list(key: &str, value: &serde_json::Value) -> bool {
+    const QUALIFYING: &[&str] = &[
+        "config_errors",
+        "coverage_gaps",
+        "unread_paths",
+        "unmeasured_files",
+        "hints",
+        "next_commands",
+    ];
+    !QUALIFYING.contains(&key) && (value.is_array() || value.get("items").is_some())
+}
 
-/// Every qualifier in an object precedes the object's lists, so a reader
+/// Every field of an object that is no list precedes its lists, so a reader
 /// that sees only the head of a response still has what qualifies them.
 pub fn assert_qualifiers_lead(value: &serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
             let mut first_list: Option<&str> = None;
             for (key, child) in map {
-                if QUALIFIERS.contains(&key.as_str()) {
-                    if let Some(list) = first_list {
-                        panic!("`{key}` follows the list `{list}`: {value}");
-                    }
-                } else if child.is_array() {
+                if is_list(key, child) {
                     first_list.get_or_insert(key);
+                } else if let Some(list) = first_list {
+                    panic!("`{key}` follows the list `{list}`: {value}");
                 }
                 assert_qualifiers_lead(child);
             }
