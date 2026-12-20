@@ -47,7 +47,7 @@ toml_edit = "0.25.22"
 # document) is refused. pub's package:yaml is no Rust crate; this comes
 # nearest it too, with the options `pubspec_name` sets. Deserializing alone,
 # without the serializer.
-serde-saphyr = { version = "2.2.0", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 
 # Version pinning — the requirement grammar `--check-version` accepts, and
 # the ordering rules a hand-rolled comparison gets wrong on pre-releases.

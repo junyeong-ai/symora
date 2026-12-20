@@ -853,14 +853,17 @@ struct PnpmWorkspace {
 }
 
 /// The globs a `pnpm-workspace.yaml` lists under `packages`, read as pnpm
-/// 12's `parse_workspace_manifest` reads them: with serde-saphyr and its
-/// default options, so a scalar that is no string is the glob it spells,
-/// and an empty entry refuses the file. `Err` says why it is no workspace
-/// file pnpm reads. pnpm alone retries a file that does not parse with its
-/// `${…}` placeholders replaced, so one that parses only then is refused
-/// here, and said.
+/// 12's `parse_workspace_manifest` reads them: with serde-saphyr as its
+/// version 2 reads by default, so a scalar that is no string is the glob it
+/// spells, a tag on the key is passed over, and an empty entry refuses the
+/// file. `Err` says why it is no workspace file pnpm reads. pnpm alone
+/// retries a file that does not parse with its `${…}` placeholders replaced,
+/// so one that parses only then is refused here, and said.
 fn pnpm_workspace_globs(yaml: &str) -> Result<Vec<String>, String> {
-    let globs = serde_saphyr::from_str::<Option<PnpmWorkspace>>(yaml)
+    let options = serde_saphyr::options! {
+        reject_tagged_field_names: false,
+    };
+    let globs = serde_saphyr::from_str_with_options::<Option<PnpmWorkspace>>(yaml, options)
         .map_err(|e| yaml_error(&e))?
         .and_then(|manifest| manifest.packages)
         .unwrap_or_default();
@@ -967,6 +970,7 @@ mod tests {
             vec!["a/*"]
         );
         assert_eq!(globs("packages: [1]\n"), vec!["1"]);
+        assert_eq!(globs("!x packages: ['a/*']\n"), vec!["a/*"]);
         for none in ["catalog:\n  a: 1\n", "packages:\n", "# c\n", ""] {
             assert_eq!(globs(none), Vec::<String>::new(), "{none:?}");
         }
