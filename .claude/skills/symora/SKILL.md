@@ -41,7 +41,7 @@ symora diff-impact "$(git merge-base main HEAD)" --callers
 - Kinds differ between the index and a server, so a zero under `--kind` proves nothing.
 - Read the echoed `target`. An `anchor_status` of `not_a_symbol` or `unavailable` means the counts are about no declaration.
 - Between successive edits to one file, address by symbol path: line numbers move.
-- `edit pattern` rewrites syntax nodes in one file and so leaves strings and comments alone. It replaces the first node the pattern captures, and only in the first match unless given `--index all`.
+- `edit pattern` rewrites syntax nodes in one file and so leaves strings and comments alone.
 
 ## Read the answer
 

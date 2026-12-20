@@ -167,14 +167,18 @@ pub enum EditCommand {
         with_diagnostics: bool,
     },
 
-    /// Replace code matching a tree-sitter AST pattern. For post-edit
-    /// health checks run `symora diagnostics <file>` — pattern output is
-    /// per-match, so file-level diagnostics are not attached inline.
+    /// Replace code matching a tree-sitter AST pattern: in each match, the
+    /// first node it captures, or the whole match where it captures none. For
+    /// post-edit health checks run `symora diagnostics <file>` — pattern
+    /// output is per-match, so file-level diagnostics are not attached inline.
     Pattern {
         /// File path to edit
         file: String,
 
-        /// Tree-sitter pattern (e.g., "(function_item name: (identifier) @name)")
+        /// Tree-sitter pattern (e.g., "(function_item name: (identifier) @name)").
+        /// The first captured node is the one replaced, first in the file's
+        /// order, an outer node before what it holds; to test a node that
+        /// comes before the one to replace, capture a node holding both
         #[arg(short, long)]
         pattern: String,
 

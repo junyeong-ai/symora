@@ -12,6 +12,10 @@ use crate::error::SearchError;
 use crate::infra::file_filter::FileFilter;
 use crate::models::symbol::Language as SymbolLanguage;
 
+/// One match of a pattern, placed at the first node it captures, the node a
+/// pattern edit replaces: first in the file's order, an outer node before
+/// what it holds, whatever order the pattern writes its captures in. A
+/// pattern that captures none is placed at the node it matches.
 #[derive(Debug, Clone)]
 pub struct AstMatch {
     pub file: PathBuf,

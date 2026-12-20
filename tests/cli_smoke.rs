@@ -2081,6 +2081,13 @@ fn pattern_batches_apply_disjoint_ranges_against_the_original_document() {
             "def replacement():\n    pass",
             "def replacement():\r\n    pass\r\n\r\ndef replacement():\r\n    pass\r\n",
         ),
+        // The outer capture is the one replaced, though it is written last.
+        (
+            "log.warn(a)\nlog.warn(b)\n",
+            "(attribute object: (identifier) @o attribute: (identifier) @a) @target",
+            "log.warning",
+            "log.warning(a)\nlog.warning(b)\n",
+        ),
     ] {
         std::fs::write(&file, source).unwrap();
         let args = [

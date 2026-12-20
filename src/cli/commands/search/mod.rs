@@ -90,7 +90,8 @@ pub enum SearchCommand {
 
     /// Structural search using tree-sitter AST patterns
     Ast {
-        /// Tree-sitter query pattern, e.g., "(function_definition)"
+        /// Tree-sitter query pattern, e.g., "(function_definition)"; a match
+        /// is placed at the first node it captures
         pattern: String,
 
         /// Language (required): python, rust, typescript, etc.

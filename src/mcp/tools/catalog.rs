@@ -175,7 +175,8 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "pattern",
                             "string",
-                            "Tree-sitter query, e.g. \"(function_definition) @f\"",
+                            "Tree-sitter query, e.g. \"(function_definition) @f\"; a match is \
+                             placed at the first node it captures",
                         ),
                         ("language", "string", "Language the grammar belongs to"),
                         ("limit", "integer", "Maximum results"),
