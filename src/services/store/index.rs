@@ -3052,33 +3052,25 @@ mod tests {
     /// rather than a broken one.
     #[test]
     fn store_errors_carry_what_the_caller_must_decide_on() {
-        let sqlite = |code: rusqlite::ErrorCode| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error {
-                    code,
-                    extended_code: 0,
-                },
-                None,
-            )
-        };
+        let sqlite = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
         assert!(matches!(
-            super::super::db::classify(sqlite(rusqlite::ErrorCode::NotADatabase)),
+            super::super::db::classify(sqlite(rusqlite::ffi::SQLITE_NOTADB)),
             StoreError::Corrupt(_)
         ));
         assert!(matches!(
-            super::super::db::classify(sqlite(rusqlite::ErrorCode::DatabaseCorrupt)),
+            super::super::db::classify(sqlite(rusqlite::ffi::SQLITE_CORRUPT)),
             StoreError::Corrupt(_)
         ));
         assert!(matches!(
-            super::super::db::classify(sqlite(rusqlite::ErrorCode::DatabaseBusy)),
+            super::super::db::classify(sqlite(rusqlite::ffi::SQLITE_BUSY)),
             StoreError::Busy
         ));
         assert!(matches!(
-            super::super::db::classify(sqlite(rusqlite::ErrorCode::DatabaseLocked)),
+            super::super::db::classify(sqlite(rusqlite::ffi::SQLITE_LOCKED)),
             StoreError::Busy
         ));
         assert!(matches!(
-            super::super::db::classify(sqlite(rusqlite::ErrorCode::PermissionDenied)),
+            super::super::db::classify(sqlite(rusqlite::ffi::SQLITE_PERM)),
             StoreError::Database(_)
         ));
     }

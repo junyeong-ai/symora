@@ -19,7 +19,7 @@ path = "src/main.rs"
 [dependencies]
 # Async runtime — tracked on the latest tokio 1.x. Minor bumps are
 # semver-compatible and gated by the test suite; 2.0 is a deliberate migration.
-tokio = { version = "1.54.1", features = ["full", "process", "sync"] }
+tokio = { version = "1.54.2", features = ["full", "process", "sync"] }
 futures = "0.3.34"
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 
@@ -27,11 +27,11 @@ tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 
 # Serialization
-serde = { version = "1.0.229", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object key order on round-trip (structs already
 # serialize in declaration order; this only affects `Value` maps), so the MCP
 # installer never reshuffles a user's existing config keys.
-serde_json = { version = "1.0.154", features = ["preserve_order"] }
+serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_repr = "0.1.21"
 # Reports the config keys deserialization ignored, so a mistyped or retired
 # setting is disclosed instead of silently doing nothing.
@@ -39,7 +39,7 @@ serde_ignored = "0.1.14"
 toml = "1.2.3"
 # Format-preserving TOML edits (comments, ordering, all table forms) for the
 # MCP installer's Codex config — the canonical crate for surgical TOML editing.
-toml_edit = "0.25.21"
+toml_edit = "0.25.22"
 # YAML for the manifests `map` reads (`pnpm-workspace.yaml`, `pubspec.yaml`):
 # the parser and version pnpm 12.23.0 reads its workspace file with, so a
 # file pnpm reads is one this reads alike — a flow sequence closed at the
@@ -58,7 +58,7 @@ thiserror = "2.0.21"
 anyhow = "1.0.105"
 
 # AST Parsing
-tree-sitter = "0.27.2"
+tree-sitter = "0.27.3"
 tree-sitter-python = "0.25"
 tree-sitter-javascript = "0.25"
 tree-sitter-go = "0.25"
@@ -69,19 +69,19 @@ tree-sitter-typescript = "0.23.2"
 tree-sitter-java = "0.23.5"
 tree-sitter-cpp = "0.23.4"
 tree-sitter-ruby = "0.23.1"
-tree-sitter-c-sharp = "0.24.0"
+tree-sitter-c-sharp = "0.25.0"
 tree-sitter-lua = "0.5"
 tree-sitter-kotlin-sg = "0.4.1"
 tree-sitter-swift = "0.7.4"
-tree-sitter-scala = "0.26.14"
+tree-sitter-scala = "0.26.15"
 tree-sitter-elixir = "0.3.5"
 tree-sitter-dart = "0.3.0"
 tree-sitter-hcl = "1.1.0"
 streaming-iterator = "0.1.9"
 
 # Logging
-tracing = "0.1.44"
-tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+tracing = "0.1.45"
+tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 # Utilities
 dirs = "7.0.0"
@@ -90,12 +90,12 @@ ignore = "0.4.35"
 globset = "0.4.22"
 
 # Workspace file watching: the client half of `workspace/didChangeWatchedFiles`.
-notify = "9.0.0"
+notify = "9.0.1"
 # Reads a watcher's glob as an automaton, to ask whether it matches a path
 # below a directory that went away. globset already builds it with these.
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "hybrid"] }
 tempfile = "3.27"
-rmcp = { version = "3.12.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 
 # HTTP transport for the MCP server (`symora mcp serve --transport http`).
 axum = { version = "0.8.9", default-features = false, features = ["json", "tokio", "http1"] }
@@ -103,24 +103,24 @@ axum = { version = "0.8.9", default-features = false, features = ["json", "tokio
 # SQLite (symbol/content indexing). The async adapter is in-house
 # (services/store/db.rs: one owner thread + channel), so the driver is a
 # direct dependency and tracks upstream on our schedule.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 # jemalloc on Linux/macOS: cuts fragmentation across SQLite batches and the
 # LSP fan-out arena. cfg-gated because the upstream crate doesn't build on
 # Windows or wasm.
 [target.'cfg(all(not(target_env = "msvc"), not(target_os = "windows")))'.dependencies]
-tikv-jemallocator = "0.7.0"
+tikv-jemallocator = "0.8.0"
 
 # Stopping a language server's process group; tests also ask whether a pid
 # still names a process.
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "0.2.192"
 
 [dev-dependencies]
 # The progress handler lets a store test land another connection's commit
 # between the statements of one read, which is how a read that belongs in one
 # snapshot is shown to be in one.
-rusqlite = { version = "0.43.0", features = ["bundled", "hooks"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
 tokio-test = "0.4.6"
 insta = { version = "1.49.0", features = ["json", "redactions"] }
 
