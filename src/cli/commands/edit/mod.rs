@@ -134,7 +134,8 @@ pub enum EditCommand {
         verify_callers: bool,
     },
 
-    /// Delete a symbol's full definition. Always reports references
+    /// Delete a symbol's full definition, with the blank lines that set it
+    /// apart from a neighbour it no longer has. Always reports references
     /// outside the deleted span that would dangle; with
     /// `--expect-no-references` the report becomes a checked
     /// precondition and the delete is refused while they exist or
@@ -521,9 +522,9 @@ fn line_has_whole_identifier(line: &str, name: &str) -> bool {
     })
 }
 
-/// Delete = splice to zero lines, plus the safety check that always
-/// runs — dry-run included. The destructive path never skips it. With
-/// `expect_no_references`, the check's verified-zero result becomes a
+/// Delete = splice to zero lines ([`deleted_lines`]), plus the safety check
+/// that always runs — dry-run included. The destructive path never skips it.
+/// With `expect_no_references`, the check's verified-zero result becomes a
 /// precondition for the write.
 async fn delete_symbol(
     app: &App,
@@ -551,18 +552,19 @@ async fn delete_symbol(
     if expect_no_references && let Some(member) = &member {
         anyhow::bail!(member.refusal("Delete with --expect-no-references"));
     }
-    let check = check_dangling_references(app, addressed, &span, dry_run).await;
+    let deleted = deleted_lines(&doc.lines, &span);
+    let check = check_dangling_references(app, addressed, &deleted, dry_run).await;
     if expect_no_references {
         ensure_no_dangling_references(&symbol.name, &check)?;
     }
 
     let splice = LineSplice {
-        at: span.start as usize - 1,
-        removed: (span.end - span.start + 1) as usize,
+        at: deleted.start as usize - 1,
+        removed: (deleted.end - deleted.start + 1) as usize,
         new_lines: Vec::new(),
     };
     let target = Some((symbol.path().to_string(), symbol.kind.to_string()));
-    let mut output = doc.commit(app, "delete", splice, span, target, preview)?;
+    let mut output = doc.commit(app, "delete", splice, deleted, target, preview)?;
     match check {
         ReferenceCheck::Checked { mut section, .. } => {
             if let Some(member) = member {
@@ -578,6 +580,35 @@ async fn delete_symbol(
     app.output.print_success(output);
     finish(app, file, dry_run).await;
     Ok(())
+}
+
+/// The lines a delete takes: the declaration's `span`, and the blank lines
+/// that set it apart from a neighbour it no longer has. Between two
+/// neighbours the shorter run goes and the longer stays, so the gap left is
+/// one the file already had, never the two added up; at the start or the end
+/// of the file there is nothing to set apart, and both go.
+///
+/// A type's first or last member leaves the run on its one side, since where
+/// a type's body opens and closes is not read here.
+fn deleted_lines(lines: &[String], span: &LineRange) -> LineRange {
+    let blank = |line: &&String| line.trim().is_empty();
+    let (before, after) = (
+        &lines[..span.start as usize - 1],
+        &lines[span.end as usize..],
+    );
+    let above = before.iter().rev().take_while(blank).count();
+    let below = after.iter().take_while(blank).count();
+    let (above, below) = if above == before.len() || below == after.len() {
+        (above, below)
+    } else if above < below {
+        (above, 0)
+    } else {
+        (0, below)
+    };
+    LineRange {
+        start: span.start - above as u32,
+        end: span.end + below as u32,
+    }
 }
 
 /// Cap on inline dangling-reference listings; the full set stays one
@@ -614,6 +645,9 @@ enum ReferenceCheck {
 /// invariant 4: when the language can't answer, return a status instead of
 /// implying "none".
 ///
+/// `deleted` is every line the delete takes ([`deleted_lines`]); what it
+/// holds beside the declaration is blank, so it holds no reference.
+///
 /// The section describes the file as the response leaves it. A delete that
 /// is applied moves the edited file's references below the span up by the
 /// lines it removed, and leaves no declaration at the position `refs` would
@@ -623,7 +657,7 @@ enum ReferenceCheck {
 async fn check_dangling_references(
     app: &App,
     addressed: &Addressed,
-    span: &LineRange,
+    deleted: &LineRange,
     dry_run: bool,
 ) -> ReferenceCheck {
     use crate::cli::response::LocationOutput;
@@ -659,15 +693,15 @@ async fn check_dangling_references(
 
     let removed = match dry_run {
         true => 0,
-        false => span.end - span.start + 1,
+        false => deleted.end - deleted.start + 1,
     };
     let dangling: Vec<LocationOutput> = refs
         .data
         .iter()
-        .filter(|r| r.file != file || r.line < span.start || r.line > span.end)
+        .filter(|r| r.file != file || r.line < deleted.start || r.line > deleted.end)
         .map(|r| {
             let mut reference = LocationOutput::from_location(r, app.output.root());
-            if r.file == file && r.line > span.end {
+            if r.file == file && r.line > deleted.end {
                 reference.line -= removed;
                 reference.end_line = reference.end_line.map(|line| line - removed);
             }
@@ -1023,6 +1057,25 @@ mod tests {
     use super::test_support::{lines, sample_symbol};
     use super::*;
     use crate::models::symbol::{Location, SymbolKind};
+
+    /// A delete leaves the longer of the two gaps around the declaration, and
+    /// none where the file begins or ends.
+    #[test]
+    fn a_delete_takes_the_blank_lines_its_neighbours_no_longer_need() {
+        let taken = |text: &[&str], start, end| {
+            let range = deleted_lines(&lines(text), &LineRange { start, end });
+            (range.start, range.end)
+        };
+        let gaps = ["a", "", "", "x", "", "", "b"];
+        assert_eq!(taken(&gaps, 4, 4), (4, 6), "equal gaps");
+        assert_eq!(taken(&["a", "", "x", "", "", "b"], 3, 3), (2, 3));
+        assert_eq!(taken(&["a", "", "", "x", "\t", "b"], 4, 4), (4, 5));
+        assert_eq!(taken(&["a", "x", "", "b"], 2, 2), (2, 2), "one gap stays");
+        assert_eq!(taken(&["a", "x", "b"], 2, 2), (2, 2));
+        assert_eq!(taken(&["", "x", "", "", "b"], 2, 2), (1, 4), "file start");
+        assert_eq!(taken(&["a", "", "", "x", ""], 4, 4), (2, 5), "file end");
+        assert_eq!(taken(&["", "x", "y", ""], 2, 3), (1, 4), "whole file");
+    }
 
     /// The only state that satisfies the no-references precondition: the
     /// check ran, found zero dangling references, with no degradation.

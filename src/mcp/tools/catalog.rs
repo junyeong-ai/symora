@@ -1097,7 +1097,8 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
         ),
         ToolDefinition::mutating(
             "delete_symbol",
-            "Delete the symbol's full definition. Target by file + symbol \
+            "Delete the symbol's full definition, with the blank lines that set it \
+                          apart from a neighbour it no longer has. Target by file + symbol \
                           path (e.g. 'Class/method') or by file:line[:column] — exactly one of \
                           symbol or line. Reports the references outside the deleted span that \
                           would dangle as dangling_references, at their positions in the file \

@@ -2509,10 +2509,49 @@ fn a_whole_line_edit_takes_all_the_syntax_of_a_declaration() {
     ] {
         let preview = json_ok(
             root,
-            &["edit", "delete", file, "--symbol", symbol, "--dry-run"],
+            &[
+                "edit",
+                "replace-body",
+                file,
+                "--symbol",
+                symbol,
+                "--body",
+                "x",
+                "--dry-run",
+            ],
         );
         assert_eq!(preview["lines"]["start"], start, "{preview}");
         assert_eq!(preview["lines"]["end"], end, "{preview}");
+    }
+}
+
+/// The lines a delete names are the ones it takes, the blank ones beside the
+/// declaration included, so the preview, the answer and the file agree.
+#[test]
+fn a_delete_names_every_line_it_takes() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("m.py");
+    let one = "def one():\n    return 1\n";
+    let two = "def two():\n    return 2\n";
+    let source = format!("{one}\ndef gone():\n    return 0\n\n\n{two}");
+    std::fs::write(&file, &source).unwrap();
+    std::fs::create_dir(dir.path().join(".symora")).unwrap();
+    std::fs::write(
+        dir.path().join(".symora/config.toml"),
+        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+    )
+    .unwrap();
+    let delete = ["edit", "delete", "m.py", "--symbol", "gone"];
+    let preview = json_ok(dir.path(), &[&delete[..], &["--dry-run"]].concat());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+    let applied = json_ok(dir.path(), &delete);
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        format!("{one}\n\n{two}")
+    );
+    for answer in [&preview, &applied] {
+        assert_eq!(answer["lines"]["start"], 3, "{answer}");
+        assert_eq!(answer["lines"]["end"], 5, "{answer}");
     }
 }
 
@@ -3850,9 +3889,12 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
     let listed = &applied["dangling_references"];
     assert_eq!(listed["count"], 56, "{applied}");
     assert_eq!(listed["items"][0]["file"], "a.py", "{applied}");
+    let line = listed["items"][0]["line"].as_u64().unwrap() as usize;
+    let left = std::fs::read_to_string(dir.path().join("a.py")).unwrap();
     assert_eq!(
-        listed["items"][0]["line"], 4,
-        "two lines were removed above it: {applied}"
+        left.lines().nth(line - 1),
+        Some("    return helper()"),
+        "the reference stands where the file now holds it: {applied}"
     );
     assert_eq!(listed["items"][1]["file"], "b.py", "{applied}");
     assert_eq!(
@@ -3873,8 +3915,6 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
             .any(|hint| hint.as_str().unwrap().ends_with(search)),
         "{applied}"
     );
-    let left = std::fs::read_to_string(dir.path().join("a.py")).unwrap();
-    assert_eq!(left.lines().nth(3), Some("    return helper()"), "{left}");
 }
 
 /// A call chain runs between functions, methods and constructors, so finding

@@ -19,7 +19,8 @@ pub struct EditOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_kind: Option<String>,
     /// Affected line span in the original file: the replaced span for
-    /// replacements, the anchor span for inserts.
+    /// replacements, the anchor span for inserts, and for a delete every line
+    /// it takes, the blank ones beside the declaration included.
     pub lines: LineRange,
     pub bytes_changed: i64,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
