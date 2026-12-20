@@ -119,6 +119,7 @@ fn search_response<T>(
         rows: _,
         stale_files,
         covered,
+        currency,
         unread_paths,
     } = page;
     wire::SearchResponse {
@@ -126,6 +127,7 @@ fn search_response<T>(
         items,
         stale_files: stale_files.clone(),
         covered: covered.iter().map(|l| l.lsp_id().to_string()).collect(),
+        currency: currency.clone(),
         unread_paths: unread_paths.clone(),
     }
 }
@@ -175,13 +177,6 @@ pub(super) async fn handle_index_status(
 ) -> Result<serde_json::Value, RpcError> {
     let stats = ctx.store.index_status().await.map_err(RpcError::from)?;
     serde_json::to_value(stats).map_err(RpcError::from)
-}
-
-pub(super) async fn handle_tree_currency(
-    ctx: &ProjectContext,
-) -> Result<serde_json::Value, RpcError> {
-    let currency = ctx.store.tree_currency().await.map_err(RpcError::from)?;
-    serde_json::to_value(currency).map_err(RpcError::from)
 }
 
 pub(super) async fn handle_indexed_languages(

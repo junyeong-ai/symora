@@ -1,4 +1,4 @@
-pub const SCHEMA_VERSION: i32 = 7;
+pub const SCHEMA_VERSION: i32 = 8;
 
 /// What each connection holds for itself, a reader's as much as the writer's.
 /// None of it writes the file, so setting it up never waits on another
@@ -28,7 +28,7 @@ PRAGMA auto_vacuum = INCREMENTAL;
 
 /// Stamped on a new file once [`INIT_SCHEMA`] has given it the shape, so a
 /// run cut off before then leaves a file the next open still treats as new.
-pub const SCHEMA_STAMP: &str = "PRAGMA user_version = 7;";
+pub const SCHEMA_STAMP: &str = "PRAGMA user_version = 8;";
 
 /// The store's shape, run on every open. Each statement leaves in place what
 /// it finds there, so on a file that holds the shape it writes nothing and
@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS meta (
 CREATE TABLE IF NOT EXISTS unread_paths (
     path TEXT PRIMARY KEY,
     is_file INTEGER NOT NULL
+);
+
+-- All discovered files, including non-text and oversized files whose
+-- declarations and content the index deliberately does not hold.
+CREATE TABLE IF NOT EXISTS tree_entries (
+    path TEXT PRIMARY KEY,
+    stamp TEXT
 );
 
 CREATE TABLE IF NOT EXISTS files (

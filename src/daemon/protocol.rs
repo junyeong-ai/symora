@@ -215,7 +215,6 @@ pub mod methods {
     pub const INDEX_BUILD: &str = "index_build";
     pub const INDEX_STATUS: &str = "index_status";
     pub const INDEXED_LANGUAGES: &str = "indexed_languages";
-    pub const TREE_CURRENCY: &str = "tree_currency";
     pub const INDEX_CLEAR: &str = "index_clear";
 
     /// Whether a request's answer belongs to the command that sends it, so

@@ -58,7 +58,7 @@ symora map summary                          # 저장소 개요
 symora context src/auth/service.ts:42 --body # 알고 있는 심볼 확인
 symora impact src/auth/service.ts:42        # 변경 영향 범위
 
-# 심볼 찾기: git 작업 트리에서는 첫 검색이 인덱스를 빌드하고, 이후 검색은 그 인덱스를 읽음
+# 심볼 찾기: git 작업 트리에서는 범위를 지정하지 않은 첫 검색이 인덱스를 빌드함
 symora search symbols AuthService
 symora search index build                   # 소스 변경 후 증분 갱신
 ```
@@ -389,9 +389,9 @@ symora diagnostics src/services/checkout.ts --with-context --with-suggestions
 
 ## 검색 인덱스
 
-Symora는 프로젝트마다 디스크에 저장하는 SQLite 인덱스(`.symora/store.db`)를 둡니다. `.symora/`는 빌드(명시적 빌드, 또는 git 작업 트리에서의 첫 심볼 검색)와 편집만 만들며, 그것이 없는 트리에서 읽기만 하는 명령은 아무것도 쓰지 않습니다. Symora가 `.symora/`에 쓰는 `.gitignore`는 인덱스와 잠금 파일을 커밋에서 빼고, 그 안에 둔 `config.toml`과 `ignore`는 커밋할 수 있게 남깁니다.
+Symora는 프로젝트마다 디스크에 저장하는 SQLite 인덱스(`.symora/store.db`)를 둡니다. `.symora/`는 빌드(명시적 빌드, 또는 git 작업 트리에서 범위를 지정하지 않은 첫 심볼 검색)와 편집만 만들며, 그것이 없는 트리에서 읽기만 하는 명령은 아무것도 쓰지 않습니다. Symora가 `.symora/`에 쓰는 `.gitignore`는 인덱스와 잠금 파일을 커밋에서 빼고, 그 안에 둔 `config.toml`과 `ignore`는 커밋할 수 있게 남깁니다.
 
-인덱스는 마지막 빌드의 스냅샷입니다. 최신성 검사는 파일 크기 정책과 경로·크기·수정 시각을 비교하므로, 이 값들이 그대로인 변경은 검사에 드러나지 않습니다. 그런 변경은 재빌드해야 반영됩니다. 목록의 `stale` 플래그는 빌드 이후 바뀐 파일에서 읽은 행이 있다는 뜻이며, 빌드가 보지 못한 새 파일은 어떤 행으로도 드러나지 않습니다. 인덱스가 답한 결과에는 빈 결과를 포함해 빌드 이후 파일이 바뀐 언어를 지목하는 최신성 `hints`가 붙고, `next_commands`에 `symora search index build`가 담깁니다.
+인덱스는 마지막 빌드와 개별 파일 갱신 결과의 스냅샷입니다. 최신성 검사는 파일 크기 정책과 경로·크기·수정 시각을 비교하므로, 이 값들이 그대로인 변경은 검사에 드러나지 않습니다. 그런 변경은 재빌드해야 반영됩니다. 목록의 `stale` 플래그는 빌드 이후 바뀐 파일에서 읽은 행이 있다는 뜻이며, 빌드가 보지 못한 새 파일은 어떤 행으로도 드러나지 않습니다. 인덱스가 답한 결과에는 빈 결과를 포함해 빌드 이후 파일이 바뀐 언어를 지목하는 최신성 `hints`가 붙고, `next_commands`에 `symora search index build`가 담깁니다.
 
 ```bash
 symora search index build               # 증분: 변경된 파일만, 삭제된 파일 정리
@@ -400,7 +400,7 @@ symora search index status              # languages(인덱스가 다루는 언�
 symora search index clear
 ```
 
-인덱스가 없으면 내용 검색은 파일을 스캔합니다. git 작업 트리(클론, 그 안의 디렉터리, 연결된 worktree나 submodule — `git rev-parse --is-inside-work-tree`가 판단하는 대로)에서는 첫 심볼 검색이 인덱스를 빌드한 뒤(`search index build`와 같은 증분 빌드) 그 인덱스로 답합니다. 이미 진행 중인 빌드를 만난 검색은 빌드를 새로 시작하지 않고 그 빌드를 기다립니다. 빌드와 기다림은 검색 자신의 `lsp.timeout_secs` 예산(기본 60초), 곧 language server에 묻는 데 쓰는 예산을 소비하며, 프로세스 안에서든 daemon을 거치든 같습니다. 인덱스가 완성되기 전에 예산이 다하면 답은 인덱스가 참여하지 않았다고 알리고, language server에는 묻지 않으며(각 언어는 `not_consulted`), 빌드는 계속됩니다. daemon은 빌드를 계속 진행하고, 프로세스 안에서 끊긴 빌드는 멈춘 곳부터 이어서 진행합니다. 다음 검색이 그 빌드를 이어 가고, 예산의 제한을 받지 않는 `symora search index build`는 진행 중인 빌드를 기다린 뒤 빌드를 마칩니다. 한 번 실행하고 끝나는 명령은 끊은 빌드의 마지막 단계를 되돌리고 예산 안에 종료하므로, 프로세스 안에서는 마지막 단계만으로 예산을 넘기는 빌드를 `search index build`만이 마칩니다. 작업 트리 밖(홈 디렉터리, 다운로드 폴더, 압축을 푼 tarball, `.git` 없는 CI 체크아웃)에서는 요청받지 않은 빌드를 하지 않습니다. language server로 답하되(워크스페이스 분석을 마치기 전에는 비어 있을 수 있음), 인덱스가 답에 참여하지 않았다는 hint와 함께 `symora search index build`를 해결 방법으로 알려 줍니다. 작업 트리 안에서도 인덱스를 빌드할 수 없으면(쓸 수 없는 `.symora/`) language server로 답하고, hints가 그렇게 알려 줍니다. `--force`는 전체 재빌드에만 사용합니다.
+인덱스가 없으면 내용 검색은 파일을 스캔합니다. 범위를 지정한 심볼 검색은 전체 인덱스를 빌드하지 않고 현재 선언을 읽습니다. git 작업 트리(클론, 그 안의 디렉터리, 연결된 worktree나 submodule — `git rev-parse --is-inside-work-tree`가 판단하는 대로)에서는 범위를 지정하지 않은 첫 심볼 검색이 인덱스를 빌드한 뒤(`search index build`와 같은 증분 빌드) 그 인덱스로 답합니다. 이미 진행 중인 빌드를 만난 검색은 빌드를 새로 시작하지 않고 그 빌드를 기다립니다. 빌드와 기다림은 검색 자신의 `lsp.timeout_secs` 예산(기본 60초), 곧 language server에 묻는 데 쓰는 예산을 소비하며, 프로세스 안에서든 daemon을 거치든 같습니다. 인덱스가 완성되기 전에 예산이 다하면 답은 인덱스가 참여하지 않았다고 알리고, language server에는 묻지 않으며(각 언어는 `not_consulted`), 빌드는 계속됩니다. daemon은 빌드를 계속 진행하고, 프로세스 안에서 끊긴 빌드는 멈춘 곳부터 이어서 진행합니다. 다음 검색이 그 빌드를 이어 가고, 예산의 제한을 받지 않는 `symora search index build`는 진행 중인 빌드를 기다린 뒤 빌드를 마칩니다. 한 번 실행하고 끝나는 명령은 끊은 빌드의 마지막 단계를 되돌리고 예산 안에 종료하므로, 프로세스 안에서는 마지막 단계만으로 예산을 넘기는 빌드를 `search index build`만이 마칩니다. 작업 트리 밖(홈 디렉터리, 다운로드 폴더, 압축을 푼 tarball, `.git` 없는 CI 체크아웃)에서는 요청받지 않은 빌드를 하지 않습니다. language server로 답하되(워크스페이스 분석을 마치기 전에는 비어 있을 수 있음), 인덱스가 답에 참여하지 않았다는 hint와 함께 `symora search index build`를 해결 방법으로 알려 줍니다. 작업 트리 안에서도 인덱스를 빌드할 수 없으면(쓸 수 없는 `.symora/`) language server로 답하고, hints가 그렇게 알려 줍니다. `--force`는 전체 재빌드에만 사용합니다.
 
 ---
 
@@ -513,7 +513,7 @@ symora mcp tools --profile read-only             # read-only 서버가 노출할
 
 `setup mcp`는 전체 도구를 노출하는 서버를 연결합니다. read-only 서버로 쓰려면 호스트 설정의 인자에 `--profile read-only`를 추가하세요.
 
-`mcp tools`는 `tools/list`가 돌려주는 것과 같은 카탈로그를 출력하므로, 서버를 띄우지 않고도 기계가 읽을 수 있는 기능 목록을 얻을 수 있습니다. 입력 스키마는 모든 도구에, 출력 스키마는 그것을 선언한 도구에 실리며, 출력 스키마는 대응하는 CLI 명령의 JSON에도 그대로 적용됩니다. 소스를 고치거나 요청받아 인덱스를 빌드하는 도구는 두 곳에 표시되고(description의 `Mutates`, `annotations.readOnlyHint: false`), 그중 소스를 고치는 도구는 모두 `dry_run`을 지원합니다(인덱스만 다시 만드는 `build_index`는 제외). full 프로필의 `search_symbols`는 git 작업 트리에서 CLI처럼 첫 검색이 없는 인덱스를 빌드합니다. read-only 프로필은 아무것도 쓰지 않으므로, 그 `search_symbols`는 인덱스를 빌드하지 않고 이미 진행 중인 빌드만 기다리며, 인덱스가 답에 참여하지 않은 이유를 알려 줍니다. MCP 2026-07-28 사양의 요청별 메타데이터 흐름과 그 이전 사양의 initialize 흐름을 모두 지원합니다. HTTP는 loopback 주소에만 바인딩하며 원격 연결은 인증 프록시를 통해 구성하세요.
+`mcp tools`는 `tools/list`가 돌려주는 것과 같은 카탈로그를 출력하므로, 서버를 띄우지 않고도 기계가 읽을 수 있는 기능 목록을 얻을 수 있습니다. 입력 스키마는 모든 도구에, 출력 스키마는 그것을 선언한 도구에 실리며, 출력 스키마는 대응하는 CLI 명령의 JSON에도 그대로 적용됩니다. 소스를 고치거나 요청받아 인덱스를 빌드하는 도구는 두 곳에 표시되고(description의 `Mutates`, `annotations.readOnlyHint: false`), 그중 소스를 고치는 도구는 모두 `dry_run`을 지원합니다(인덱스만 다시 만드는 `build_index`는 제외). full 프로필의 `search_symbols`는 git 작업 트리에서 범위를 지정하지 않은 첫 검색이 없는 인덱스를 빌드합니다. read-only 프로필은 아무것도 쓰지 않으므로, 그 `search_symbols`는 인덱스를 빌드하지 않으며, git 작업 트리에 인덱스가 없으면 현재 소스를 읽습니다. MCP 2026-07-28 사양의 요청별 메타데이터 흐름과 그 이전 사양의 initialize 흐름을 모두 지원합니다. HTTP는 loopback 주소에만 바인딩하며 원격 연결은 인증 프록시를 통해 구성하세요.
 
 ---
 

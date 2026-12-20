@@ -132,8 +132,8 @@ mod tests {
     }
 
     /// A read-only server writes nothing, so its symbol search leaves a git
-    /// work tree no index was built for as it found it, and says why the
-    /// index took no part. The full profile's search builds one there, which
+    /// work tree no index was built for as it found it, while reading its
+    /// declarations. The full profile's search builds one there, which
     /// is what makes the read-only half a test of the gate rather than of an
     /// environment where no build could run.
     #[tokio::test]
@@ -176,12 +176,10 @@ mod tests {
             );
             match builds {
                 true => assert_eq!(answer["items"][0]["backend"], "index", "{answer}"),
-                false => assert!(
-                    answer["hints"][0]
-                        .as_str()
-                        .is_some_and(|hint| hint.contains("read-only MCP server")),
-                    "{answer}"
-                ),
+                false => {
+                    assert_eq!(answer["count"], 1, "{answer}");
+                    assert_eq!(answer["items"][0]["backend"], "ast", "{answer}");
+                }
             }
         }
     }

@@ -22,7 +22,7 @@
 //!   project with one is trusted to declare its own ignores, so a tracked
 //!   `vendor/`/`build/` stays indexed;
 //! - hidden entries are excluded by default, independently of gitignore rules.
-//!   Explicit search roots include hidden paths within those roots;
+//!   Content and AST searches include hidden paths within explicit roots;
 //!   `.git` and `.symora` metadata remain excluded in every scope.
 //!
 //! Machine-local git state — the global `core.excludesFile` and
@@ -98,6 +98,7 @@ pub struct FileFilter {
 struct Policy {
     root: PathBuf,
     explicit_paths: Option<Vec<PathBuf>>,
+    include_hidden: bool,
     /// `.symora/ignore`, rooted at the project root (a root-anchored source).
     symora_ignore: Option<Gitignore>,
     /// Whether the built-in [`DEFAULT_IGNORE_PATTERNS`] apply — true exactly when
@@ -125,14 +126,18 @@ impl FileFilter {
     /// Build the ignore policy for `root` — a point-in-time snapshot of the
     /// tree's ignore-source files (see the type doc); rebuild after they change.
     pub fn new(root: impl AsRef<Path>) -> Self {
-        Self::scoped(root.as_ref(), None)
+        Self::scoped(root.as_ref(), None, false)
     }
 
     pub fn for_paths(root: &Path, paths: Vec<PathBuf>) -> Self {
-        Self::scoped(root, Some(paths))
+        Self::scoped(root, Some(paths), true)
     }
 
-    fn scoped(root: &Path, explicit_paths: Option<Vec<PathBuf>>) -> Self {
+    pub fn for_visible_paths(root: &Path, paths: Vec<PathBuf>) -> Self {
+        Self::scoped(root, Some(paths), false)
+    }
+
+    fn scoped(root: &Path, explicit_paths: Option<Vec<PathBuf>>, include_hidden: bool) -> Self {
         let root = root.to_path_buf();
         let symora_ignore = load_symora_ignore(&root);
         let apply_defaults = !root.join(".gitignore").is_file();
@@ -140,6 +145,7 @@ impl FileFilter {
             inner: Arc::new(Policy {
                 root,
                 explicit_paths,
+                include_hidden,
                 symora_ignore,
                 apply_defaults,
                 gitignore_cache: Mutex::new(HashMap::new()),
@@ -275,7 +281,7 @@ impl Policy {
         if rel
             .components()
             .any(|component| matches!(component.as_os_str().to_str(), Some(".git" | ".symora")))
-            || (self.explicit_paths.is_none() && rel.components().any(is_hidden_component))
+            || (!self.include_hidden && rel.components().any(is_hidden_component))
         {
             return true;
         }

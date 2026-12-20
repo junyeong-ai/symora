@@ -305,7 +305,12 @@ pub enum LowerBound {
     /// The command's language-server budget (`lsp.timeout_secs`, in seconds)
     /// ran out on a hop of a call-graph walk, so `failed_hops` marks hops
     /// that hold nothing because no answer came, not because there is none.
-    WalkTimedOut { secs: u64 },
+    WalkTimedOut {
+        secs: u64,
+    },
+    SourceSearchTimedOut {
+        secs: u64,
+    },
     /// A language server answered these languages for the whole workspace and
     /// the answer was confined to the requested paths afterwards, so matches
     /// inside them that a capped answer held back are not counted.
@@ -370,6 +375,9 @@ impl LowerBound {
                  [lsp] in .symora/config.toml{} to take them",
                 narrowing.map_or(String::new(), |narrowing| format!(", or {narrowing},"))
             ),
+            Self::SourceSearchTimedOut { secs } => format!(
+                "The search budget (lsp.timeout_secs = {secs}) ran out before every file was read, so the count is a lower bound; narrow the search with --path or --lang"
+            ),
             Self::WalkTimedOut { secs } => format!(
                 "The language-server budget (lsp.timeout_secs = {secs}) ran out before every \
                  hop of the call graph was answered, so the hops failed_hops marks hold none and \
@@ -431,7 +439,8 @@ impl LowerBound {
             | Self::LiveFileNotDescribed
             | Self::AnalysisCapped { .. }
             | Self::AnalysisTimedOut { .. }
-            | Self::WalkTimedOut { .. } => None,
+            | Self::WalkTimedOut { .. }
+            | Self::SourceSearchTimedOut { .. } => None,
         }
     }
 }
@@ -491,6 +500,7 @@ impl WorkspaceSearchRoute {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisclosureRoute {
     IndexConsulted,
+    SourceScan,
     WorkspaceOnly(WorkspaceSearchRoute),
 }
 
@@ -532,6 +542,9 @@ pub fn symbol_coverage_hints(shortfall: &[Uncovered], route: DisclosureRoute) ->
                     match route {
                         DisclosureRoute::IndexConsulted => format!(
                             "This result is not authoritative for {lang}: the index did not answer for it and its language server is unavailable{why}"
+                        ),
+                        DisclosureRoute::SourceScan => format!(
+                            "This result is not authoritative for {lang}: file declarations could not be read{why}"
                         ),
                         DisclosureRoute::WorkspaceOnly(_) => format!(
                             "This result is not authoritative for {lang}: its workspace symbol lookup failed{why}"
@@ -672,7 +685,7 @@ pub fn symbol_coverage_next_commands(
         };
     }
     match route {
-        DisclosureRoute::IndexConsulted => literal_query(query)
+        DisclosureRoute::IndexConsulted | DisclosureRoute::SourceScan => literal_query(query)
             .map(|literal| {
                 format!(
                     "symora search content --lang {lang}{paths} -- {}",
@@ -1114,14 +1127,15 @@ pub fn relative_unread_paths(ctx: &OutputContext, paths: &[UnreadPath]) -> Vec<U
 /// not read yet may be outside it.
 pub async fn index_currency_disclosure(
     store: &dyn crate::services::store::StoreService,
+    currency: &TreeCurrency,
     languages: &[Language],
 ) -> Vec<(String, String)> {
     if languages.is_empty() {
         return Vec::new();
     }
-    let (qualified, state) = match store.tree_currency().await {
-        Ok(TreeCurrency::Current) => return Vec::new(),
-        Ok(TreeCurrency::Behind(behind)) => (
+    let (qualified, state) = match currency {
+        TreeCurrency::Current => return Vec::new(),
+        TreeCurrency::Behind(behind) => (
             languages
                 .iter()
                 .copied()
@@ -1129,16 +1143,10 @@ pub async fn index_currency_disclosure(
                 .collect::<Vec<_>>(),
             "is behind the working tree",
         ),
-        Ok(TreeCurrency::Unknown) => (
+        TreeCurrency::Unknown => (
             languages.to_vec(),
             "cannot be compared with the working tree",
         ),
-        Err(error) => {
-            return vec![(
-                format!("Could not verify index currency: {error}"),
-                "symora search index status".to_string(),
-            )];
-        }
     };
     if qualified.is_empty() {
         return Vec::new();

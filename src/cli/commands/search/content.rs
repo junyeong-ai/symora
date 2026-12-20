@@ -183,7 +183,8 @@ pub async fn execute_content_search(
             // read now leads what a past build could not.
             let lower_bounds = ordered_bounds(scan_bound, index_bounds);
             let currency =
-                index_currency_disclosure(app.store.as_ref(), &answered_from_index).await;
+                index_currency_disclosure(app.store.as_ref(), &page.currency, &answered_from_index)
+                    .await;
             let section = finish_content_search(
                 items,
                 count,

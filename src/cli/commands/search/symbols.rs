@@ -9,9 +9,9 @@ use crate::cli::OutputContext;
 use crate::cli::OutputError;
 use crate::cli::response::disclosure::{
     Cap, DisclosureRoute, IndexAbsence, LiveLookup, LowerBound, SymbolRerun, Uncovered,
-    WorkspaceSearchRoute, coverage_shortfall, index_currency_disclosure, index_holes_bound,
-    literal_query, ordered_bounds, path_flags, relative_stale_files, unindexed_live_disclosure,
-    with_coverage_disclosure,
+    WorkspaceSearchRoute, as_paths, coverage_shortfall, index_currency_disclosure,
+    index_holes_bound, literal_query, ordered_bounds, path_flags, relative_paths,
+    relative_stale_files, unindexed_live_disclosure, with_coverage_disclosure,
 };
 use crate::cli::response::{CoverageGap, Section, SymbolSource};
 use crate::cli::symbol_discovery::{
@@ -262,8 +262,19 @@ pub async fn execute_symbol_search(app: &App, request: SymbolQuery<'_>) -> Resul
         within: &within,
         source,
         limit,
-        index_writes,
+        index_writes: if !within.is_empty() && !workspace_symbols {
+            IndexWrites::Refused
+        } else {
+            index_writes
+        },
     };
+
+    if !workspace_symbols
+        && !within.is_empty()
+        && within.iter().all(|path| !app.root().join(path).is_dir())
+    {
+        return search_source(app, &search).await;
+    }
 
     // `*` wildcards are the file-tree matcher's syntax; neither the LIKE index
     // nor the LSP workspace search honors them (they would fuzzy-strip the star
@@ -307,6 +318,9 @@ pub async fn execute_symbol_search(app: &App, request: SymbolQuery<'_>) -> Resul
     .await
     {
         Ok(page) => {
+            if scoped_needs_source(&search, &page, &detected) {
+                return search_source(app, &search).await;
+            }
             let mut count = page.total;
             let stale_files = relative_stale_files(ctx, &page.stale_files);
             let mut candidates: Vec<SymbolResultOutput> = page
@@ -361,6 +375,7 @@ pub async fn execute_symbol_search(app: &App, request: SymbolQuery<'_>) -> Resul
             route_facts.extend(
                 index_currency_disclosure(
                     app.store.as_ref(),
+                    &page.currency,
                     &search.currency_languages(covered.clone(), &detected),
                 )
                 .await,
@@ -391,6 +406,11 @@ pub async fn execute_symbol_search(app: &App, request: SymbolQuery<'_>) -> Resul
         // opened at all. Live LSP workspace symbols answer in its place, and
         // the route says which it was — one is cured by waiting, the others
         // by neither a wait nor a build.
+        Err(IndexAbsence::ReadOnly)
+            if !search.within.is_empty() || outside_work_tree(app.root()).await.is_none() =>
+        {
+            return search_source(app, &search).await;
+        }
         Err(absence) => {
             // A daemon that was never reached says nothing about the store, so
             // there is nothing to answer around: it is reported as itself.
@@ -412,6 +432,241 @@ pub async fn execute_symbol_search(app: &App, request: SymbolQuery<'_>) -> Resul
         }
     }
 
+    Ok(())
+}
+
+fn scoped_needs_source(
+    search: &SymbolSearch<'_>,
+    page: &SearchPage<SymbolSearchResult>,
+    detected: &DetectedLanguages,
+) -> bool {
+    !search.within.is_empty()
+        && (page.currency != crate::services::store::TreeCurrency::Current
+            || !page.unread_paths.is_empty()
+            || detected
+                .languages
+                .iter()
+                .any(|language| !page.covered.contains(language)))
+}
+
+/// A confined search reads the requested files now. The same read-only
+/// scan also answers a fresh work tree where creating an index is forbidden.
+async fn search_source(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
+    let ctx = &app.output;
+    let languages: Vec<Language> = match search.language {
+        Some(language) => vec![Language::parse_or_default(language)],
+        None => Language::all()
+            .into_iter()
+            .filter(|language| language.is_code())
+            .collect(),
+    };
+    let extensions: Vec<&str> = languages
+        .iter()
+        .flat_map(|lang| lang.extensions().iter().copied())
+        .collect();
+    let filter = if search.within.is_empty() {
+        FileFilter::new(app.root())
+    } else {
+        FileFilter::for_visible_paths(
+            app.root(),
+            search
+                .within
+                .iter()
+                .map(|path| app.root().join(path))
+                .collect(),
+        )
+    };
+    let discovery = filter.discover_files(&extensions);
+    let mut files = discovery.files;
+    files.sort();
+    let mut unread = discovery.unreadable;
+    let mut failures = Vec::new();
+    let mut skipped = Vec::new();
+    let mut candidates = Vec::new();
+    let mut count = 0;
+    let mut timed_out = false;
+    let budget_secs = app.config().lsp.timeout_secs;
+    let deadline = crate::infra::deadline::expires_at(std::time::Duration::from_secs(budget_secs));
+    let query = search.query;
+    let path_query = looks_like_symbol_path(query);
+    let document_first = path_query
+        && !search.within.is_empty()
+        && search
+            .within
+            .iter()
+            .all(|path| !app.root().join(path).is_dir());
+    let selection = SymbolFilter {
+        pattern: path_query.then_some(query),
+        include_kinds: search.kind.as_ref().map(std::slice::from_ref),
+        ..SymbolFilter::default()
+    };
+    for file in files {
+        if deadline.is_some_and(|end| tokio::time::Instant::now() >= end) {
+            timed_out = true;
+            break;
+        }
+        let language = Language::from_path(&file);
+        match tokio::fs::metadata(&file).await {
+            Ok(meta) if meta.len() > app.config().search.max_file_size_bytes() => continue,
+            Ok(_) => {}
+            Err(error) => {
+                if crate::infra::hides_content(&error) {
+                    unread.push(file);
+                }
+                continue;
+            }
+        }
+        let (symbols, backend, content) = if SymbolExtractor::is_supported(language) {
+            let content = match tokio::fs::read_to_string(&file).await {
+                Ok(content) if !content.contains('\0') => content,
+                Ok(_) => continue,
+                Err(error) => {
+                    if crate::infra::hides_text(&error) {
+                        unread.push(file);
+                    }
+                    continue;
+                }
+            };
+            // A path addressing declarations in a known file keeps the
+            // document-symbol semantics of `symbols --symbol`. The grammar
+            // supplies a declaration the server does not read or cannot serve.
+            let document = if document_first {
+                let options = FindSymbolsOptions::default().with_depth(u32::MAX);
+                let options = if search.source == SymbolSource::Location {
+                    options
+                } else {
+                    options.with_body()
+                };
+                crate::cli::declared_addressing(app, &file, options, |symbols| {
+                    !selection.matches(symbols).is_empty()
+                })
+                .await
+                .ok()
+            } else {
+                None
+            };
+            match document {
+                Some(answer) => {
+                    let backend = match answer.backend {
+                        SymbolBackend::Document => "document",
+                        SymbolBackend::Ast => "ast",
+                    };
+                    (answer.symbols, backend, None)
+                }
+                None => {
+                    let symbols = match search.source {
+                        SymbolSource::Location => {
+                            SymbolExtractor::shared().extract(&file, &content, language)
+                        }
+                        _ => SymbolExtractor::shared()
+                            .extract_with_signatures(&file, &content, language),
+                    };
+                    (symbols, "ast", Some(content))
+                }
+            }
+        } else {
+            if skipped.contains(&language) {
+                continue;
+            }
+            let options = FindSymbolsOptions::default().with_depth(u32::MAX);
+            let options = if search.source == SymbolSource::Location {
+                options
+            } else {
+                options.with_body()
+            };
+            match app.lsp.find_symbols(&file, options).await {
+                Ok(mut symbols) => {
+                    Symbol::compute_paths_for_all(&mut symbols);
+                    (symbols, "document", None)
+                }
+                Err(LspError::FileNotText { .. } | LspError::FileTooLarge { .. }) => continue,
+                Err(error) => {
+                    if error.is_unsupported()
+                        || matches!(
+                            error,
+                            LspError::ServerNotInstalled { .. } | LspError::ServerNotConsulted
+                        )
+                    {
+                        skipped.push(language);
+                    }
+                    failures.push((language, error));
+                    continue;
+                }
+            }
+        };
+        let mut matched = selection.matches(&symbols);
+        if !path_query {
+            matched.retain(|symbol| {
+                crate::cli::symbol_discovery::symbol_match_priority(
+                    query,
+                    &symbol.name,
+                    symbol.path(),
+                ) > 0
+            });
+        }
+        if matched.is_empty() {
+            continue;
+        }
+        count += matched.len();
+        if matched.len() > search.limit {
+            sort_by_rank(&mut matched, query, app.test_scope());
+            matched.truncate(search.limit);
+        }
+        if search.source == SymbolSource::Body
+            && let Some(content) = content
+        {
+            Symbol::attach_bodies(&mut matched, &content);
+        }
+        for symbol in matched {
+            let signature = symbol.signature.clone();
+            let body = symbol.body.clone();
+            let mut row = live_result_output(symbol, backend, query, app);
+            if search.source != SymbolSource::Location {
+                row.signature = signature;
+            }
+            if search.source == SymbolSource::Body {
+                row.body = body;
+            }
+            candidates.push(row);
+        }
+        if candidates.len() > search.limit {
+            sort_by_rank(&mut candidates, query, app.test_scope());
+            candidates.truncate(search.limit);
+        }
+    }
+    let mut bounds = Vec::new();
+    if !unread.is_empty() {
+        bounds.push(LowerBound::ScanCouldNotReadPaths(relative_paths(
+            ctx,
+            &as_paths(&unread),
+        )));
+    }
+    if timed_out {
+        bounds.push(LowerBound::SourceSearchTimedOut { secs: budget_secs });
+    }
+    let shortfall = coverage_shortfall(
+        &[],
+        LiveLookup::Ran {
+            failures: &failures,
+            skipped: &[],
+        },
+    );
+    let section = with_coverage_disclosure(
+        finish_symbol_search(candidates, count, search, app.test_scope(), &shortfall),
+        &shortfall,
+        search.rerun(),
+        DisclosureRoute::SourceScan,
+        &bounds,
+        &[],
+    );
+    let body_paths: Vec<String> = section
+        .items
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.body.is_some())
+        .map(|(index, _)| format!("/items/{index}/body"))
+        .collect();
+    ctx.print_source(section, &body_paths, None);
     Ok(())
 }
 
@@ -469,6 +724,11 @@ async fn execute_glob_symbol_search(app: &App, search: &SymbolSearch<'_>) -> Res
             );
             return Ok(());
         }
+        Err(IndexAbsence::ReadOnly)
+            if !search.within.is_empty() || outside_work_tree(app.root()).await.is_none() =>
+        {
+            return search_source(app, search).await;
+        }
         Err(IndexAbsence::ReadOnly) => {
             ctx.print_error(
                 OutputError::not_found(
@@ -517,6 +777,9 @@ async fn execute_glob_symbol_search(app: &App, search: &SymbolSearch<'_>) -> Res
     // No live lookup runs on this route, so the index answers for everything
     // its scope covers — including the zeroes.
     let detected = resolve_search_languages(app, language, within);
+    if scoped_needs_source(search, &page, &detected) {
+        return search_source(app, search).await;
+    }
     let lower_bounds = ordered_bounds(
         detected.shortfall(ctx),
         index_holes_bound(ctx, &page.unread_paths, &covered),
@@ -540,6 +803,7 @@ async fn execute_glob_symbol_search(app: &App, search: &SymbolSearch<'_>) -> Res
     // Wildcards consult only the index, including for positive results.
     let currency_facts = index_currency_disclosure(
         app.store.as_ref(),
+        &page.currency,
         &search.currency_languages(covered.clone(), &detected),
     )
     .await;
@@ -646,6 +910,7 @@ async fn execute_workspace_symbol_search(
     let mut stale_files: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut changed = ChangedFiles::default();
     let mut index_consulted = false;
+    let mut index_currency = crate::services::store::TreeCurrency::Unknown;
     let mut index_covered: Vec<Language> = Vec::new();
     let mut index_bounds: Vec<LowerBound> = Vec::new();
     let mut lower_bounds: Vec<LowerBound> = Vec::new();
@@ -724,6 +989,11 @@ async fn execute_workspace_symbol_search(
         // confirmed. The route becomes what kept the index out, so the remedy
         // fits the state rather than the query that asked — a path query
         // prescribing a build to an index still building otherwise.
+        Some(Err(IndexAbsence::ReadOnly))
+            if !search.within.is_empty() || outside_work_tree(app.root()).await.is_none() =>
+        {
+            return search_source(app, search).await;
+        }
         Some(Err(absence)) => {
             // Except when the store never answered at all, which is the
             // transport failing and is reported as itself.
@@ -739,7 +1009,11 @@ async fn execute_workspace_symbol_search(
         None => None,
     };
     if let Some(page) = page {
+        if scoped_needs_source(search, &page, detected) {
+            return search_source(app, search).await;
+        }
         index_consulted = true;
+        index_currency = page.currency.clone();
         index_covered = page.covered.clone();
         // A vouched language is one this answer stopped asking about live, so
         // the index is its authority here exactly as on the plain route — a
@@ -842,6 +1116,7 @@ async fn execute_workspace_symbol_search(
     route_facts.extend(
         index_currency_disclosure(
             app.store.as_ref(),
+            &index_currency,
             &search.currency_languages(index_covered.clone(), detected),
         )
         .await,

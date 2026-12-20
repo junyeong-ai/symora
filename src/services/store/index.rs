@@ -52,10 +52,8 @@ const META_BUILD_COMPLETED_AT: &str = "build_completed_at";
 /// another operation superseded can never mark the index whole.
 const META_BUILD_EPOCH: &str = "build_epoch";
 
-/// The file-size policy and stat of every file the last completed build
-/// discovered, reduced to one value. It confirms the build still describes
-/// the current search domain and tree.
-const META_TREE_FINGERPRINT: &str = "tree_fingerprint";
+/// File-size policy the published inventory was built under.
+const META_TREE_POLICY: &str = "tree_size_policy";
 
 /// What produced the rows: the extraction queries of the binary that wrote
 /// them. A build skips a file whose bytes have not changed, so without this an
@@ -222,48 +220,85 @@ fn extraction_digest() -> String {
     format!("{:016x}", SymbolExtractor::extraction_digest())
 }
 
-/// A fingerprint per language of the build's file-size policy and the path,
-/// size, and modification time of every file of that language it discovered,
-/// in one stable order, so a change names the languages it touched.
-///
-/// Taken before opening files so ordinary concurrent writes invalidate the
-/// recorded view. This is metadata currency, not byte-for-byte verification:
-/// changes preserving both size and modification time require a rebuild.
-///
-/// A file the walk found and a stat cannot describe compares equal to itself
-/// and to nothing else. It is unreadable, so the build already recorded it in
-/// `unread_paths` and every answer drawn from the index is a lower bound on
-/// its account; saying the tree moved as well would name a second fact that
-/// no rebuild can clear.
-fn tree_fingerprints(
-    root: &Path,
-    files: &[PathBuf],
+/// One metadata snapshot of the files an index covers. Entries are captured
+/// before reading bytes; a concurrent write therefore leaves the snapshot
+/// behind rather than certifying bytes the index did not read.
+struct TreeInventory {
     max_file_size_bytes: u64,
-) -> HashMap<Language, String> {
-    let mut entries: HashMap<Language, Vec<String>> = HashMap::new();
-    for path in files {
-        let name = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .display()
-            .to_string();
-        let entry = match file_stamp(path) {
-            Some((size, modified)) => format!("{name}\u{1}{size}\u{1}{modified}"),
-            None => format!("{name}\u{1}?"),
-        };
-        entries
-            .entry(Language::from_path(path))
-            .or_default()
-            .push(entry);
+    entries: HashMap<String, Option<String>>,
+}
+
+fn tree_inventory(files: &[PathBuf], max_file_size_bytes: u64) -> TreeInventory {
+    TreeInventory {
+        max_file_size_bytes,
+        entries: files
+            .iter()
+            .map(|path| (path.display().to_string(), file_stamp(path)))
+            .collect(),
     }
-    entries
-        .into_iter()
-        .map(|(language, mut entries)| {
-            entries.sort();
-            let digest = crate::infra::hash_content(&entries.join("\u{2}"));
-            (language, format!("{max_file_size_bytes}:{digest:016x}"))
-        })
-        .collect()
+}
+
+fn read_inventory(conn: &rusqlite::Connection) -> Result<Option<TreeInventory>, rusqlite::Error> {
+    let Some(max_file_size_bytes) = read_meta(conn, META_TREE_POLICY)?.and_then(|s| s.parse().ok())
+    else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("SELECT path, stamp FROM tree_entries")?;
+    let entries = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<HashMap<String, Option<String>>, _>>()?;
+    Ok(Some(TreeInventory {
+        max_file_size_bytes,
+        entries,
+    }))
+}
+
+#[derive(Clone)]
+enum StampUpdate {
+    Build,
+    Present {
+        stamp: Option<String>,
+        max_file_size_bytes: u64,
+    },
+    Removed,
+}
+
+impl StampUpdate {
+    fn absent(self) -> Self {
+        match self {
+            Self::Build => Self::Build,
+            _ => Self::Removed,
+        }
+    }
+}
+
+/// Update the inventory in the transaction that settles a file's rows.
+/// A completed build sets the entire inventory when it publishes.
+fn record_stamp(
+    tx: &rusqlite::Transaction<'_>,
+    path: &str,
+    update: &StampUpdate,
+) -> Result<(), rusqlite::Error> {
+    match update {
+        StampUpdate::Build => return Ok(()),
+        StampUpdate::Present { stamp, .. } => {
+            tx.execute(
+                "INSERT INTO tree_entries (path, stamp) VALUES (?1, ?2) ON CONFLICT(path) DO UPDATE SET stamp = excluded.stamp",
+                rusqlite::params![path, stamp],
+            )?;
+        }
+        StampUpdate::Removed => {
+            tx.execute(
+                "DELETE FROM tree_entries WHERE path = ?1",
+                rusqlite::params![path],
+            )?;
+        }
+    }
+    tx.execute(
+        "DELETE FROM unread_paths WHERE path = ?1",
+        rusqlite::params![path],
+    )?;
+    Ok(())
 }
 
 /// The unread paths that could hold rows inside `confined`: one at or under a
@@ -283,30 +318,28 @@ fn unread_within(unread: &[UnreadPath], confined: &[PathBuf]) -> Vec<UnreadPath>
         .collect()
 }
 
-/// The languages whose fingerprint differs between two readings of the tree,
-/// a language present in only one of them included.
-fn languages_behind(
-    recorded: &HashMap<Language, String>,
-    current: &HashMap<Language, String>,
-) -> Vec<Language> {
+/// The languages whose file identities or metadata differ from this snapshot.
+fn languages_behind(recorded: &TreeInventory, current: &TreeInventory) -> Vec<Language> {
+    let policy_changed = recorded.max_file_size_bytes != current.max_file_size_bytes;
     let mut behind: Vec<Language> = recorded
+        .entries
         .iter()
-        .filter(|(language, fingerprint)| current.get(*language) != Some(*fingerprint))
-        .map(|(language, _)| *language)
+        .filter(|(path, stamp)| policy_changed || current.entries.get(*path) != Some(*stamp))
+        .map(|(path, _)| Language::from_path(Path::new(path)))
         .chain(
             current
+                .entries
                 .keys()
-                .filter(|language| !recorded.contains_key(*language))
-                .copied(),
+                .filter(|path| !recorded.entries.contains_key(*path))
+                .map(|path| Language::from_path(Path::new(path))),
         )
         .collect();
     behind.sort_by_key(|language| language.lsp_id());
+    behind.dedup();
     behind
 }
 
-/// A file's size and modification time in nanoseconds, or `None` where the
-/// filesystem cannot express one of them.
-fn file_stamp(path: &Path) -> Option<(u64, u128)> {
+fn file_stamp(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     let modified = meta
         .modified()
@@ -314,7 +347,7 @@ fn file_stamp(path: &Path) -> Option<(u64, u128)> {
         .duration_since(UNIX_EPOCH)
         .ok()?
         .as_nanos();
-    Some((meta.len(), modified))
+    Some(format!("{}:{modified}", meta.len()))
 }
 
 fn write_meta(conn: &rusqlite::Connection, key: &str, value: &str) -> Result<(), rusqlite::Error> {
@@ -509,14 +542,48 @@ impl Store {
         };
         let reader = Self::connect(SqliteDb::open_read_only(&db_path).await?).await?;
 
-        Ok(Self {
+        Ok(Self::from_connections(project_root, config, db, reader))
+    }
+
+    /// Open a published schema without initializing or recovering it. An old
+    /// schema has no completed build this binary can use; the next explicit
+    /// or write-enabled build owns replacement, never a read.
+    pub async fn open_existing(
+        project_root: &Path,
+        config: StoreConfig,
+    ) -> Result<Self, StoreError> {
+        let db_path = Self::db_path(project_root);
+        let reader = Self::connect(SqliteDb::open_read_only(&db_path).await?).await?;
+        let version: i32 = reader
+            .call(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get(0)))
+            .await?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::NotInitialized);
+        }
+        let db = Self::connect(SqliteDb::open_existing(&db_path).await?).await?;
+        let version: i32 = db
+            .call(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get(0)))
+            .await?;
+        if version != SCHEMA_VERSION {
+            return Err(StoreError::NotInitialized);
+        }
+        Ok(Self::from_connections(project_root, config, db, reader))
+    }
+
+    fn from_connections(
+        project_root: &Path,
+        config: StoreConfig,
+        db: SqliteDb,
+        reader: SqliteDb,
+    ) -> Self {
+        Self {
             reader,
             db,
             project_root: project_root.to_path_buf(),
             config,
             unfinished: AtomicBool::new(false),
             deferrable_upkeep: Arc::new(AtomicUsize::new(0)),
-        })
+        }
     }
 
     /// Give up, rather than finish, the work a budgeted build of this handle
@@ -673,6 +740,7 @@ impl Store {
             .iter()
             .map(|path| self.project_root.join(path))
             .collect();
+        let currency_scope = confined.clone();
         let within: Vec<String> = confined
             .iter()
             .flat_map(|path| {
@@ -706,9 +774,11 @@ impl Store {
                             rows: Vec::new(),
                             stale_files: Vec::new(),
                             covered,
+                            currency: TreeCurrency::Unknown,
                             unread_paths,
                         },
                         Vec::new(),
+                        None,
                     )));
                 }
 
@@ -760,6 +830,7 @@ impl Store {
                 // reindex cannot land between reading the rows and reading
                 // the hashes they were derived from.
                 let snapshot = indexed_hashes(&tx, rows.iter().map(|r| &r.file))?;
+                let inventory = read_inventory(&tx)?.map(|inventory| (build.scope, inventory));
                 drop(stmt);
                 tx.commit()?;
                 let page = SearchPage {
@@ -767,17 +838,23 @@ impl Store {
                     rows,
                     stale_files: Vec::new(),
                     covered,
+                    currency: TreeCurrency::Unknown,
                     unread_paths,
                 };
-                Ok(Some((page, snapshot)))
+                Ok(Some((page, snapshot, inventory)))
             })
             .await?;
 
-        let (mut page, snapshot) = match answer {
+        let (mut page, snapshot, inventory) = match answer {
             Some(answer) => answer,
             None => return Err(self.no_completed_build()),
         };
         page.stale_files = changed_backing_files(snapshot).await;
+        if let Some((scope, inventory)) = inventory {
+            page.currency = self
+                .compare_inventory(scope, inventory, currency_scope)
+                .await?;
+        }
         Ok(page)
     }
 
@@ -834,9 +911,11 @@ impl Store {
                             rows: Vec::new(),
                             stale_files: Vec::new(),
                             covered,
+                            currency: TreeCurrency::Unknown,
                             unread_paths: build.unread_paths.clone(),
                         },
                         Vec::new(),
+                        None,
                     )));
                 }
 
@@ -877,6 +956,7 @@ impl Store {
                     .collect();
 
                 let snapshot = indexed_hashes(&tx, rows.iter().map(|r| &r.file))?;
+                let inventory = read_inventory(&tx)?.map(|inventory| (build.scope, inventory));
                 drop(stmt);
                 tx.commit()?;
                 let page = SearchPage {
@@ -884,17 +964,21 @@ impl Store {
                     rows,
                     stale_files: Vec::new(),
                     covered,
+                    currency: TreeCurrency::Unknown,
                     unread_paths: build.unread_paths.clone(),
                 };
-                Ok(Some((page, snapshot)))
+                Ok(Some((page, snapshot, inventory)))
             })
             .await?;
 
-        let (mut page, snapshot) = match answer {
+        let (mut page, snapshot, inventory) = match answer {
             Some(answer) => answer,
             None => return Err(self.no_completed_build()),
         };
         page.stale_files = changed_backing_files(snapshot).await;
+        if let Some((scope, inventory)) = inventory {
+            page.currency = self.compare_inventory(scope, inventory, Vec::new()).await?;
+        }
         Ok(page)
     }
 
@@ -920,9 +1004,25 @@ impl Store {
         let Some(_lock) = FileLock::shared(&Self::lock_path(&self.project_root))? else {
             return Err(StoreError::AlreadyIndexing);
         };
-        let Some(scope) = self.build_scope().await? else {
+        let build = self
+            .db
+            .call(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                let build = read_completed_build(&tx)?.map(|build| build.scope);
+                let policy =
+                    read_meta(&tx, META_TREE_POLICY)?.and_then(|policy| policy.parse::<u64>().ok());
+                tx.commit()?;
+                Ok(build.map(|scope| (scope, policy)))
+            })
+            .await?;
+        let Some((scope, policy)) = build else {
             tracing::debug!("Skipping index refresh: the index was never built");
             return Ok(());
+        };
+        let Some(max_file_size_bytes) = policy else {
+            return Err(StoreError::Database(
+                "Index file-size policy is unavailable; run symora search index build".to_string(),
+            ));
         };
         // One ignore-rules build for the whole batch — multi-file
         // operations (rename, actions apply) refresh many files at once.
@@ -930,65 +1030,36 @@ impl Store {
         let extensions = scope.extensions();
 
         let mut first_err: Option<StoreError> = None;
-        let mut settled: Vec<String> = Vec::new();
         for path in paths {
             let result = if !Self::is_indexable(path, &extensions, &filter) {
-                self.remove_file_rows(path).await
+                self.remove_file_rows(path, StampUpdate::Removed).await
             } else {
-                // Rows come out only for a file the tree definitively no
-                // longer has. An existence probe that FAILS answers nothing —
-                // a directory that will not open reads exactly like a deleted
-                // file — and deleting durable rows on an unknown is the one
-                // outcome that cannot be undone by retrying.
                 match tokio::fs::try_exists(path).await {
-                    Ok(true) => self.index_file(path).await,
-                    Ok(false) => self.remove_file_rows(path).await,
+                    Ok(true) => {
+                        self.index_file(
+                            path,
+                            StampUpdate::Present {
+                                stamp: file_stamp(path),
+                                max_file_size_bytes,
+                            },
+                        )
+                        .await
+                    }
+                    Ok(false) => self.remove_file_rows(path, StampUpdate::Removed).await,
                     Err(e) => Err(StoreError::Io(e)),
                 }
             };
-            match result {
-                Ok(()) => settled.push(path.display().to_string()),
-                Err(e) => {
-                    tracing::debug!("Failed to refresh {} in index: {e}", path.display());
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
+            if let Err(error) = result {
+                tracing::debug!("Failed to refresh {} in index: {error}", path.display());
+                if first_err.is_none() {
+                    first_err = Some(error);
                 }
             }
         }
-        // The per-file failure is what the caller acts on, so it outranks a
-        // failure to update the bookkeeping beside it.
-        let forgotten = self.forget_unread_paths(settled).await;
         match first_err {
-            Some(e) => Err(e),
-            None => forgotten,
+            Some(error) => Err(error),
+            None => Ok(()),
         }
-    }
-
-    /// Drop from the build's shortfall the paths a refresh has just settled.
-    ///
-    /// The shortfall says these paths are absent from the index. A refresh
-    /// that read one — or established that the tree no longer holds it — has
-    /// made that false for that path, and a shortfall outliving the failure it
-    /// describes sends a reader to rebuild over a hole that is not there. What
-    /// the refresh did not settle stays, because nothing about it changed.
-    async fn forget_unread_paths(&self, paths: Vec<String>) -> Result<(), StoreError> {
-        if paths.is_empty() {
-            return Ok(());
-        }
-        self.db
-            .call(move |conn| {
-                let tx = conn.transaction()?;
-                {
-                    let mut stmt = tx.prepare("DELETE FROM unread_paths WHERE path = ?1")?;
-                    for path in &paths {
-                        stmt.execute(rusqlite::params![path])?;
-                    }
-                }
-                tx.commit()?;
-                Ok(())
-            })
-            .await
     }
 
     /// Whether the last build would cover this file: an extension inside
@@ -1060,6 +1131,11 @@ impl Store {
                     rusqlite::params![META_BUILD_SCOPE, META_BUILD_COMPLETED_AT],
                 )?;
                 tx.execute("DELETE FROM unread_paths", [])?;
+                tx.execute("DELETE FROM tree_entries", [])?;
+                tx.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    rusqlite::params![META_TREE_POLICY],
+                )?;
                 if defer_text_index || reindex == Reindex::FromScratch {
                     tx.execute_batch(DROP_TEXT_INDEX_TRIGGERS)?;
                 }
@@ -1094,13 +1170,11 @@ impl Store {
         &self,
         epoch: i64,
         scope: &BuildScope,
-        fingerprints: HashMap<Language, String>,
+        inventory: TreeInventory,
         unread_paths: Vec<UnreadPath>,
         defer_text_index: bool,
     ) -> Result<(), StoreError> {
         let value = scope.meta_value();
-        let fingerprints = serde_json::to_string(&fingerprints)
-            .map_err(|e| StoreError::Database(e.to_string()))?;
         let owned = self
             .db
             .call(move |conn| {
@@ -1133,7 +1207,20 @@ impl Store {
                         }
                         write_meta(&tx, META_BUILD_SCOPE, &value)?;
                         write_meta(&tx, META_BUILD_COMPLETED_AT, &now_unix().to_string())?;
-                        write_meta(&tx, META_TREE_FINGERPRINT, &fingerprints)?;
+                        write_meta(
+                            &tx,
+                            META_TREE_POLICY,
+                            &inventory.max_file_size_bytes.to_string(),
+                        )?;
+                        tx.execute("DELETE FROM tree_entries", [])?;
+                        {
+                            let mut stmt = tx.prepare(
+                                "INSERT INTO tree_entries (path, stamp) VALUES (?1, ?2)",
+                            )?;
+                            for (path, stamp) in &inventory.entries {
+                                stmt.execute(rusqlite::params![path, stamp])?;
+                            }
+                        }
                         write_meta(&tx, META_EXTRACTOR, &extraction_digest())?;
                         // The rows qualify exactly the marker written beside
                         // them, so they are replaced wholesale in the same
@@ -1161,32 +1248,24 @@ impl Store {
         owned.then_some(()).ok_or(StoreError::AlreadyIndexing)
     }
 
-    async fn remove_file_rows(&self, path: &Path) -> Result<(), StoreError> {
+    async fn remove_file_rows(&self, path: &Path, update: StampUpdate) -> Result<(), StoreError> {
         let path_str = path.display().to_string();
         self.db
             .call(move |conn| {
-                // Only "there is no such row" means there is nothing to
-                // delete. Every other failure is the store refusing, and
-                // reporting it as a completed removal would let a caller
-                // record the path as settled while its rows are still there.
-                let file_id = match conn.query_row(
-                    "SELECT id FROM files WHERE path = ?1",
-                    rusqlite::params![&path_str],
-                    |r| r.get::<_, i64>(0),
-                ) {
-                    Ok(id) => Some(id),
-                    Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                    Err(e) => return Err(e),
-                };
-
-                // One file's rows span three tables; a failure partway would
-                // leave the index holding half a file, which no later run
-                // would notice as anything but a whole one.
-                if let Some(fid) = file_id {
-                    let tx = conn.unchecked_transaction()?;
-                    delete_file_and_data(&tx, fid)?;
-                    tx.commit()?;
+                let tx =
+                    conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                let file_id = tx
+                    .query_row(
+                        "SELECT id FROM files WHERE path = ?1",
+                        rusqlite::params![&path_str],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?;
+                if let Some(file_id) = file_id {
+                    delete_file_and_data(&tx, file_id)?;
                 }
+                record_stamp(&tx, &path_str, &update)?;
+                tx.commit()?;
                 Ok(())
             })
             .await
@@ -1371,8 +1450,7 @@ impl Store {
             .iter()
             .map(|path| path.display().to_string())
             .collect();
-        let fingerprints =
-            tree_fingerprints(&self.project_root, &files, self.config.max_file_size_bytes);
+        let inventory = tree_inventory(&files, self.config.max_file_size_bytes);
 
         // Rows an older set of queries produced cannot be refreshed in place:
         // a file whose bytes are unchanged is skipped, so the only pass that
@@ -1415,7 +1493,7 @@ impl Store {
                 let sem = std::sync::Arc::clone(&semaphore);
                 async move {
                     let _permit = sem.acquire().await.expect("semaphore closed");
-                    self.index_file(file).await
+                    self.index_file(file, StampUpdate::Build).await
                 }
             })
             .collect();
@@ -1456,7 +1534,7 @@ impl Store {
         unread_paths.dedup_by(|a, b| a.path == b.path);
 
         let published = self
-            .publish_build(epoch, &scope, fingerprints, unread_paths, defer_text_index)
+            .publish_build(epoch, &scope, inventory, unread_paths, defer_text_index)
             .await;
         window.close();
         published
@@ -1468,71 +1546,64 @@ impl Store {
         Ok(recorded == Some(extraction_digest()))
     }
 
-    /// Which languages' files moved since the last completed build.
-    ///
-    /// The walk is the build's own — same scope, so a language the build never
-    /// covered cannot make the index look behind — and the comparison is
-    /// stat-only: no file is opened. A match confirms recorded filesystem
-    /// metadata, not a content comparison or a transactional filesystem
-    /// snapshot.
-    ///
-    /// A build is the only thing that records fingerprints. A per-file
-    /// refresh deliberately does not: it brings the files it was given in
-    /// line, which is not the whole-tree correspondence this claims.
-    pub async fn tree_currency(&self) -> Result<TreeCurrency, StoreError> {
-        if self.build_in_progress() {
-            return Ok(TreeCurrency::Unknown);
-        }
-        // One snapshot, so the fingerprint is the one the build behind the
-        // marker recorded rather than a later build's.
-        let recorded = self
-            .reader
-            .call(|conn| {
-                let tx = conn.unchecked_transaction()?;
-                let recorded =
-                    read_completed_build(&tx)?.zip(read_meta(&tx, META_TREE_FINGERPRINT)?);
-                tx.commit()?;
-                Ok(recorded)
-            })
-            .await?;
-        let Some((build, recorded)) = recorded else {
-            return Ok(TreeCurrency::Unknown);
-        };
-        let Ok(recorded) = serde_json::from_str::<HashMap<Language, String>>(&recorded) else {
-            return Ok(TreeCurrency::Unknown);
-        };
+    /// Compare the inventory a page read with the current filesystem domain.
+    async fn compare_inventory(
+        &self,
+        scope: BuildScope,
+        mut recorded: TreeInventory,
+        within: Vec<PathBuf>,
+    ) -> Result<TreeCurrency, StoreError> {
         let root = self.project_root.clone();
         let max_file_size_bytes = self.config.max_file_size_bytes;
-        let current = tokio::task::spawn_blocking(move || {
-            let extensions = build.scope.extensions();
-            let Discovery { files, .. } = FileFilter::new(&root).discover_files(&extensions);
-            tree_fingerprints(&root, &files, max_file_size_bytes)
+        tokio::task::spawn_blocking(move || {
+            let filter = if within.is_empty() {
+                FileFilter::new(&root)
+            } else {
+                recorded.entries.retain(|path, _| {
+                    within
+                        .iter()
+                        .any(|scope| Path::new(path).starts_with(scope))
+                });
+                FileFilter::for_visible_paths(&root, within)
+            };
+            let discovery = filter.discover_files(&scope.extensions());
+            if !discovery.unreadable.is_empty() {
+                return TreeCurrency::Unknown;
+            }
+            let current = tree_inventory(&discovery.files, max_file_size_bytes);
+            let behind = languages_behind(&recorded, &current);
+            if behind.is_empty() {
+                TreeCurrency::Current
+            } else {
+                TreeCurrency::Behind(behind)
+            }
         })
         .await
-        .map_err(|e| StoreError::Database(e.to_string()))?;
-        let behind = languages_behind(&recorded, &current);
-        Ok(if behind.is_empty() {
-            TreeCurrency::Current
-        } else {
-            TreeCurrency::Behind(behind)
-        })
+        .map_err(|e| StoreError::Database(e.to_string()))
     }
 
-    async fn index_file(&self, path: &Path) -> Result<(), StoreError> {
+    async fn index_file(&self, path: &Path, update: StampUpdate) -> Result<(), StoreError> {
         // A file over the configured ceiling is outside the search's domain,
         // the same verdict the AST and language-server readers give it. Read
         // before the bytes are: a generated data file is megabytes on one
         // line, and parsing it to decide costs more than every file that
         // belongs in the index put together.
+        let max_file_size_bytes = match &update {
+            StampUpdate::Present {
+                max_file_size_bytes,
+                ..
+            } => *max_file_size_bytes,
+            _ => self.config.max_file_size_bytes,
+        };
         if let Ok(meta) = tokio::fs::metadata(path).await
-            && meta.len() > self.config.max_file_size_bytes
+            && meta.len() > max_file_size_bytes
         {
             tracing::debug!(
                 "Dropping file over search.max_file_size_mb ({}MB): {}",
                 meta.len() / 1024 / 1024,
                 path.display()
             );
-            return self.remove_file_rows(path).await;
+            return self.remove_file_rows(path, update).await;
         }
 
         let content = match tokio::fs::read_to_string(path).await {
@@ -1541,8 +1612,13 @@ impl Store {
             // is not text. Rows a textual past left must go, or the index
             // keeps serving lines the scan no longer sees.
             Err(e) if !crate::infra::hides_text(&e) => {
-                tracing::debug!("Dropping non-text file {}: {}", path.display(), e);
-                return self.remove_file_rows(path).await;
+                tracing::debug!("Dropping non-text or absent file {}: {}", path.display(), e);
+                let stamp = if e.kind() == std::io::ErrorKind::NotFound {
+                    update.absent()
+                } else {
+                    update
+                };
+                return self.remove_file_rows(path, stamp).await;
             }
             // The file is there and this build could not read it. The
             // scope about to be published would claim a language whose
@@ -1557,7 +1633,7 @@ impl Store {
         // verdict is definitive, so any rows from a textual past go too.
         if content.contains('\0') {
             tracing::debug!("Dropping binary file {}", path.display());
-            return self.remove_file_rows(path).await;
+            return self.remove_file_rows(path, update).await;
         }
 
         let content_hash = crate::infra::hash_content(&content) as i64;
@@ -1571,7 +1647,10 @@ impl Store {
 
         // Skip files whose content and language already match the index,
         // before paying for extraction or a write.
-        if self.is_current(&file_path, content_hash, &lang_str).await? {
+        if self
+            .is_current(&file_path, content_hash, &lang_str, update.clone())
+            .await?
+        {
             return Ok(());
         }
 
@@ -1634,6 +1713,7 @@ impl Store {
                         stmt.execute(rusqlite::params![file_id, line_num, line])?;
                     }
                 }
+                record_stamp(&tx, &file_path, &update)?;
                 tx.commit()?;
                 Ok(())
             })
@@ -1649,24 +1729,30 @@ impl Store {
         file_path: &str,
         content_hash: i64,
         lang_str: &Option<String>,
+        update: StampUpdate,
     ) -> Result<bool, StoreError> {
         let file_path = file_path.to_string();
         let lang_str = lang_str.clone();
         self.db
             .call(move |conn| {
-                let existing = conn
+                let behavior = match update {
+                    StampUpdate::Build => rusqlite::TransactionBehavior::Deferred,
+                    _ => rusqlite::TransactionBehavior::Immediate,
+                };
+                let tx = conn.transaction_with_behavior(behavior)?;
+                let existing = tx
                     .query_row(
                         "SELECT content_hash, language FROM files WHERE path = ?1",
                         rusqlite::params![file_path],
                         |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?)),
                     )
                     .optional()?;
-                Ok(match existing {
-                    Some((existing_hash, existing_lang)) => {
-                        existing_hash == content_hash && existing_lang == lang_str
-                    }
-                    None => false,
-                })
+                let current = existing == Some((content_hash, lang_str));
+                if current {
+                    record_stamp(&tx, &file_path, &update)?;
+                }
+                tx.commit()?;
+                Ok(current)
             })
             .await
     }
@@ -1837,6 +1923,14 @@ fn delete_file_and_data(conn: &rusqlite::Connection, file_id: i64) -> Result<(),
 mod tests {
     use super::*;
 
+    async fn currency(store: &Store) -> TreeCurrency {
+        store
+            .search_symbols("currency_probe", 1, None, None, &[])
+            .await
+            .unwrap()
+            .currency
+    }
+
     /// A refresh keeps what a build would read, and a build reads an
     /// extension without case.
     #[test]
@@ -1959,7 +2053,7 @@ mod tests {
         .await
         .unwrap();
         store.index(IndexOptions::default()).await.unwrap();
-        assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Current);
+        assert_eq!(currency(&store).await, TreeCurrency::Current);
         let unlimited = crate::models::config::SearchConfig {
             max_file_size_mb: 0,
             ..crate::models::config::SearchConfig::default()
@@ -1980,7 +2074,7 @@ mod tests {
             .await
             .unwrap();
             assert_eq!(
-                store.tree_currency().await.unwrap(),
+                currency(&store).await,
                 TreeCurrency::Behind(vec![Language::Python]),
                 "a changed size policy cannot certify the existing snapshot"
             );
@@ -2005,7 +2099,7 @@ mod tests {
 
             let stats = store.index(IndexOptions::default()).await.unwrap();
             assert_eq!(stats.file_count, 1 + expected_matches);
-            assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Current);
+            assert_eq!(currency(&store).await, TreeCurrency::Current);
             assert_eq!(
                 store
                     .search_symbols("policy_probe", 10, None, Some(Language::Python), &[])
@@ -2027,7 +2121,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_fingerprint_this_binary_cannot_read_leaves_currency_unknown() {
+    async fn an_invalid_inventory_policy_leaves_currency_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("lib.rs"), "fn unread_probe() {}\n").unwrap();
@@ -2036,13 +2130,13 @@ mod tests {
         store
             .db
             .call(|conn| {
-                write_meta(conn, META_TREE_FINGERPRINT, "1048576:00c0ffee00c0ffee")?;
+                write_meta(conn, META_TREE_POLICY, "invalid")?;
                 Ok(())
             })
             .await
             .unwrap();
 
-        assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Unknown);
+        assert_eq!(currency(&store).await, TreeCurrency::Unknown);
         assert_eq!(
             store
                 .search_symbols("unread_probe", 10, None, None, &[])
@@ -2052,7 +2146,49 @@ mod tests {
             1
         );
         store.index(IndexOptions::default()).await.unwrap();
-        assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Current);
+        assert_eq!(currency(&store).await, TreeCurrency::Current);
+    }
+
+    #[tokio::test]
+    async fn a_refresh_updates_only_the_inventory_entries_it_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("lib.rs");
+        tokio::fs::write(&file, "fn before() {}").await.unwrap();
+        let store = Store::open(root, StoreConfig::default()).await.unwrap();
+        store.index(IndexOptions::default()).await.unwrap();
+        tokio::fs::write(&file, "fn after_refresh() {}")
+            .await
+            .unwrap();
+        store
+            .refresh_files(std::slice::from_ref(&file))
+            .await
+            .unwrap();
+        let symbols = store
+            .search_symbols("after_refresh", 10, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(symbols.total, 1);
+        assert_eq!(symbols.currency, TreeCurrency::Current);
+        let content = store
+            .search_content("after_refresh", 10, &[Language::Rust])
+            .await
+            .unwrap();
+        assert_eq!(content.total, 1);
+        assert_eq!(content.currency, TreeCurrency::Current);
+        tokio::fs::write(root.join("added.rs"), "fn added() {}")
+            .await
+            .unwrap();
+        store
+            .refresh_files(std::slice::from_ref(&file))
+            .await
+            .unwrap();
+        let symbols = store
+            .search_symbols("added", 10, None, None, &[])
+            .await
+            .unwrap();
+        assert_eq!(symbols.total, 0);
+        assert_eq!(symbols.currency, TreeCurrency::Behind(vec![Language::Rust]));
     }
 
     #[tokio::test]
@@ -2063,17 +2199,17 @@ mod tests {
         std::fs::write(root.join("app.py"), "def kept():\n    pass\n").unwrap();
         let store = Store::open(root, StoreConfig::default()).await.unwrap();
         store.index(IndexOptions::default()).await.unwrap();
-        assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Current);
+        assert_eq!(currency(&store).await, TreeCurrency::Current);
 
         std::fs::write(root.join("app.py"), "def edited():\n    return 1\n").unwrap();
         assert_eq!(
-            store.tree_currency().await.unwrap(),
+            currency(&store).await,
             TreeCurrency::Behind(vec![Language::Python])
         );
 
         std::fs::write(root.join("main.go"), "package main\n").unwrap();
         assert_eq!(
-            store.tree_currency().await.unwrap(),
+            currency(&store).await,
             TreeCurrency::Behind(vec![Language::Go, Language::Python]),
             "a language the build never saw is behind once its files appear"
         );
@@ -2081,7 +2217,7 @@ mod tests {
         store.index(IndexOptions::default()).await.unwrap();
         std::fs::remove_file(root.join("main.go")).unwrap();
         assert_eq!(
-            store.tree_currency().await.unwrap(),
+            currency(&store).await,
             TreeCurrency::Behind(vec![Language::Go]),
             "a language whose last file is gone is behind until rebuilt"
         );
@@ -2105,9 +2241,8 @@ mod tests {
         // while the check's read stands still, would wait on it as it waits
         // on that read. Work queued on the writer now runs after the upkeep.
         store.db.call(|_conn| Ok(())).await.unwrap();
-        assert_eq!(store.tree_currency().await.unwrap(), TreeCurrency::Current);
+        assert_eq!(currency(&store).await, TreeCurrency::Current);
 
-        let moved = serde_json::to_string(&HashMap::from([(Language::Rust, "moved")])).unwrap();
         let mut interloper = Some(rusqlite::Connection::open(Store::db_path(root)).unwrap());
         // Far enough into the check that its first read has begun, and short
         // of the fingerprint the marker's rows come before.
@@ -2122,7 +2257,9 @@ mod tests {
                         if steps == 20
                             && let Some(other) = interloper.take()
                         {
-                            write_meta(&other, META_TREE_FINGERPRINT, &moved).unwrap();
+                            other
+                                .execute("UPDATE tree_entries SET stamp = 'moved'", [])
+                                .unwrap();
                         }
                         false
                     }),
@@ -2130,7 +2267,7 @@ mod tests {
             })
             .await
             .unwrap();
-        let currency = store.tree_currency().await.unwrap();
+        let observed = currency(&store).await;
         store
             .reader
             .call(|conn| conn.progress_handler(0, None::<fn() -> bool>))
@@ -2138,12 +2275,12 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            currency,
+            observed,
             TreeCurrency::Current,
             "the check paired the marker with a fingerprint committed after it"
         );
         assert_eq!(
-            store.tree_currency().await.unwrap(),
+            currency(&store).await,
             TreeCurrency::Behind(vec![Language::Rust]),
             "the interloper's commit landed"
         );
@@ -2843,7 +2980,10 @@ mod tests {
         // The window a first build opens, and the one file it got through.
         assert!(!store.extraction_matches().await.unwrap());
         store.begin_build(Reindex::FromScratch, true).await.unwrap();
-        store.index_file(&finished).await.unwrap();
+        store
+            .index_file(&finished, StampUpdate::Build)
+            .await
+            .unwrap();
         // Mark that file's row, so extracting it again would show.
         store
             .db
@@ -2988,7 +3128,7 @@ mod tests {
         let store = Store::open(root, StoreConfig::default()).await.unwrap();
         store.index(IndexOptions::default()).await.unwrap();
         store.begin_build(Reindex::FromScratch, true).await.unwrap();
-        store.index_file(&file).await.unwrap();
+        store.index_file(&file, StampUpdate::Build).await.unwrap();
         assert!(store.text_index_integrity().await.is_err());
         drop(store);
 
@@ -3019,7 +3159,7 @@ mod tests {
             .begin_build(Reindex::FromScratch, true)
             .await
             .unwrap();
-        writer.index_file(&file).await.unwrap();
+        writer.index_file(&file, StampUpdate::Build).await.unwrap();
         let reader = Store::open(root, StoreConfig::default()).await.unwrap();
         assert!(reader.build_scope().await.unwrap().is_none());
         assert_eq!(reader.text_index_trigger_count().await, 0);
@@ -3027,9 +3167,15 @@ mod tests {
         tokio::fs::write(&file, "fn finalized_token() {}\n")
             .await
             .unwrap();
-        writer.index_file(&file).await.unwrap();
+        writer.index_file(&file, StampUpdate::Build).await.unwrap();
         writer
-            .publish_build(epoch, &BuildScope::All, HashMap::new(), Vec::new(), true)
+            .publish_build(
+                epoch,
+                &BuildScope::All,
+                tree_inventory(&[], StoreConfig::default().max_file_size_bytes),
+                Vec::new(),
+                true,
+            )
             .await
             .unwrap();
         reader.text_index_integrity().await.unwrap();
@@ -3292,7 +3438,13 @@ mod tests {
 
         let epoch = store.begin_build(Reindex::InPlace, true).await.unwrap();
         store
-            .publish_build(epoch, &BuildScope::All, HashMap::new(), Vec::new(), true)
+            .publish_build(
+                epoch,
+                &BuildScope::All,
+                tree_inventory(&[], StoreConfig::default().max_file_size_bytes),
+                Vec::new(),
+                true,
+            )
             .await
             .unwrap();
         assert!(store.build_scope().await.unwrap().is_some());
@@ -3553,7 +3705,7 @@ mod tests {
                 .publish_build(
                     overtaken,
                     &BuildScope::All,
-                    HashMap::new(),
+                    tree_inventory(&[], StoreConfig::default().max_file_size_bytes),
                     Vec::new(),
                     false
                 )
@@ -3564,7 +3716,13 @@ mod tests {
 
         let owned = store.begin_build(Reindex::InPlace, false).await.unwrap();
         store
-            .publish_build(owned, &BuildScope::All, HashMap::new(), Vec::new(), false)
+            .publish_build(
+                owned,
+                &BuildScope::All,
+                tree_inventory(&[], StoreConfig::default().max_file_size_bytes),
+                Vec::new(),
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(store.build_scope().await.unwrap(), Some(BuildScope::All));

@@ -50,6 +50,8 @@ pub struct SearchPage<T> {
     /// was asked for. Whatever a caller reads live must lie outside it, or
     /// the two would answer for the same file.
     pub covered: Vec<Language>,
+    /// Currency of the same inventory snapshot as the rows.
+    pub currency: TreeCurrency,
     /// Paths the build behind this page could not read, read in the same
     /// snapshot. A non-empty list makes `total` a lower bound for the
     /// languages in `covered` those paths could hold: they are absent from

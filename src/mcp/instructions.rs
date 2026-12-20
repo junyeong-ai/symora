@@ -20,7 +20,7 @@ pub fn for_profile(profile: McpProfile) -> String {
     let specific = match profile {
         McpProfile::Full => MUTATIONS,
         McpProfile::ReadOnly => {
-            "This profile provides read-only tools. Ask for an index refresh through the CLI or a full-profile session when needed; use available AST/live inspection for current facts."
+            "A stale index needs a refresh through the CLI or a full-profile session for workspace-wide enumeration."
         }
     };
     format!("{COMMON}\n\n{specific}")

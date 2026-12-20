@@ -371,6 +371,7 @@ pub struct SearchResponse<T> {
     pub stale_files: Vec<String>,
     #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
     pub covered: Vec<String>,
+    pub currency: crate::services::store::TreeCurrency,
     /// Paths the build behind this page could not read. They qualify
     /// `covered` — the languages named there are indexed only in part while
     /// any remain — so they have to cross with them, or the daemon path

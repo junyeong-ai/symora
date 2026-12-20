@@ -35,7 +35,7 @@ CLI JSON is the public API, and an MCP tool returns the same JSON. This rule hol
 | `truncated` | fewer items are shown than counted; the count stays exact | a short count |
 | `incomplete` | the command's own caps or failures make the count a lower bound | a language gap, a stale index, a documented exclusion |
 | `coverage_gaps` | a named language, or a Python declaration's workspace member, is not covered, with a reason | a file that could not be read |
-| `stale` | returned index rows come from files changed since the build | files added since, which a hint names |
+| `stale` | returned index rows come from source files changed since their indexing | files added since, which a hint names |
 | `indexing` | a server answered without confirmed workspace readiness | a failed query |
 
 Only a server's own workspace status clears `indexing`. A log line, published diagnostics or finished progress does not, however well it seems to match: once the marker clears, a rename applies without asking, and a short edit set then leaves the code half renamed.

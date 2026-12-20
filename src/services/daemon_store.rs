@@ -16,7 +16,6 @@ use crate::error::{LspError, StoreError};
 use crate::models::symbol::{Language, SymbolKind};
 use crate::services::store::{
     ContentSearchResult, IndexOptions, IndexStats, SearchPage, StoreService, SymbolSearchResult,
-    TreeCurrency,
 };
 
 pub struct DaemonStoreService {
@@ -47,6 +46,7 @@ fn parse_page<T: serde::de::DeserializeOwned>(
             .iter()
             .map(|l| Language::parse_or_default(l))
             .collect(),
+        currency: response.currency,
         unread_paths: response.unread_paths,
     })
 }
@@ -106,11 +106,6 @@ impl StoreService for DaemonStoreService {
 
     async fn indexed_languages(&self) -> Result<Vec<Language>, StoreError> {
         let response = self.client.indexed_languages().await.map_err(store_error)?;
-        serde_json::from_value(response).map_err(|e| StoreError::Database(e.to_string()))
-    }
-
-    async fn tree_currency(&self) -> Result<TreeCurrency, StoreError> {
-        let response = self.client.tree_currency().await.map_err(store_error)?;
         serde_json::from_value(response).map_err(|e| StoreError::Database(e.to_string()))
     }
 
@@ -343,6 +338,7 @@ mod tests {
             items: Vec::<SymbolSearchResult>::new(),
             stale_files: vec!["src/a.rs".to_string()],
             covered: vec!["rust".to_string(), "python".to_string()],
+            currency: crate::services::store::TreeCurrency::Behind(vec![Language::Rust]),
             unread_paths: vec![
                 crate::services::store::UnreadPath {
                     path: "src/a".to_string(),
@@ -361,6 +357,10 @@ mod tests {
         assert!(page.stale());
         assert_eq!(page.covered, vec![Language::Rust, Language::Python]);
         assert_eq!(
+            page.currency,
+            crate::services::store::TreeCurrency::Behind(vec![Language::Rust])
+        );
+        assert_eq!(
             page.unread_paths.len(),
             2,
             "what qualifies the coverage must cross with it, or the daemon path \
@@ -375,6 +375,7 @@ mod tests {
             items: Vec::<SymbolSearchResult>::new(),
             stale_files: Vec::new(),
             covered: Vec::new(),
+            currency: crate::services::store::TreeCurrency::Unknown,
             unread_paths: Vec::new(),
         };
         let wire = serde_json::to_value(fresh).unwrap();

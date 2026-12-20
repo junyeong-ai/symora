@@ -45,6 +45,18 @@ impl SqliteDb {
         Self::open_with(path, rusqlite::OpenFlags::default()).await
     }
 
+    /// A writable handle to an existing file; opening it must not create
+    /// an index that disappeared between the existence probe and the open.
+    pub async fn open_existing(path: &Path) -> Result<Self, StoreError> {
+        Self::open_with(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                | rusqlite::OpenFlags::SQLITE_OPEN_URI
+                | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .await
+    }
+
     /// A connection that only reads a file that already exists. Under WAL it
     /// reads the last committed state without waiting for a writer, whether
     /// that writer is another process or a connection of this one.

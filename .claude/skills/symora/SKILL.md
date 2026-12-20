@@ -30,7 +30,7 @@ symora diff-impact "$(git merge-base main HEAD)" --callers
 ```
 
 - Use `search symbols` for names, `search ast` for syntax a name cannot express, and `search content` for strings. Content search reads only code unless `--lang` names a format such as `markdown`.
-- Do not start with `map` or an index build when the file or declaration is known. The first `search symbols` in a git work tree builds the index itself.
+- Do not start with `map` or an index build when the file or declaration is known. A scoped `search symbols --path` reads current declarations without building a global index. The first unscoped search in a git work tree builds the index itself.
 - `diff-impact` compares tracked changes with one revision, never a range. Untracked files are not in it. Split a large diff with `--path`.
 
 ## Name the target exactly

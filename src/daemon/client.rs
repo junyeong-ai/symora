@@ -43,7 +43,7 @@ pub(super) fn calculate_timeout(config: &LspRuntimeConfig, method: &str) -> Opti
         }
         methods::INDEX_CLEAR | methods::INDEX_STATUS => return Some(Duration::from_secs(120)),
         methods::SEARCH_SYMBOLS | methods::SEARCH_CONTENT => return Some(Duration::from_secs(60)),
-        methods::TREE_CURRENCY | methods::INDEXED_LANGUAGES => {
+        methods::INDEXED_LANGUAGES => {
             return Some(config.request_timeout());
         }
         _ => {}
@@ -827,12 +827,6 @@ impl DaemonClient {
 
     pub async fn index_status(&self) -> Result<serde_json::Value, LspError> {
         self.request_with_project(methods::INDEX_STATUS, serde_json::json!({}))
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn tree_currency(&self) -> Result<serde_json::Value, LspError> {
-        self.request_with_project(methods::TREE_CURRENCY, serde_json::json!({}))
             .await
             .and_then(Self::extract_result)
     }

@@ -18,7 +18,6 @@ use crate::models::symbol::{Language, SymbolKind};
 use super::index::Store;
 use super::types::{
     ContentSearchResult, IndexOptions, IndexStats, SearchPage, StoreConfig, SymbolSearchResult,
-    TreeCurrency,
 };
 
 #[async_trait]
@@ -56,16 +55,6 @@ pub trait StoreService: Send + Sync {
     /// short result from a covered language is a complete answer, while any
     /// result from an uncovered one is a lower bound no matter its size.
     async fn indexed_languages(&self) -> Result<Vec<Language>, StoreError>;
-
-    /// Which languages' files moved since the last completed build read them.
-    ///
-    /// Stat-only over the build's own scope — no file is opened — and
-    /// [`TreeCurrency::Unknown`] wherever the question cannot be settled. It
-    /// is what separates an index-backed zero that means "nothing declares
-    /// this" from one that means "nothing declared it at build time", so it is
-    /// asked only where a zero would otherwise have to be published
-    /// unqualified.
-    async fn tree_currency(&self) -> Result<TreeCurrency, StoreError>;
 
     async fn index_clear(&self) -> Result<(), StoreError>;
 
@@ -129,7 +118,13 @@ impl DefaultStoreService {
         if Self::db_is_definitely_absent(&self.root) {
             return Err(StoreError::NotInitialized);
         }
-        self.store().await
+        self.store
+            .get_or_try_init(|| async {
+                Store::open_existing(&self.root, self.config.clone())
+                    .await
+                    .map(Arc::new)
+            })
+            .await
     }
 
     /// Whether there is definitely no index file. Only a probe that ANSWERS
@@ -193,23 +188,17 @@ impl StoreService for DefaultStoreService {
         }
     }
 
-    async fn tree_currency(&self) -> Result<TreeCurrency, StoreError> {
-        // No DB records no fingerprint to compare, as a store no build
-        // completed in does.
-        match self.store_for_read().await {
-            Ok(store) => store.tree_currency().await,
-            Err(StoreError::NotInitialized) => Ok(TreeCurrency::Unknown),
-            Err(e) => Err(e),
-        }
-    }
-
     async fn index_status(&self) -> Result<IndexStats, StoreError> {
         // No DB means an empty index, not an error — report zeros so status
         // works on a read-only or never-built project just like a read does.
         if Self::db_is_definitely_absent(&self.root) {
             return Ok(IndexStats::default());
         }
-        self.store().await?.stats().await
+        match self.store_for_read().await {
+            Ok(store) => store.stats().await,
+            Err(StoreError::NotInitialized) => Ok(IndexStats::default()),
+            Err(error) => Err(error),
+        }
     }
 
     async fn index_clear(&self) -> Result<(), StoreError> {
@@ -231,7 +220,11 @@ impl StoreService for DefaultStoreService {
         if Self::db_is_definitely_absent(&self.root) {
             return Ok(());
         }
-        self.store().await?.refresh_files(paths).await
+        match self.store_for_read().await {
+            Ok(store) => store.refresh_files(paths).await,
+            Err(StoreError::NotInitialized) => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -279,13 +272,58 @@ mod tests {
             Err(StoreError::NotInitialized)
         ));
         assert!(service.indexed_languages().await.unwrap().is_empty());
-        assert!(matches!(
-            service.tree_currency().await.unwrap(),
-            TreeCurrency::Unknown
-        ));
         assert!(service.index_status().await.unwrap().languages.is_empty());
 
         assert!(!root.join(".symora").exists());
+    }
+
+    #[tokio::test]
+    async fn reading_an_old_schema_leaves_it_for_a_build_to_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        tokio::fs::write(root.join("lib.rs"), "fn old_probe() {}")
+            .await
+            .unwrap();
+        let store = Store::open(root, StoreConfig::default()).await.unwrap();
+        store.index(IndexOptions::default()).await.unwrap();
+        drop(store);
+        let db = Store::db_path(root);
+        let previous_version = crate::services::store::schema::SCHEMA_VERSION - 1;
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .pragma_update(None, "user_version", previous_version)
+            .unwrap();
+        let service = DefaultStoreService::new(root, StoreConfig::default());
+        assert!(matches!(
+            service
+                .search_symbols("old_probe", 10, None, None, &[])
+                .await,
+            Err(StoreError::NotInitialized)
+        ));
+        assert!(matches!(
+            service
+                .search_content("old_probe", 10, &[Language::Rust])
+                .await,
+            Err(StoreError::NotInitialized)
+        ));
+        assert_eq!(service.index_status().await.unwrap().file_count, 0);
+        service.refresh_files(&[root.join("lib.rs")]).await.unwrap();
+        let version: i32 = rusqlite::Connection::open(&db)
+            .unwrap()
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, previous_version);
+        assert!(!db.with_extension("db.bak").exists());
+        service.index(IndexOptions::default()).await.unwrap();
+        assert!(db.with_extension("db.bak").exists());
+        assert_eq!(
+            service
+                .search_symbols("old_probe", 10, None, None, &[])
+                .await
+                .unwrap()
+                .total,
+            1
+        );
     }
 
     /// The porous-guard regression: a DB that merely exists is not a built

@@ -1468,7 +1468,6 @@ fn search_symbols_answers_only_inside_the_named_paths() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "def shared_marker():\n    pass\n").unwrap();
     }
-    json_ok(root, &["search", "index", "build"]);
     let search = |paths: &[&str]| {
         let mut args = vec!["--deterministic", "search", "symbols", "shared_marker"];
         for path in paths {
@@ -1480,6 +1479,9 @@ fn search_symbols_answers_only_inside_the_named_paths() {
     let file = search(&["pkg/a/mod.py"]);
     assert_eq!(file["count"], 1, "{file}");
     assert_eq!(file["items"][0]["file"], "pkg/a/mod.py");
+    assert_eq!(file["items"][0]["backend"], "ast");
+    assert!(!root.join(".symora/store.db").exists());
+    json_ok(root, &["search", "index", "build"]);
 
     let directory = search(&["pkg"]);
     assert_eq!(directory["count"], 2, "{directory}");
@@ -1522,6 +1524,25 @@ fn search_symbols_answers_only_inside_the_named_paths() {
         1,
         "the advised search finds what symbol search could not cover"
     );
+    std::fs::write(
+        root.join("pkg/a/mod.py"),
+        "def changed_marker():\n    pass\n",
+    )
+    .unwrap();
+    let current = json_ok(
+        root,
+        &[
+            "--deterministic",
+            "search",
+            "symbols",
+            "changed_marker",
+            "--path",
+            "pkg/a/mod.py",
+        ],
+    );
+    assert_eq!(current["count"], 1, "{current}");
+    assert_eq!(current["items"][0]["backend"], "ast");
+    assert_eq!(search(&["pkg/a/mod.py"])["count"], 0);
 }
 
 /// The build's shortfall names the paths it is about, so the reader can act on

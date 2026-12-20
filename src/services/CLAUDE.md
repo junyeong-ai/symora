@@ -6,12 +6,12 @@
 
 An index that answers wrongly is worse than one that reads as never built.
 
-- **Schema.** Bump `SCHEMA_VERSION` and the `user_version` in `SCHEMA_STAMP` together with any change to the on-disk shape. A mismatch moves the old file to `.bak` and rebuilds; write no `ALTER TABLE` migration.
+- **Schema.** Bump `SCHEMA_VERSION` and the `user_version` in `SCHEMA_STAMP` together with any change to the on-disk shape. A build replaces a mismatched schema and moves the old file to `.bak`; a read leaves it intact. Write no `ALTER TABLE` migration.
 - **Extraction code.** Rows are retired by the release version, the queries and the grammars, not by other code in `symbols.rs`. After changing that code, run `search index build --force` before judging a result, or unchanged files answer with their old rows.
-- **Completion marker.** An index answers only while its marker stands, read in the same transaction as the rows. Anything that destroys rows first opens a build window (marker off, epoch advanced) and publishes only while it still owns that epoch. Never cache the marker in a handle: another process may have taken it away.
+- **Completion marker.** An index answers only while its marker stands, read in the same transaction as the rows and inventory. Anything that destroys rows first opens a build window (marker off, epoch advanced) and publishes only while it still owns that epoch. Never cache the marker in a handle: another process may have taken it away.
 - **Locks.** The index lock serializes builds, clears and refreshes, and the epoch catches a lock that did not hold. Neither replaces the other. Upkeep after a build waits on no lock.
 - **Coverage.** `content_languages` and `indexed_languages` decide what search treats as settled without asking a server. Widening what a build claims turns a missing row into a false absence.
-- **Reads create nothing.** A read without an index reports `NotInitialized`. Only a build or an edit writes `.symora/`, and a search builds only in a git work tree and never from a read-only MCP server.
+- **Reads create nothing.** A read without a usable index reports `NotInitialized`. Only a build or an edit writes `.symora/`; a search builds only when unscoped, inside a git work tree and never from a read-only MCP server.
 - **Never clear the index** on daemon idle or shutdown.
 
 ## Reading source
