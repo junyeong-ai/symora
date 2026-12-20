@@ -12,11 +12,11 @@ use crate::models::lsp::{Position, Range as LspRange, TextEdit};
 use crate::models::symbol::Language;
 use crate::services::ast_query::AstMatch;
 
-use super::finish;
 use super::splice::FileDocument;
 use super::target::resolve_file_path;
 use super::workspace_edit::{apply_resolved_edits, resolve_text_edits, text_edit_hunk};
 use super::write::write_file;
+use super::{EditPreview, finish};
 
 /// AST pattern edit: a list operation, one `EditOutput` per affected
 /// match, wrapped in the shared `Section` list shape.
@@ -27,8 +27,9 @@ pub(super) async fn pattern_edit(
     lang: &str,
     text: &str,
     index: &str,
-    dry_run: bool,
+    guard: &EditPreview,
 ) -> Result<()> {
+    let dry_run = guard.dry_run;
     let language = parse_ast_language(lang)?;
 
     let abs_path = resolve_file_path(app, file)?;
@@ -122,6 +123,7 @@ pub(super) async fn pattern_edit(
     }
 
     if selected.is_empty() {
+        guard.check(app.root(), "pattern", std::iter::empty())?;
         let section: Section<EditOutput> =
             Section::new(vec![]).with_hints(vec![format!("No matches for pattern in {file}")]);
         app.output.print_success(section);
@@ -141,6 +143,15 @@ pub(super) async fn pattern_edit(
         .collect();
     let resolved = resolve_text_edits(&doc.content, &edits)?;
     let new_content = apply_resolved_edits(&doc.content, &resolved);
+    let preview_id = guard.check(
+        app.root(),
+        "pattern",
+        [(
+            abs_path.as_path(),
+            doc.content.as_str(),
+            new_content.as_str(),
+        )],
+    )?;
 
     let mut outputs = Vec::with_capacity(resolved.len());
     for edit in &resolved {
@@ -157,6 +168,7 @@ pub(super) async fn pattern_edit(
             bytes_changed: edit.text.len() as i64 - (edit.end - edit.start) as i64,
             dry_run,
             preview: dry_run.then(|| text_edit_hunk(&doc.content, edit, m.start_line)),
+            preview_id: None,
             dangling_references: None,
             references_status: None,
             diagnostics: None,
@@ -181,7 +193,17 @@ pub(super) async fn pattern_edit(
             },
         )]);
     }
-    app.output.print_success(section);
+    #[derive(serde::Serialize)]
+    struct PatternOutput {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        preview_id: Option<String>,
+        #[serde(flatten)]
+        section: Section<EditOutput>,
+    }
+    app.output.print_success(PatternOutput {
+        preview_id,
+        section,
+    });
     finish(app, &abs_path, dry_run).await;
     Ok(())
 }

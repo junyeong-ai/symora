@@ -23,6 +23,7 @@ use crate::models::symbol::{Language, Symbol};
 use crate::utils::char_to_byte_index;
 
 mod pattern;
+mod preview;
 mod splice;
 mod target;
 mod workspace_edit;
@@ -32,6 +33,7 @@ use pattern::pattern_edit;
 use splice::{FileDocument, LineSplice, to_lines};
 use target::{Addressed, resolve_symbol, symbol_line_span};
 
+pub use preview::EditPreview;
 pub use workspace_edit::{AppliedFileChange, apply_workspace_edits};
 pub(crate) use write::{atomic_write, lock_edits, refresh_store_files};
 
@@ -61,9 +63,8 @@ pub enum EditCommand {
         #[arg(long)]
         body: String,
 
-        /// Preview the change without writing to disk.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        preview: EditPreview,
 
         /// After an applied edit, pull LSP diagnostics for the file and
         /// attach them to the output. Ignored on dry runs.
@@ -90,9 +91,8 @@ pub enum EditCommand {
         #[arg(long)]
         code: String,
 
-        /// Preview the change without writing to disk.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        preview: EditPreview,
 
         /// After an applied edit, pull LSP diagnostics for the file and
         /// attach them to the output. Ignored on dry runs.
@@ -119,9 +119,8 @@ pub enum EditCommand {
         #[arg(long)]
         code: String,
 
-        /// Preview the change without writing to disk.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        preview: EditPreview,
 
         /// After an applied edit, pull LSP diagnostics for the file and
         /// attach them to the output. Ignored on dry runs.
@@ -156,9 +155,8 @@ pub enum EditCommand {
         #[arg(long)]
         expect_no_references: bool,
 
-        /// Preview the deletion without writing to disk.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        preview: EditPreview,
 
         /// After an applied edit, pull LSP diagnostics for the file and
         /// attach them to the output. Ignored on dry runs.
@@ -189,9 +187,8 @@ pub enum EditCommand {
         #[arg(short, long, default_value = "0")]
         index: String,
 
-        /// Preview the matches without writing to disk.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        preview: EditPreview,
     },
 }
 
@@ -204,20 +201,23 @@ pub async fn execute(args: EditArgs, app: &App) -> Result<()> {
 
 async fn run(command: EditCommand, app: &App) -> Result<()> {
     ensure_source(&command)?;
-    let dry_run = match &command {
-        EditCommand::ReplaceBody { dry_run, .. }
-        | EditCommand::InsertBefore { dry_run, .. }
-        | EditCommand::InsertAfter { dry_run, .. }
-        | EditCommand::Delete { dry_run, .. }
-        | EditCommand::Pattern { dry_run, .. } => *dry_run,
+    let preview = match &command {
+        EditCommand::ReplaceBody { preview, .. }
+        | EditCommand::InsertBefore { preview, .. }
+        | EditCommand::InsertAfter { preview, .. }
+        | EditCommand::Delete { preview, .. }
+        | EditCommand::Pattern { preview, .. } => preview,
     };
-    let _lock = (!dry_run).then(|| lock_edits(app.root())).transpose()?;
+    preview.validate()?;
+    let _lock = (!preview.dry_run)
+        .then(|| lock_edits(app.root()))
+        .transpose()?;
     match command {
         EditCommand::ReplaceBody {
             target,
             symbol,
             body,
-            dry_run,
+            preview,
             with_diagnostics,
             verify_callers,
         } => {
@@ -226,7 +226,7 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
                 app,
                 "replace_body",
                 &addressed,
-                dry_run,
+                &preview,
                 with_diagnostics,
                 verify_callers,
                 |span| LineSplice {
@@ -241,7 +241,7 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
             target,
             symbol,
             code,
-            dry_run,
+            preview,
             with_diagnostics,
             verify_callers,
         } => {
@@ -250,7 +250,7 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
                 app,
                 "insert_before",
                 &addressed,
-                dry_run,
+                &preview,
                 with_diagnostics,
                 verify_callers,
                 |span| LineSplice {
@@ -265,7 +265,7 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
             target,
             symbol,
             code,
-            dry_run,
+            preview,
             with_diagnostics,
             verify_callers,
         } => {
@@ -274,7 +274,7 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
                 app,
                 "insert_after",
                 &addressed,
-                dry_run,
+                &preview,
                 with_diagnostics,
                 verify_callers,
                 |span| LineSplice {
@@ -289,14 +289,14 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
             target,
             symbol,
             expect_no_references,
-            dry_run,
+            preview,
             with_diagnostics,
         } => {
             let addressed = resolve_symbol(app, &target, symbol).await?;
             delete_symbol(
                 app,
                 &addressed,
-                dry_run,
+                &preview,
                 with_diagnostics,
                 expect_no_references,
             )
@@ -308,8 +308,8 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
             lang,
             text,
             index,
-            dry_run,
-        } => pattern_edit(app, &file, &pattern, &lang, &text, &index, dry_run).await,
+            preview,
+        } => pattern_edit(app, &file, &pattern, &lang, &text, &index, &preview).await,
     }
 }
 
@@ -344,11 +344,12 @@ async fn symbol_edit(
     app: &App,
     operation: &'static str,
     addressed: &Addressed,
-    dry_run: bool,
+    preview: &EditPreview,
     with_diagnostics: bool,
     verify_callers: bool,
     make_splice: impl FnOnce(&LineRange) -> LineSplice,
 ) -> Result<()> {
+    let dry_run = preview.dry_run;
     let (file, symbol) = (addressed.file.as_path(), &addressed.symbol);
     let doc = FileDocument::load(file, dry_run)?;
     if crate::infra::hash_content(&doc.content) != addressed.expected_hash {
@@ -382,7 +383,7 @@ async fn symbol_edit(
         None
     };
     let target = Some((symbol.path().to_string(), symbol.kind.to_string()));
-    let mut output = doc.commit(app, operation, splice, span, target, dry_run)?;
+    let mut output = doc.commit(app, operation, splice, span, target, preview)?;
     // verify-callers must cover SAME-FILE callers too — they live in the edited
     // file, which collect_caller_files deliberately excludes (to avoid
     // double-diagnosis). So verify-callers implies the edited file's own
@@ -527,10 +528,11 @@ fn line_has_whole_identifier(line: &str, name: &str) -> bool {
 async fn delete_symbol(
     app: &App,
     addressed: &Addressed,
-    dry_run: bool,
+    preview: &EditPreview,
     with_diagnostics: bool,
     expect_no_references: bool,
 ) -> Result<()> {
+    let dry_run = preview.dry_run;
     let (file, symbol) = (addressed.file.as_path(), &addressed.symbol);
     let doc = FileDocument::load(file, dry_run)?;
     if crate::infra::hash_content(&doc.content) != addressed.expected_hash {
@@ -560,7 +562,7 @@ async fn delete_symbol(
         new_lines: Vec::new(),
     };
     let target = Some((symbol.path().to_string(), symbol.kind.to_string()));
-    let mut output = doc.commit(app, "delete", splice, span, target, dry_run)?;
+    let mut output = doc.commit(app, "delete", splice, span, target, preview)?;
     match check {
         ReferenceCheck::Checked { mut section, .. } => {
             if let Some(member) = member {

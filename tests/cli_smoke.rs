@@ -807,6 +807,45 @@ fn edit_reindexes_the_store_so_search_sees_the_new_content() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_symbol_preview_is_bound_to_the_source_and_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.py");
+    let original = "def probe():\n    return 1\n";
+    let changed = "def probe():\n    return 2\n";
+    std::fs::write(&file, original).unwrap();
+    let args = [
+        "--deterministic",
+        "edit",
+        "replace-body",
+        "a.py",
+        "--symbol",
+        "probe",
+        "--body",
+        changed,
+    ];
+    let preview = json_ok(dir.path(), &[&args[..], &["--dry-run"]].concat());
+    let id = preview["preview_id"].as_str().unwrap();
+    let external = "def probe():\n    return 99\n";
+    std::fs::write(&file, external).unwrap();
+    let conflict = run_in(dir.path(), &[&args[..], &["--expect-preview", id]].concat());
+    assert!(!conflict.status.success());
+    let error: serde_json::Value = common::parse_response(&conflict.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "conflict", "{error}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), external);
+    let preview = json_ok(dir.path(), &[&args[..], &["--dry-run"]].concat());
+    json_ok(
+        dir.path(),
+        &[
+            &args[..],
+            &["--expect-preview", preview["preview_id"].as_str().unwrap()],
+        ]
+        .concat(),
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), changed);
+}
+
 /// A list a command's own cap cut says which cap and how to see the rest;
 /// raising it as the hint says lists them all. `parse_response` holds every
 /// response the suite reads to the same: no truncated list without a hint.

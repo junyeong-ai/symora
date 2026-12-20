@@ -3,8 +3,8 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::cli::commands::edit::apply_workspace_edits;
 use crate::cli::commands::edit::refresh_store_files;
+use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
 use crate::cli::utils::find_named_at_position;
@@ -19,9 +19,8 @@ pub struct RenameArgs {
     /// New name for the symbol
     pub new_name: String,
 
-    /// Preview changes without applying
-    #[arg(long)]
-    pub dry_run: bool,
+    #[command(flatten)]
+    pub preview: EditPreview,
 
     /// Apply although the language server cannot confirm workspace readiness
     /// (`indexing: unconfirmed`), after reviewing a `--dry-run`; the response
@@ -35,6 +34,8 @@ struct RenameOutput {
     old_name: Option<String>,
     new_name: String,
     dry_run: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preview_id: Option<String>,
     affected_files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
@@ -51,7 +52,11 @@ struct RenameOutput {
 }
 
 pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
-    let _lock = (!args.dry_run)
+    if let Err(error) = args.preview.validate() {
+        app.output.print_error(error);
+        return Ok(());
+    }
+    let _lock = (!args.preview.dry_run)
         .then(|| super::edit::lock_edits(app.root()))
         .transpose()?;
     let ctx = &app.output;
@@ -79,13 +84,15 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         app,
         std::iter::once(loc.file.as_path()).chain(edited.map(|change| change.file.as_path())),
     );
-    if let Some(member) = member.as_ref().filter(|_| !args.dry_run) {
+    if let Some(member) = member.as_ref().filter(|_| !args.preview.dry_run) {
         ctx.print_error(member.refusal("Rename"));
         return Ok(());
     }
-    if let Some(refusal) =
-        refuse_partial_rename(answer.indexing, args.dry_run, args.accept_unconfirmed)
-    {
+    if let Some(refusal) = refuse_partial_rename(
+        answer.indexing,
+        args.preview.dry_run,
+        args.accept_unconfirmed,
+    ) {
         ctx.print_error(refusal);
         return Ok(());
     }
@@ -106,9 +113,10 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         ),
         Some(result) => {
             // Apply workspace edits to files
-            match apply_workspace_edits(&result.changes, args.dry_run, app.root()) {
-                Ok(applied_changes) => {
-                    if !args.dry_run {
+            match apply_workspace_edits(&result.changes, &args.preview, app.root(), "rename") {
+                Ok(applied) => {
+                    let applied_changes = applied.changes;
+                    if !args.preview.dry_run {
                         let changed_files: Vec<_> =
                             applied_changes.iter().map(|c| c.file.clone()).collect();
                         refresh_store_files(app, &changed_files).await;
@@ -125,7 +133,8 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                     let response = RenameOutput {
                         old_name,
                         new_name: args.new_name,
-                        dry_run: args.dry_run,
+                        dry_run: args.preview.dry_run,
+                        preview_id: applied.preview_id,
                         affected_files: changes.len(),
                         changes,
                         message: match &member {
@@ -136,9 +145,8 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                                  until hints' remedy is applied."
                                     .to_string(),
                             ),
-                            None => {
-                                rename_message(args.dry_run, answer.indexing).map(str::to_string)
-                            }
+                            None => rename_message(args.preview.dry_run, answer.indexing)
+                                .map(str::to_string),
                         },
                         indexing: answer.indexing,
                         coverage_gaps: member.iter().map(Qualifier::coverage_gap).collect(),

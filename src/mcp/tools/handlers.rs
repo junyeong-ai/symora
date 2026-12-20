@@ -5,6 +5,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::app::App;
+use crate::cli::commands::edit::EditPreview;
 use crate::cli::commands::search::{IndexWrites, SymbolQuery};
 use crate::cli::commands::{
     actions::{ActionsArgs, ActionsCommand, ApplyArgs, ListArgs},
@@ -719,8 +720,8 @@ struct RenameSymbolInput {
     #[serde(flatten)]
     loc: LocationInput,
     new_name: String,
-    #[serde(default)]
-    dry_run: bool,
+    #[serde(flatten)]
+    preview: EditPreview,
     #[serde(default)]
     accept_unconfirmed: bool,
 }
@@ -732,7 +733,7 @@ async fn run_rename_symbol(args: Value, app: &App) -> Result<CapturedOutput> {
             RenameArgs {
                 location: input.loc.to_string(),
                 new_name: input.new_name,
-                dry_run: input.dry_run,
+                preview: input.preview,
                 accept_unconfirmed: input.accept_unconfirmed,
             },
             &a,
@@ -774,8 +775,8 @@ struct ApplyCodeActionInput {
     #[serde(flatten)]
     loc: LocationInput,
     title: String,
-    #[serde(default)]
-    dry_run: bool,
+    #[serde(flatten)]
+    preview: EditPreview,
 }
 
 async fn run_apply_code_action(args: Value, app: &App) -> Result<CapturedOutput> {
@@ -786,7 +787,7 @@ async fn run_apply_code_action(args: Value, app: &App) -> Result<CapturedOutput>
                 command: ActionsCommand::Apply(ApplyArgs {
                     location: input.loc.to_string(),
                     title: input.title,
-                    dry_run: input.dry_run,
+                    preview: input.preview,
                 }),
             },
             &a,
@@ -801,8 +802,8 @@ struct ReplaceBodyInput {
     #[serde(flatten)]
     target: EditTargetInput,
     body: String,
-    #[serde(default)]
-    dry_run: bool,
+    #[serde(flatten)]
+    preview: EditPreview,
     #[serde(default)]
     with_diagnostics: bool,
     #[serde(default)]
@@ -816,7 +817,7 @@ async fn run_replace_body(args: Value, app: &App) -> Result<CapturedOutput> {
         target,
         symbol,
         body: input.body,
-        dry_run: input.dry_run,
+        preview: input.preview,
         with_diagnostics: input.with_diagnostics,
         verify_callers: input.verify_callers,
     })
@@ -828,8 +829,8 @@ struct InsertInput {
     #[serde(flatten)]
     target: EditTargetInput,
     code: String,
-    #[serde(default)]
-    dry_run: bool,
+    #[serde(flatten)]
+    preview: EditPreview,
     #[serde(default)]
     with_diagnostics: bool,
     #[serde(default)]
@@ -843,7 +844,7 @@ async fn run_insert_before(args: Value, app: &App) -> Result<CapturedOutput> {
         target,
         symbol,
         code: input.code,
-        dry_run: input.dry_run,
+        preview: input.preview,
         with_diagnostics: input.with_diagnostics,
         verify_callers: input.verify_callers,
     })
@@ -857,7 +858,7 @@ async fn run_insert_after(args: Value, app: &App) -> Result<CapturedOutput> {
         target,
         symbol,
         code: input.code,
-        dry_run: input.dry_run,
+        preview: input.preview,
         with_diagnostics: input.with_diagnostics,
         verify_callers: input.verify_callers,
     })
@@ -870,8 +871,8 @@ struct DeleteSymbolInput {
     target: EditTargetInput,
     #[serde(default)]
     expect_no_references: bool,
-    #[serde(default)]
-    dry_run: bool,
+    #[serde(flatten)]
+    preview: EditPreview,
     #[serde(default)]
     with_diagnostics: bool,
 }
@@ -883,7 +884,7 @@ async fn run_delete_symbol(args: Value, app: &App) -> Result<CapturedOutput> {
         target,
         symbol,
         expect_no_references: input.expect_no_references,
-        dry_run: input.dry_run,
+        preview: input.preview,
         with_diagnostics: input.with_diagnostics,
     })
     .await
@@ -972,10 +973,18 @@ pub(super) fn input_fields(tool: &str) -> Option<&'static [&'static str]> {
             "column",
             "new_name",
             "dry_run",
+            "expect_preview",
             "accept_unconfirmed",
         ],
         "list_code_actions" => &["file", "line", "column", "kind", "preferred"],
-        "apply_code_action" => &["file", "line", "column", "title", "dry_run"],
+        "apply_code_action" => &[
+            "file",
+            "line",
+            "column",
+            "title",
+            "dry_run",
+            "expect_preview",
+        ],
         "replace_symbol_body" => &[
             "file",
             "line",
@@ -983,6 +992,7 @@ pub(super) fn input_fields(tool: &str) -> Option<&'static [&'static str]> {
             "symbol",
             "body",
             "dry_run",
+            "expect_preview",
             "with_diagnostics",
             "verify_callers",
         ],
@@ -993,6 +1003,7 @@ pub(super) fn input_fields(tool: &str) -> Option<&'static [&'static str]> {
             "symbol",
             "code",
             "dry_run",
+            "expect_preview",
             "with_diagnostics",
             "verify_callers",
         ],
@@ -1003,6 +1014,7 @@ pub(super) fn input_fields(tool: &str) -> Option<&'static [&'static str]> {
             "symbol",
             "expect_no_references",
             "dry_run",
+            "expect_preview",
             "with_diagnostics",
         ],
         _ => return None,

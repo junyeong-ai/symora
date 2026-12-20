@@ -4,8 +4,8 @@ use clap::{Args, Subcommand};
 use crate::app::App;
 use crate::cli::OutputError;
 use crate::cli::ParsedLocation;
-use crate::cli::commands::edit::apply_workspace_edits;
 use crate::cli::commands::edit::refresh_store_files;
+use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::response::{ActionOutput, ApplyActionOutput, FileChangeOutput, Section};
 
 #[derive(Args, Debug)]
@@ -44,9 +44,8 @@ pub struct ApplyArgs {
     /// Exact, unique action title to apply (use 'list' to see available actions)
     pub title: String,
 
-    /// Preview changes without applying
-    #[arg(long)]
-    pub dry_run: bool,
+    #[command(flatten)]
+    pub preview: EditPreview,
 }
 
 pub async fn execute(args: ActionsArgs, app: &App) -> Result<()> {
@@ -91,7 +90,11 @@ async fn execute_list(args: ListArgs, app: &App) -> Result<()> {
 }
 
 async fn execute_apply(args: ApplyArgs, app: &App) -> Result<()> {
-    let _lock = (!args.dry_run)
+    if let Err(error) = args.preview.validate() {
+        app.output.print_error(error);
+        return Ok(());
+    }
+    let _lock = (!args.preview.dry_run)
         .then(|| super::edit::lock_edits(app.root()))
         .transpose()?;
     let ctx = &app.output;
@@ -109,9 +112,15 @@ async fn execute_apply(args: ApplyArgs, app: &App) -> Result<()> {
 
             match app.lsp.apply_code_action(&loc.file, action).await {
                 Ok(result) => {
-                    match apply_workspace_edits(&result.changes, args.dry_run, app.root()) {
-                        Ok(applied_changes) => {
-                            if !args.dry_run {
+                    match apply_workspace_edits(
+                        &result.changes,
+                        &args.preview,
+                        app.root(),
+                        "code_action",
+                    ) {
+                        Ok(applied) => {
+                            let applied_changes = applied.changes;
+                            if !args.preview.dry_run {
                                 let changed_files: Vec<_> =
                                     applied_changes.iter().map(|c| c.file.clone()).collect();
                                 refresh_store_files(app, &changed_files).await;
@@ -120,7 +129,8 @@ async fn execute_apply(args: ApplyArgs, app: &App) -> Result<()> {
                             let response = ApplyActionOutput {
                                 title: action.title.clone(),
                                 kind: action.kind.to_string(),
-                                applied: !args.dry_run,
+                                applied: !args.preview.dry_run,
+                                preview_id: applied.preview_id,
                                 files_changed: applied_changes.len(),
                                 changes: applied_changes
                                     .iter()
@@ -129,7 +139,7 @@ async fn execute_apply(args: ApplyArgs, app: &App) -> Result<()> {
                                         edit_count: c.edit_count,
                                     })
                                     .collect(),
-                                message: if args.dry_run {
+                                message: if args.preview.dry_run {
                                     Some("Dry run - no changes applied".to_string())
                                 } else {
                                     None

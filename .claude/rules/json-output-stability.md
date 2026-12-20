@@ -49,5 +49,6 @@ State what was observed, never a verdict. A static zero is not "unused", a test 
 - A failure is `{ "error": { "code", "message", "hint"? } }` on stdout with a nonzero exit. A section whose own read failed carries the same object as its `error`, never a list missing those items.
 - `conflict`: a revision changed or a resource is held, so waiting or re-reading helps. `precondition_failed`: a condition the caller asserted is unmet or could not be verified.
 - A mutation that relies on a declaration's references (`rename`, `edit delete --expect-no-references`, `--verify-callers`) is refused before anything is written while its Python workspace member is `member_shadowed` or `member_unresolved`; no flag overrides it. A rename is refused under `indexing: timed_out`, and under `unconfirmed` unless the caller passes `--accept-unconfirmed`.
+- A `preview_id` identifies the whole staged change, including each original file revision; the matching `expect_preview` precondition is checked before any file is written.
 - An edit that fails after writing some files names them, and its hint must not invite a retry of the whole operation.
 - `config_errors` is added by the output layer. A result produced under defaults must not read as though the intended configuration applied.

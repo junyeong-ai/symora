@@ -12,7 +12,7 @@ Every response is JSON that states its own limits: read its `hints` and `next_co
 
 ## Before anything that is hard to undo
 
-- **Source edits.** Run `edit`, `rename` and `actions apply` with `--dry-run` first and check `target_symbol`, `lines` and `preview`. `rename` and `actions apply` check every file before writing any, but a write that fails partway leaves earlier files modified: inspect the files the error names before retrying.
+- **Source edits.** Run `edit`, `rename` and `actions apply` with `--dry-run` first and check `target_symbol`, `lines` and `preview`. Apply with `--expect-preview <preview_id>` to bind the write to the reviewed change; on conflict, preview again. `rename` and `actions apply` check every file before writing any, but a write that fails partway leaves earlier files modified: inspect the files the error names before retrying.
 - **`replace-body` replaces the whole definition**, signature, decorators and doc comment included. Read it with `--body` first; a body marked `body_omitted` is not replacement text.
 - **Renaming under `indexing: unconfirmed`** (every server but rust-analyzer). Compare each file's `edit_count` in the dry run with `refs` for the target, which leaves out the declaration itself. Apply with `--accept-unconfirmed` only if they agree, then check that the old name is gone.
 - **Zero references does not mean unused.** Before deleting, look for registration, reflection, structural Protocol implementations, serialization and external callers. `edit delete --expect-no-references` refuses under `unconfirmed`: check `refs` yourself, then delete without it.

@@ -262,22 +262,23 @@ mod tests {
             )
             .await
             .unwrap();
+            let mut preview_id = None;
             for dry_run in [true, false] {
                 let mut arguments = serde_json::json!({
                     "file": "a.sh", "symbol": "hello", "dry_run": dry_run,
                 });
                 arguments[field] = Value::String("-".to_string());
+                if !dry_run {
+                    arguments["expect_preview"] = Value::String(preview_id.take().unwrap());
+                }
                 let result = dispatch(name, arguments, &app, McpProfile::Full)
                     .await
                     .unwrap();
                 assert!(!result.is_error, "{}", result.structured.unwrap());
                 if dry_run {
-                    assert!(
-                        result.structured.unwrap()["preview"]
-                            .as_str()
-                            .unwrap()
-                            .contains("+-")
-                    );
+                    let result = result.structured.unwrap();
+                    assert!(result["preview"].as_str().unwrap().contains("+-"));
+                    preview_id = Some(result["preview_id"].as_str().unwrap().to_string());
                     assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
                 } else {
                     assert_eq!(std::fs::read_to_string(&file).unwrap(), expected);

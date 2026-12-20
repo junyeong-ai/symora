@@ -933,8 +933,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "dry_run",
                             "boolean",
-                            "Preview the rename without writing (default false)",
+                            "Preview without writing; returns preview_id (default false)",
                         ),
+                        ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                         (
                             "accept_unconfirmed",
                             "boolean",
@@ -974,8 +975,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "dry_run",
                             "boolean",
-                            "Preview the change without writing (default false)",
+                            "Preview without writing; returns preview_id (default false)",
                         ),
+                        ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                     ],
                 ),
                 &["title"],
@@ -1004,8 +1006,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "dry_run",
                             "boolean",
-                            "Preview the change without writing (default false)",
+                            "Preview without writing; returns preview_id (default false)",
                         ),
+                        ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                         (
                             "with_diagnostics",
                             "boolean",
@@ -1037,8 +1040,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "dry_run",
                             "boolean",
-                            "Preview without writing (default false)",
+                            "Preview without writing; returns preview_id (default false)",
                         ),
+                        ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                         (
                             "with_diagnostics",
                             "boolean",
@@ -1070,8 +1074,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                         (
                             "dry_run",
                             "boolean",
-                            "Preview without writing (default false)",
+                            "Preview without writing; returns preview_id (default false)",
                         ),
+                        ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                         (
                             "with_diagnostics",
                             "boolean",
@@ -1118,8 +1123,9 @@ pub fn build_catalog() -> Vec<ToolDefinition> {
                     (
                         "dry_run",
                         "boolean",
-                        "Preview the deletion without writing (default false)",
+                        "Preview without writing; returns preview_id (default false)",
                     ),
+                    ("expect_preview", "string", "Apply only if the staged edit matches this dry-run preview_id"),
                     (
                         "with_diagnostics",
                         "boolean",

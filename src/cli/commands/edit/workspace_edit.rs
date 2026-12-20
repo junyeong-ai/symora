@@ -8,8 +8,8 @@ use anyhow::{Context, Result};
 use crate::models::lsp::{FileChangeWithEdits, TextEdit};
 use crate::utils::char_to_byte_index;
 
-use super::stale_revision;
 use super::write::{validate_file_for_edit, write_file};
+use super::{EditPreview, stale_revision};
 
 /// Apply workspace edits from LSP to actual files.
 /// Used by rename and actions apply commands.
@@ -17,9 +17,11 @@ use super::write::{validate_file_for_edit, write_file};
 /// Returns the number of files modified and details of changes.
 pub fn apply_workspace_edits(
     changes: &[FileChangeWithEdits],
-    dry_run: bool,
+    guard: &EditPreview,
     root: &Path,
-) -> Result<Vec<AppliedFileChange>> {
+    operation: &str,
+) -> Result<AppliedWorkspaceEdit> {
+    let dry_run = guard.dry_run;
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
 
     // Coalesce edits by the file they ultimately resolve to. A workspace
@@ -68,6 +70,13 @@ pub fn apply_workspace_edits(
         staged.push((file, content, new_content, edits.len()));
     }
 
+    let preview_id = guard.check(
+        &root,
+        operation,
+        staged
+            .iter()
+            .map(|(file, before, after, _)| (file.as_path(), before.as_str(), after.as_str())),
+    )?;
     let mut results: Vec<AppliedFileChange> = Vec::with_capacity(staged.len());
     for (file, content, new_content, edit_count) in staged {
         if !dry_run && let Err(error) = write_file(&file, &new_content, Some(&content)) {
@@ -97,7 +106,10 @@ pub fn apply_workspace_edits(
         });
     }
 
-    Ok(results)
+    Ok(AppliedWorkspaceEdit {
+        changes: results,
+        preview_id,
+    })
 }
 
 /// Group workspace-edit entries by the file they resolve to, concatenating
@@ -153,6 +165,12 @@ fn coalesce_changes_by_file(changes: &[FileChangeWithEdits]) -> Result<Vec<Group
         .into_iter()
         .filter_map(|key| groups.remove(&key))
         .collect())
+}
+
+#[derive(Debug)]
+pub struct AppliedWorkspaceEdit {
+    pub changes: Vec<AppliedFileChange>,
+    pub preview_id: Option<String>,
 }
 
 /// Result of applying edits to a single file
@@ -567,6 +585,48 @@ mod tests {
     }
 
     #[test]
+    fn a_preview_refuses_a_changed_workspace_before_any_write() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let files = [root.join("a.py"), root.join("b.py")];
+        for file in &files {
+            fs::write(file, "old").unwrap();
+        }
+        let changes: Vec<_> = files
+            .iter()
+            .map(|file| FileChangeWithEdits {
+                file: file.clone(),
+                expected_hash: None,
+                edits: vec![TextEdit {
+                    range: crate::models::lsp::Range::new(
+                        crate::models::lsp::Position::new(0, 0),
+                        crate::models::lsp::Position::new(0, 3),
+                    ),
+                    new_text: "new".to_string(),
+                }],
+            })
+            .collect();
+        let dry_run = EditPreview {
+            dry_run: true,
+            expect_preview: None,
+        };
+        let preview = apply_workspace_edits(&changes, &dry_run, root, "rename").unwrap();
+        let guard = EditPreview {
+            dry_run: false,
+            expect_preview: preview.preview_id,
+        };
+        fs::write(&files[1], "edited").unwrap();
+        assert!(apply_workspace_edits(&changes, &guard, root, "rename").is_err());
+        assert_eq!(fs::read_to_string(&files[0]).unwrap(), "old");
+        assert_eq!(fs::read_to_string(&files[1]).unwrap(), "edited");
+        fs::write(&files[1], "old").unwrap();
+        apply_workspace_edits(&changes, &guard, root, "rename").unwrap();
+        for file in &files {
+            assert_eq!(fs::read_to_string(file).unwrap(), "new");
+        }
+    }
+
+    #[test]
     fn a_workspace_edit_rejects_changed_source_before_writing() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join("a.py");
@@ -576,7 +636,13 @@ mod tests {
             edits: vec![],
             expected_hash: Some(crate::infra::hash_content("original")),
         }];
-        let error = apply_workspace_edits(&changes, false, directory.path()).unwrap_err();
+        let error = apply_workspace_edits(
+            &changes,
+            &EditPreview::default(),
+            directory.path(),
+            "rename",
+        )
+        .unwrap_err();
         assert_eq!(
             crate::cli::OutputError::from(error).code,
             crate::cli::errors::ErrorCode::Conflict

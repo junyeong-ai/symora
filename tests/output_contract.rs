@@ -969,6 +969,7 @@ fn action_output_with_diagnostics() {
 #[test]
 fn apply_action_output_success() {
     let out = ApplyActionOutput {
+        preview_id: None,
         title: "Import Foo".to_string(),
         kind: "quickfix".to_string(),
         applied: true,
@@ -1014,6 +1015,7 @@ fn edit_output_symbol_applied() {
         bytes_changed: -34,
         dry_run: false,
         preview: None,
+        preview_id: None,
         dangling_references: None,
         references_status: None,
         diagnostics: None,
@@ -1047,6 +1049,7 @@ fn edit_output_pattern_dry_run() {
         bytes_changed: 2,
         dry_run: true,
         preview: Some("@@ -3,1 +3,1 @@\n-old\n+older\n".to_string()),
+        preview_id: None,
         dangling_references: None,
         references_status: None,
         diagnostics: None,
@@ -1081,6 +1084,7 @@ fn edit_output_delete_with_clean_reference_check() {
         bytes_changed: -42,
         dry_run: false,
         preview: None,
+        preview_id: None,
         dangling_references: Some(Section::new(vec![sample_location(50, 12)])),
         references_status: None,
         diagnostics: None,

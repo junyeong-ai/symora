@@ -28,6 +28,8 @@ pub struct EditOutput {
     /// itself, so it never misreports unchanged trailing lines.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     /// `delete` only: references outside the deleted span that would
     /// dangle, at their positions in the file as the response leaves it, so
     /// an applied delete's same-file references below the span move up by
@@ -122,6 +124,8 @@ pub struct ApplyActionOutput {
     pub title: String,
     pub kind: String,
     pub applied: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview_id: Option<String>,
     pub files_changed: usize,
     pub changes: Vec<FileChangeOutput>,
     #[serde(skip_serializing_if = "Option::is_none")]

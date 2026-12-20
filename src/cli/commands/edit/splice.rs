@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use crate::app::App;
 use crate::cli::response::{EditOutput, LineRange};
 
+use super::EditPreview;
 use super::write::{validate_file_for_edit, write_file};
 
 /// One planned, contiguous content change in line units: `removed`
@@ -99,8 +100,9 @@ impl FileDocument {
         splice: LineSplice,
         span: LineRange,
         target: Option<(String, String)>,
-        dry_run: bool,
+        guard: &EditPreview,
     ) -> Result<EditOutput> {
+        let dry_run = guard.dry_run;
         if splice.at + splice.removed > self.lines.len() {
             anyhow::bail!(crate::cli::CliInputError::LineOutOfRange {
                 line: (splice.at + splice.removed) as u32,
@@ -110,6 +112,15 @@ impl FileDocument {
 
         let new_content = self.render(&splice.apply(&self.lines));
         let bytes_changed = new_content.len() as i64 - self.content.len() as i64;
+        let preview_id = guard.check(
+            app.root(),
+            operation,
+            [(
+                self.file.as_path(),
+                self.content.as_str(),
+                new_content.as_str(),
+            )],
+        )?;
 
         let preview = if dry_run {
             Some(splice.unified_hunk(&self.lines))
@@ -132,6 +143,7 @@ impl FileDocument {
             bytes_changed,
             dry_run,
             preview,
+            preview_id,
             dangling_references: None,
             references_status: None,
             diagnostics: None,
