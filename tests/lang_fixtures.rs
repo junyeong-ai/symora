@@ -209,7 +209,10 @@ fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
     let root = tempfile::tempdir().unwrap();
     let core = "packages/core/src/fixture_core/geometry.py";
     let app = "packages/app/src/fixture_app/report.py";
-    for path in [core, app] {
+    // The whole package: without its `__init__.py` it is a namespace package,
+    // which loses to one installed where ty itself runs from.
+    let package = "packages/core/src/fixture_core/__init__.py";
+    for path in [core, package, app] {
         let destination = root.path().join(path);
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::copy(fixture_root().join(path), destination).unwrap();
