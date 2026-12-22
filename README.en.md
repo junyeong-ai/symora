@@ -117,10 +117,10 @@ symora callers src/services/checkout.ts:12
   "showing": 3,
   "indexing": "unconfirmed",   // the count is a lower bound: see "Reading results"
   "items": [
-    { "name": "handleCheckout", "kind": "function", "file": "src/routes/checkout.ts",
-      "line": 4, "column": 23, "call_site": { "line": 5, "column": 19 } },
     { "name": "runOrderQueue", "kind": "function", "file": "src/jobs/orderWorker.ts",
       "line": 4, "column": 23, "call_site": { "line": 6, "column": 20 } },
+    { "name": "handleCheckout", "kind": "function", "file": "src/routes/checkout.ts",
+      "line": 4, "column": 23, "call_site": { "line": 5, "column": 19 } },
     { "name": "processesAnOrder", "kind": "function", "file": "tests/checkout.test.ts",
       "line": 5, "column": 23, "call_site": { "line": 7, "column": 19 } }
   ]

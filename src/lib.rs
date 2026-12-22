@@ -11,7 +11,7 @@
 //! - [`app`] — runtime composition (services, output, config)
 //! - [`cli`] — command surface, output contract, analysis helpers
 //! - [`services`] — LSP, AST, configuration, source search
-//! - [`infra`] — file filtering, LSP transport, AST parser pool
+//! - [`infra`] — file filtering, LSP transport, grammars
 //! - [`models`] — domain types shared across layers
 //! - [`error`] — strongly-typed error enums per service
 //!

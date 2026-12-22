@@ -15,10 +15,6 @@ use crate::cli::{OutputContext, OutputError};
 use crate::models::symbol::{Language, PathPattern, Symbol};
 use crate::services::test_scope::TestScope;
 
-/// Candidate window for ranking before emission. Exhausting this window
-/// is disclosed as a lower bound rather than a complete enumeration.
-pub const SYMBOL_CANDIDATE_LIMIT: usize = 1000;
-
 /// What ranking reads from a match, over the row types the surfaces carry.
 #[derive(Clone, Copy)]
 pub struct RankedSymbol<'a> {

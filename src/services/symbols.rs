@@ -27,9 +27,7 @@ struct LanguageEntry {
 /// wherever a language server does not read a file. All of them report a form
 /// its query misses as absent, so a form is added together with its line in
 /// the tests' `DECLARATION_FIXTURES`, and compared with the language server's
-/// document symbols where one is installed. One registry maps each supported
-/// language to its parser and compiled query; adding a language is one
-/// `EXTRACTORS` row.
+/// document symbols where one is installed.
 pub struct SymbolExtractor {
     languages: HashMap<Language, OnceLock<Option<LanguageEntry>>>,
 }
@@ -81,7 +79,8 @@ impl Default for SymbolExtractor {
 }
 
 /// Every language this binary extracts symbols from, with the query that reads
-/// its declarations: adding one is a row.
+/// its declarations: adding one is a row here and its grammar in
+/// [`grammar()`].
 const EXTRACTORS: &[(Language, &str)] = &[
     (Language::Rust, RUST_QUERY),
     (Language::Go, GO_QUERY),
