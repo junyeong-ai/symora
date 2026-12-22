@@ -307,6 +307,16 @@ impl Constructions {
             ),
         }
     }
+
+    /// What `member`'s reference count leaves out, where its callers are the
+    /// server's own and none was read off these constructions.
+    pub fn uncounted_hint(&self, member: &str) -> String {
+        format!(
+            "`{member}` runs where `{type_name}` is called, which its server reports as a call \
+             of `{member}` and not as a reference to it, so the reference count leaves those out",
+            type_name = self.type_name
+        )
+    }
 }
 
 /// Whether `language` runs a member by calling the type that declares it
@@ -867,7 +877,8 @@ pub fn callers_from_references<'a>(
 /// constructor's constructions that it left out; whether there were any. A
 /// server that names them all reports constructions as calls itself, as ty
 /// does. One declaration is one name position: the two give its range their
-/// own extents.
+/// own extents. One call is one caller's: ty names a lambda or a decorator
+/// where the syntax tree names the function around it.
 pub fn join_callers(callers: &mut Vec<CallHierarchyItem>, derived: Vec<CallHierarchyItem>) -> bool {
     let named = callers.len();
     for caller in derived {
@@ -875,10 +886,14 @@ pub fn join_callers(callers: &mut Vec<CallHierarchyItem>, derived: Vec<CallHiera
             let location = &item.location;
             (location.file.clone(), location.line, location.column)
         };
-        if !callers
-            .iter()
-            .any(|known| declared(known) == declared(&caller))
-        {
+        let site = |item: &CallHierarchyItem| {
+            let site = item.call_site.as_ref()?;
+            Some((site.file.clone(), site.line, site.column))
+        };
+        if !callers.iter().any(|known| {
+            declared(known) == declared(&caller)
+                || (site(known).is_some() && site(known) == site(&caller))
+        }) {
             callers.push(caller);
         }
     }
@@ -966,6 +981,33 @@ pub(crate) mod tests {
             })
             .is_none()
         );
+    }
+
+    /// A caller read off a construction joins the server's callers only where
+    /// they name neither it nor its call, which the server may give to the
+    /// lambda the function holds.
+    #[test]
+    fn a_derived_caller_joins_only_for_a_call_no_caller_has() {
+        let caller = |name: &str, line, call: (u32, u32)| {
+            let at = |line, column| Location::point(PathBuf::from("/repo/m.py"), line, column);
+            CallHierarchyItem {
+                name: name.to_string(),
+                kind: SymbolKind::Function,
+                location: at(line, 5),
+                call_site: Some(at(call.0, call.1)),
+            }
+        };
+        let mut callers = vec![caller("(lambda)", 7, (7, 22)), caller("run", 9, (10, 5))];
+        assert!(!join_callers(
+            &mut callers,
+            vec![caller("uses", 6, (7, 22)), caller("run", 9, (11, 5))]
+        ));
+        assert!(join_callers(
+            &mut callers,
+            vec![caller("other", 14, (15, 5))]
+        ));
+        let named: Vec<&str> = callers.iter().map(|caller| caller.name.as_str()).collect();
+        assert_eq!(named, ["(lambda)", "run", "other"]);
     }
 
     /// Serves canned per-file symbol trees and per-position definitions —

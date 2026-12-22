@@ -970,8 +970,9 @@ impl CallerSource {
 /// A row once its references were asked: what is still to be read off them.
 struct Measured {
     impact: ChangedSymbolImpact,
-    /// The callers the server named, where derived ones join them.
-    named: Vec<CallHierarchyItem>,
+    /// The callers the server named, where derived ones join them, and the
+    /// status its answer has alone.
+    named: Option<(Vec<CallHierarchyItem>, Option<&'static str>)>,
     /// The references its callers are read off, where any are.
     derive_from: Option<Vec<Location>>,
     /// Where it runs, for a constructor run by calling its type.
@@ -1036,7 +1037,7 @@ async fn analyze_hunks(
             match row {
                 Row::Settled(impact) => Measured {
                     impact,
-                    named: Vec::new(),
+                    named: None,
                     derive_from: None,
                     constructions: None,
                     uncounted: None,
@@ -1076,53 +1077,63 @@ async fn analyze_hunks(
     let root = app.output.root();
     let limit = app.config().lsp.calls_limit;
     for row in &mut measured {
+        // Where the server names the callers the constructions give, it reports
+        // them as calls itself, and its list stands alone.
+        let mut reported = false;
+        if let Some(references) = row.derive_from.take() {
+            match callers_from_references(&references, |file| {
+                declarations.get(file).and_then(|read| read.as_deref().ok())
+            }) {
+                Some(DerivedCallers {
+                    callers: derived,
+                    outside,
+                }) => {
+                    let (mut callers, status) = row.named.take().unwrap_or_default();
+                    let named = !callers.is_empty() && !derived.is_empty();
+                    reported = !join_callers(&mut callers, derived) && named;
+                    if reported {
+                        row.impact.callers_status = status;
+                    }
+                    row.impact.callers = Some(with_cap(
+                        Section::with_total(
+                            callers
+                                .iter()
+                                .take(limit)
+                                .map(|caller| CallHierarchyOutput::caller(caller, root))
+                                .collect(),
+                            callers.len(),
+                        )
+                        .with_hints(outside.hint().filter(|_| !reported).into_iter().collect()),
+                        Cap::Config("lsp.calls_limit"),
+                    ));
+                }
+                // A referencing file no reader could read leaves its
+                // references' callers unknown.
+                None => {
+                    row.impact.callers_status = Some(CoverageReason::Unavailable.as_str());
+                    row.callers_failure =
+                        references.iter().find_map(|reference| {
+                            match declarations.get(&reference.file) {
+                                Some(Err(error)) => Some(RowFailure::Unread {
+                                    file: relative_display(&reference.file, root),
+                                    message: error.to_string(),
+                                }),
+                                _ => None,
+                            }
+                        });
+                }
+            }
+        }
         if let (Some(constructions), Some(name)) = (&row.constructions, &row.impact.name) {
             hints.push(format!(
                 "{}:{}: {}.",
                 row.impact.location.file,
                 row.impact.location.line,
-                constructions.hint(name)
+                match reported {
+                    true => constructions.uncounted_hint(name),
+                    false => constructions.hint(name),
+                }
             ));
-        }
-        let Some(references) = row.derive_from.take() else {
-            continue;
-        };
-        match callers_from_references(&references, |file| {
-            declarations.get(file).and_then(|read| read.as_deref().ok())
-        }) {
-            Some(DerivedCallers {
-                callers: derived,
-                outside,
-            }) => {
-                let mut callers = std::mem::take(&mut row.named);
-                join_callers(&mut callers, derived);
-                row.impact.callers = Some(with_cap(
-                    Section::with_total(
-                        callers
-                            .iter()
-                            .take(limit)
-                            .map(|caller| CallHierarchyOutput::caller(caller, root))
-                            .collect(),
-                        callers.len(),
-                    )
-                    .with_hints(outside.hint().into_iter().collect()),
-                    Cap::Config("lsp.calls_limit"),
-                ));
-            }
-            // A referencing file no reader could read leaves its
-            // references' callers unknown.
-            None => {
-                row.impact.callers_status = Some(CoverageReason::Unavailable.as_str());
-                row.callers_failure = references.iter().find_map(|reference| {
-                    match declarations.get(&reference.file) {
-                        Some(Err(error)) => Some(RowFailure::Unread {
-                            file: relative_display(&reference.file, root),
-                            message: error.to_string(),
-                        }),
-                        _ => None,
-                    }
-                });
-            }
         }
     }
     let uncounted: Vec<Uncounted> = measured
@@ -1415,7 +1426,7 @@ async fn analyze_symbol_impact(
     let sites = constructions
         .as_ref()
         .and_then(|constructions| constructions.sites.clone());
-    let mut named = Vec::new();
+    let mut named = None;
     let mut derive_from = None;
     let (callers, callers_status) = match (callers, &outcome) {
         (None, _) => (None, None),
@@ -1437,7 +1448,7 @@ async fn analyze_symbol_impact(
                 // Callers the constructions name join the server's, which
                 // makes the list no longer the server's answer alone.
                 Ok(calls) if sites.is_some() => {
-                    named = calls.data;
+                    named = Some((calls.data, calls.indexing.map(|_| INDEXING_DEGRADED)));
                     derive_from = sites;
                     (None, Some(REFERENCES_DERIVED))
                 }
