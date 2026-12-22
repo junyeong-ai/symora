@@ -4,7 +4,7 @@
 //!   - `symbol`: file/workspace symbol listings.
 //!   - `lsp`: LSP-derived responses (definition, hover, hierarchies, etc.).
 //!   - `analysis`: derived analytics (impact, refs, tests, coverage).
-//!   - `editing`: code-action and rename results.
+//!   - `editing`: edit and rename results.
 //!   - `disclosure`: what a response says about its own shortfalls.
 //!
 //! The output types are re-exported flat, so existing call sites use
@@ -23,8 +23,8 @@ pub use analysis::{
     RefOutput, ReferenceCount, RefsOutput, TargetOutput, TestCoverageOutput, TestOutput, share,
 };
 pub use editing::{
-    ActionOutput, ApplyActionOutput, CallerFileDiagnostics, CallerVerification, EditDiagnostics,
-    EditOutput, FileChangeOutput, LineRange,
+    CallerFileDiagnostics, CallerVerification, EditDiagnostics, EditOutput, FileChangeOutput,
+    LineRange,
 };
 pub use lsp::{
     CallHierarchyOutput, CallSite, DefinitionOutput, DiagnosticOutput, DisclosesIndexing,
@@ -44,8 +44,6 @@ use super::errors::OutputError;
 /// - `count` — total matches found
 /// - `showing` — number actually emitted in `items`
 /// - `truncated` — present (and `true`) only when `showing < count`
-/// - `stale` — present (and `true`) only when index-served rows came from
-///   files that changed on disk after indexing
 /// - `hints` / `next_commands` — omitted when empty
 /// - `bodies_included` — present only on sections where body attachment
 ///   ran (`context --with-bodies`) and that still contain items
@@ -58,30 +56,12 @@ pub struct Section<T> {
     pub showing: usize,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
-    /// Present when a file backing one of `items` changed on disk after it
-    /// was indexed — those rows may no longer match the file, and re-running
-    /// `symora search index build` refreshes them. This is index-vs-disk
-    /// content drift, distinct from the edit-time stale-range guard. It errs
-    /// toward being set: the size fitter drops rows without knowing which
-    /// ones it spoke for, so a section it trimmed may carry the flag over
-    /// survivors that are all current.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub stale: bool,
     /// Present (true) only when `count` is a lower bound rather than
     /// everything the answer's own SOURCES held — the answer was assembled
-    /// from something the command could not see all of.
-    ///
-    /// Whether a source is itself current is a different axis and is not this
-    /// flag: an index-backed count is exact for the build behind it, and that
-    /// build is a snapshot, so a file written since it ran has no row to find
-    /// and none to mark `stale`. That axis is read from `backend`, `stale`,
-    /// and `search index status`, and cured by `search index build`. Setting
-    /// this flag for it would mark nearly every index hit, and a flag that is
-    /// almost always set is one an agent learns to skip. The cause is always
+    /// from something the command could not see all of. The cause is always
     /// named in `hints`, because the remedies differ: paths the walk could not
-    /// read, an index built over such paths, or two overlapping sources at
-    /// least one of which was not materialised whole. The same word `refs`
-    /// uses for a reference set the server admits is short.
+    /// read, a budget that ran out, a server's answer confined after the fact.
+    /// The same word `refs` uses for a reference set the server admits is short.
     ///
     /// It divides work with `coverage_gaps` rather than duplicating it: a gap
     /// names a LANGUAGE the answer does not speak for, and an agent reading
@@ -116,9 +96,8 @@ pub struct Section<T> {
     pub indexing: Option<crate::models::lsp::IndexingDegradation>,
     /// Languages a requested search could not cover, so an empty `items`
     /// reads as "not searched here" rather than "no such symbol", and a
-    /// short one reads as partial rather than whole. Populated by every
-    /// symbol-search route — index-backed, wildcard, and workspace-only
-    /// alike — at any result count, and by a Python answer about one
+    /// short one reads as partial rather than whole. Populated by a symbol
+    /// search at any result count, and by a Python answer about one
     /// declaration whose workspace member the server's environment does not
     /// resolve here (`member_shadowed`, `member_unresolved`); omitted
     /// everywhere else and when empty. A new `Section<T>` field is justified
@@ -165,7 +144,6 @@ impl<T> Section<T> {
             showing: 0,
             items: vec![],
             truncated: false,
-            stale: false,
             incomplete: false,
             hints: vec![],
             next_commands: vec![],
@@ -199,11 +177,6 @@ impl<T> Section<T> {
         self
     }
 
-    pub fn with_stale(mut self, stale: bool) -> Self {
-        self.stale = stale;
-        self
-    }
-
     /// Mark `count` as a lower bound (see the field doc). The caller states
     /// the cause in `hints`; the flag alone is what an agent branches on.
     pub fn with_incomplete(mut self, incomplete: bool) -> Self {
@@ -224,7 +197,6 @@ impl<T> Section<T> {
             count: self.count,
             showing: self.showing,
             truncated: self.truncated,
-            stale: self.stale,
             incomplete: self.incomplete,
             hints: self.hints,
             next_commands: self.next_commands,
@@ -244,7 +216,6 @@ impl<T> Section<T> {
             showing,
             items,
             truncated: showing < count,
-            stale: false,
             incomplete: false,
             hints: vec![],
             next_commands: vec![],
@@ -493,26 +464,18 @@ pub fn fit_to_char_budget(
         let keep = best.unwrap_or(0);
         apply_keep(value, &candidate.path, &original, keep);
         // `bodies_included` counts the items it is emitted beside, and
-        // `apply_keep` recounts it against the survivors; `stale` speaks for
-        // whichever of them came from a file that has since changed. An empty
-        // section has nothing left for either to speak for.
-        //
-        // A partial keep leaves `stale` alone. This layer cannot tell which
-        // rows it named, and the two ways of being wrong are not equal: a flag
-        // kept over rows that are all current costs a rebuild nobody needed,
-        // while a flag dropped over a row that is stale hands an agent aged
-        // content as though it were fresh.
+        // `apply_keep` recounts it against the survivors; an emptied section
+        // has nothing left for it to count.
         if keep == 0
             && let Some(node) = value
                 .pointer_mut(&candidate.path)
                 .and_then(serde_json::Value::as_object_mut)
         {
             node.shift_remove("bodies_included");
-            node.shift_remove("stale");
         }
         dropped = true;
-        // The removals above shrink the response too, so a section emptied at
-        // the ceiling can come in under it once they are gone. Measuring again
+        // The removal above shrinks the response too, so a section emptied at
+        // the ceiling can come in under it once it is gone. Measuring again
         // is what keeps the next section's items from being dropped for a
         // budget this one already met.
         if best.is_some() || measure(value) <= max_chars {
@@ -786,15 +749,6 @@ mod tests {
     }
 
     #[test]
-    fn stale_serializes_only_when_true() {
-        let stale = serde_json::to_value(Section::new(vec![1]).with_stale(true)).unwrap();
-        assert_eq!(stale["stale"], true);
-
-        let fresh = serde_json::to_value(Section::new(vec![1]).with_stale(false)).unwrap();
-        assert!(fresh.get("stale").is_none());
-    }
-
-    #[test]
     fn indexing_marker_serializes_only_when_degraded() {
         let degraded = serde_json::to_value(
             Section::new(vec![1])
@@ -842,11 +796,10 @@ mod tests {
             .with_hints(vec!["h".to_string()])
             .with_next_commands(vec!["c".to_string()])
             .with_indexing(Some(crate::models::lsp::IndexingDegradation::TimedOut))
-            .with_stale(true)
             .with_bodies_included(Some(1))
             .with_coverage_gaps(vec![CoverageGap {
                 language: "rust".to_string(),
-                reason: "not_indexed".to_string(),
+                reason: "not_searched".to_string(),
                 message: None,
             }]);
         section.error = Some(crate::cli::OutputError::not_found("e"));
@@ -871,7 +824,6 @@ mod tests {
                 "items",
                 "next_commands",
                 "showing",
-                "stale",
                 "truncated",
             ]
         );
@@ -942,67 +894,12 @@ mod tests {
         );
     }
 
-    /// Fields that speak for the items go with them. `stale` describes the
-    /// files behind emitted rows, so a section the fitter emptied has nothing
-    /// left for it to be about — and a reader would take it for a claim about
-    /// rows that are no longer there.
-    /// `stale` names files this layer cannot see, so once the fitter drops any
-    /// row it might have spoken for, the claim cannot be checked against what
-    /// is left — a section whose stale row was in the dropped tail would
-    /// otherwise send an agent to rebuild for rows that never moved.
-    #[test]
-    fn a_partial_keep_keeps_the_claim_it_cannot_narrow() {
-        let items: Vec<String> = (0..20)
-            .map(|i| format!("item-{i:02}-{}", "x".repeat(40)))
-            .collect();
-        let mut value = serde_json::to_value(Section::new(items).with_stale(true)).unwrap();
-
-        assert!(fit_to_char_budget(
-            &mut value,
-            600,
-            NARROW_THE_QUERY,
-            None,
-            &compact_chars
-        ));
-
-        let showing = value["showing"].as_u64().unwrap();
-        assert!(showing > 0 && showing < 20, "a partial keep: {showing}");
-        assert_eq!(
-            value["stale"], true,
-            "this layer cannot tell whether the stale row is one of the survivors, \
-             and only one of the two answers can hand an agent aged content as fresh: {value}"
-        );
-    }
-
-    #[test]
-    fn fit_drops_the_fields_that_spoke_for_the_items_it_removed() {
-        let items: Vec<String> = (0..20)
-            .map(|i| format!("item-{i:02}-{}", "x".repeat(40)))
-            .collect();
-        let mut value = serde_json::to_value(Section::new(items).with_stale(true)).unwrap();
-        assert_eq!(value["stale"], true);
-
-        assert!(fit_to_char_budget(
-            &mut value,
-            120,
-            NARROW_THE_QUERY,
-            None,
-            &compact_chars
-        ));
-
-        assert_eq!(value["showing"], 0, "the budget leaves no room for items");
-        assert!(
-            value.get("stale").is_none(),
-            "an empty section carries no claim about the files behind its rows: {value}"
-        );
-    }
-
-    /// Emptying a section removes the fields that spoke for its items, and
+    /// Emptying a section removes the field that counts its bodies, and
     /// that shrinks the response as well. A fit reached that way is still a
     /// fit: continuing would drop the NEXT section's items to meet a ceiling
     /// this one already met. Stated as the property rather than against one
     /// ceiling, because the window where it shows is only as wide as the
-    /// removed fields and the disclosure hint's own length moves with the
+    /// removed field and the disclosure hint's own length moves with the
     /// ceiling.
     #[test]
     fn no_section_is_trimmed_for_a_ceiling_an_earlier_one_already_met() {
@@ -1011,7 +908,7 @@ mod tests {
             .collect();
         let narrow: Vec<String> = (0..4).map(|i| format!("n-{i}")).collect();
         let value = serde_json::json!({
-            "wide": serde_json::to_value(Section::new(wide).with_stale(true)).unwrap(),
+            "wide": serde_json::to_value(Section::new(wide).with_bodies_included(Some(8))).unwrap(),
             "narrow": serde_json::to_value(Section::new(narrow)).unwrap(),
         });
 

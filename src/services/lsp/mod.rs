@@ -1,7 +1,6 @@
 mod cache;
 mod converters;
 mod deterministic;
-mod editor;
 pub(crate) mod helpers;
 mod hierarchy;
 mod info;
@@ -19,8 +18,8 @@ use async_trait::async_trait;
 use crate::error::LspError;
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
-    ApplyActionResult, CallHierarchyItem, CodeAction, Definition, FindSymbolsOptions, HoverInfo,
-    Indexed, PrepareRenameResult, RenameResult,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, PrepareRenameResult,
+    RenameResult,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 
@@ -120,18 +119,13 @@ pub trait LspService: Send + Sync {
         column: u32,
     ) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError>;
 
-    async fn code_actions(
+    /// The titles of the fixes the server offers at a position.
+    async fn quick_fixes(
         &self,
         file: &Path,
         line: u32,
         column: u32,
-    ) -> Result<Vec<CodeAction>, LspError>;
-
-    async fn apply_code_action(
-        &self,
-        file: &Path,
-        action: &CodeAction,
-    ) -> Result<ApplyActionResult, LspError>;
+    ) -> Result<Vec<String>, LspError>;
 
     /// Symora itself just wrote these files. Both implementations bring
     /// the language layer in line with the new bytes — invalidate per-file

@@ -73,7 +73,7 @@ jobs:
           if [ "$MATRIX_TARGET" != "aarch64-unknown-linux-gnu" ]; then
             actual_version="$("$binary" --version)"
             test "$actual_version" = "symora $version"
-            "$binary" mcp tools --profile read-only > /dev/null
+            "$binary" --deterministic search symbols main --path src/main.rs > /dev/null
           fi
           cp "$binary" symora
           tar -czf "$archive" symora

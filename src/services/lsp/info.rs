@@ -231,6 +231,62 @@ async fn read_fresh_diagnostics(
     }
 }
 
+/// The titles of the fixes the server offers for the token at a position.
+///
+/// Nothing gates it on the static capability table, which grants code actions
+/// to every language: a server that lacks them answers method-not-found, which
+/// is mapped to `unsupported`.
+pub(super) async fn quick_fixes(
+    service: &DefaultLspService,
+    file: &Path,
+    line: u32,
+    column: u32,
+) -> Result<Vec<String>, LspError> {
+    let max_file_size = service.max_file_size_bytes();
+    let file = file.to_path_buf();
+    let manager = Arc::clone(&service.manager);
+
+    service
+        .execute_with_retry(&file, |client| {
+            let file = file.clone();
+            let manager = Arc::clone(&manager);
+            async move {
+                ensure_indexed(&client, &file, manager.root()).await;
+
+                let content = read_file_validated(&file, max_file_size).await?;
+                let uri = path_to_uri(&file);
+                client.sync_document(&uri, &content).await?;
+
+                let encoding = client.position_encoding().await;
+                let params = serde_json::json!({
+                    "textDocument": { "uri": uri },
+                    "range": {
+                        "start": to_lsp_position(line, column, &content, encoding),
+                        "end": to_lsp_position(line, column + 1, &content, encoding)
+                    },
+                    "context": { "diagnostics": [] }
+                });
+                let actions: Option<Vec<serde_json::Value>> = client
+                    .request("textDocument/codeAction", Some(params))
+                    .await
+                    .map_err(|err| {
+                        unsupported_if_unimplemented(err, &manager, &file, LspFeature::CodeActions)
+                    })?;
+                Ok(actions
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|action| {
+                        action["kind"]
+                            .as_str()
+                            .is_some_and(|kind| kind.starts_with("quickfix"))
+                    })
+                    .filter_map(|action| Some(action["title"].as_str()?.to_string()))
+                    .collect())
+            }
+        })
+        .await
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use std::path::PathBuf;

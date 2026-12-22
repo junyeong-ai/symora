@@ -70,8 +70,8 @@ pub(crate) fn lsp_error_at(err: LspError, file: &str) -> OutputError {
     }
     mapped.with_hint(format!(
         "The server reported why above — resolve that, then retry. \
-         Until it can start, `symora map file -- {}` and `symora search content` \
-         answer without a language server.",
+         Until it can start, `symora map file -- {}` answers without a language \
+         server.",
         shell_arg(file),
     ))
 }
@@ -853,19 +853,12 @@ mod tests {
         ) -> Result<Indexed<Vec<crate::models::lsp::CallHierarchyItem>>, LspError> {
             unreachable!()
         }
-        async fn code_actions(
+        async fn quick_fixes(
             &self,
             _file: &Path,
             _line: u32,
             _column: u32,
-        ) -> Result<Vec<crate::models::lsp::CodeAction>, LspError> {
-            unreachable!()
-        }
-        async fn apply_code_action(
-            &self,
-            _file: &Path,
-            _action: &crate::models::lsp::CodeAction,
-        ) -> Result<crate::models::lsp::ApplyActionResult, LspError> {
+        ) -> Result<Vec<String>, LspError> {
             unreachable!()
         }
     }

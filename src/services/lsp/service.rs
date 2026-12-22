@@ -11,12 +11,12 @@ use crate::infra::lsp::watch::FileWatch;
 use crate::infra::lsp::{HealthMonitor, LspClient, LspManager};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
-    ApplyActionResult, CallHierarchyItem, CodeAction, Definition, FindSymbolsOptions, HoverInfo,
-    Indexed, IndexingDegradation, PrepareRenameResult, RenameResult, path_to_uri,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, IndexingDegradation,
+    PrepareRenameResult, RenameResult, path_to_uri,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 
-use super::{editor, hierarchy, info, navigation, rename, symbols};
+use super::{hierarchy, info, navigation, rename, symbols};
 
 pub struct DefaultLspService {
     pub(super) manager: Arc<LspManager>,
@@ -221,21 +221,13 @@ impl LspService for DefaultLspService {
         hierarchy::outgoing_calls(self, file, line, column).await
     }
 
-    async fn code_actions(
+    async fn quick_fixes(
         &self,
         file: &Path,
         line: u32,
         column: u32,
-    ) -> Result<Vec<CodeAction>, LspError> {
-        editor::code_actions(self, file, line, column).await
-    }
-
-    async fn apply_code_action(
-        &self,
-        file: &Path,
-        action: &CodeAction,
-    ) -> Result<ApplyActionResult, LspError> {
-        editor::apply_code_action(self, file, action).await
+    ) -> Result<Vec<String>, LspError> {
+        info::quick_fixes(self, file, line, column).await
     }
 
     async fn shutdown(&self) {

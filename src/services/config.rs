@@ -23,19 +23,17 @@ const GLOBAL_ONLY_SECTION: &str = "daemon";
 /// that changes it would never reach this configuration; a commented one
 /// documents the key and leaves the default in charge.
 fn default_config_template(scope: ConfigScope) -> Result<String, ConfigError> {
-    let defaults = toml::to_string_pretty(&SymoraConfig::default())
-        .map_err(|e| ConfigError::Parse(e.to_string()))?;
-    let mut document = defaults
-        .parse::<toml_edit::DocumentMut>()
-        .map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let invalid = |e: toml::ser::Error| ConfigError::Parse(e.to_string());
+    let mut defaults = toml::Table::try_from(SymoraConfig::default()).map_err(invalid)?;
     if matches!(scope, ConfigScope::Project) {
-        document.remove(GLOBAL_ONLY_SECTION);
+        defaults.remove(GLOBAL_ONLY_SECTION);
     }
+    let defaults = toml::to_string_pretty(&defaults).map_err(invalid)?;
     let mut template = String::from(
         "# Symora configuration. Every key is optional and shown at its default;\n\
          # uncomment one to override it.\n\n",
     );
-    for line in document.to_string().lines() {
+    for line in defaults.lines() {
         if !line.is_empty() {
             template.push_str("# ");
             template.push_str(line);
@@ -569,8 +567,8 @@ mod tests {
             config.ignored_keys,
             vec![
                 "project.toml: unknown key `daemon.bogus`".to_string(),
-                daemon_ignored_message("idle_timeout_mins"),
                 daemon_ignored_message("max_concurrent"),
+                daemon_ignored_message("idle_timeout_mins"),
             ]
         );
     }
@@ -585,8 +583,8 @@ mod tests {
         assert_eq!(
             config.ignored_keys,
             vec![
-                daemon_ignored_message("idle_timeout_mins"),
                 daemon_ignored_message("max_concurrent"),
+                daemon_ignored_message("idle_timeout_mins"),
             ]
         );
     }

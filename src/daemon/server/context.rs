@@ -11,7 +11,6 @@ use crate::daemon::protocol::RpcError;
 use crate::daemon::wire::ProjectRestartStatus;
 use crate::infra::lsp::watch::FileWatch;
 use crate::services::lsp::DefaultLspService;
-use crate::services::store::DefaultStoreService;
 
 pub(super) type ProjectsMap = Arc<RwLock<HashMap<PathBuf, Arc<ProjectContext>>>>;
 
@@ -25,7 +24,6 @@ pub(super) fn epoch_millis() -> u64 {
 pub(super) struct ProjectContext {
     pub(super) config: Arc<crate::config::LspRuntimeConfig>,
     pub(super) lsp: Arc<DefaultLspService>,
-    pub(super) store: DefaultStoreService,
     last_used: AtomicU64,
     in_flight: AtomicU64,
     pub(super) request_count: AtomicU64,
@@ -42,16 +40,11 @@ impl ProjectContext {
     /// override, a timeout, a size ceiling — so the config a context is built
     /// from is read from the path being served, never from wherever the
     /// daemon happened to start.
-    ///
-    /// The store opens lazily on its first use, and a read never creates one,
-    /// so no query writes a `.symora` dir and a read-only project is served
-    /// without error.
     fn new(
         path: &Path,
         config: Arc<crate::config::LspRuntimeConfig>,
         predecessor: Option<Arc<ProjectContext>>,
     ) -> Self {
-        let store = DefaultStoreService::new(path, crate::app::store_config(&config));
         Self {
             lsp: Arc::new(DefaultLspService::new(
                 path,
@@ -59,7 +52,6 @@ impl ProjectContext {
                 FileWatch::On,
             )),
             config,
-            store,
             last_used: AtomicU64::new(epoch_millis()),
             request_count: AtomicU64::new(0),
             in_flight: AtomicU64::new(0),
@@ -90,8 +82,7 @@ impl ProjectContext {
     /// Stop the context this one replaced once nothing holds it, and wait
     /// for a stop already under way, so a request that goes on to start this
     /// context's servers never runs them beside the old ones. Nothing can
-    /// take hold of the old context again: it is in no map, and a lease is
-    /// shared only from another.
+    /// take hold of the old context again: it is in no map.
     pub(super) async fn retire_predecessor(&self) {
         let mut predecessor = self.predecessor.lock().await;
         if let Some(idle) = predecessor.take_if(|predecessor| !predecessor.is_busy()) {
@@ -99,12 +90,9 @@ impl ProjectContext {
         }
     }
 
-    /// Checkpoint the store and stop the language servers, this context's
-    /// and those of the one it replaced.
+    /// Stop the language servers, this context's and those of the one it
+    /// replaced.
     pub(super) async fn stop(&self) {
-        if let Err(e) = self.store.checkpoint().await {
-            tracing::debug!("Failed to checkpoint a project's store: {}", e);
-        }
         self.lsp.shutdown().await;
         let predecessor = self.predecessor.lock().await.take();
         if let Some(predecessor) = predecessor {
@@ -132,16 +120,6 @@ impl ProjectLease {
         context.request_count.fetch_add(1, Ordering::Relaxed);
         Self {
             context: Arc::clone(context),
-        }
-    }
-
-    /// Another lease on the same project, for work that outlives the request
-    /// holding this one. This lease already keeps the project from idle
-    /// eviction, so the new one needs no projects-map lock to be taken safely.
-    pub(super) fn share(&self) -> Self {
-        self.context.in_flight.fetch_add(1, Ordering::Relaxed);
-        Self {
-            context: Arc::clone(&self.context),
         }
     }
 }

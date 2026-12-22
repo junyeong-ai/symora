@@ -13,6 +13,7 @@ use crate::cli::OutputError;
 use crate::cli::python_members::{Interpreter, MemberGap, PythonMembers};
 use crate::cli::response::Section;
 use crate::config::LspRuntimeConfig;
+use crate::infra::ast::grammar;
 use crate::infra::lsp::health::serves_workspace;
 use crate::infra::lsp::servers::{self, Platform, ServerSource, check_all_servers};
 use crate::models::symbol::Language;
@@ -52,11 +53,12 @@ struct LanguageStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     version: Option<String>,
     tier: String,
-    /// Static build facts, independent of server install state: whether the
-    /// compiled-in index extractor and the tree-sitter AST grammar cover
-    /// this language. Always emitted — `false` is the load-bearing value.
+    /// Static build facts, independent of server install state: whether a
+    /// compiled-in grammar reads this language's declarations, and whether
+    /// `edit pattern` can match in it. Always emitted — `false` is the
+    /// load-bearing value.
     symbol_extraction: bool,
-    ast_search: bool,
+    pattern_edit: bool,
     /// Some("config") iff an [lsp.servers] override applies — what the
     /// next server start will use. Omitted for builtin servers; that
     /// absence is how an agent detects an override that did not apply.
@@ -248,7 +250,7 @@ pub async fn execute(args: DoctorArgs, app: &App) -> Result<()> {
                 version,
                 tier: s.tier.as_str().to_string(),
                 symbol_extraction: SymbolExtractor::is_supported(s.language),
-                ast_search: crate::infra::ast::is_supported(s.language),
+                pattern_edit: grammar(s.language).is_some(),
                 source: overridden.then(|| "config".to_string()),
                 command: overridden.then_some(s.command),
                 install,
@@ -294,17 +296,16 @@ mod tests {
     use crate::models::symbol::Language;
 
     /// A language whose grammar states declarations as generic calls or blocks
-    /// carries AST search without symbol extraction. The row must say both,
+    /// takes a pattern edit but gives no declarations. The row must say both,
     /// with `false` emitted rather than omitted.
     #[test]
     fn language_rows_always_carry_the_capability_booleans() {
         let language = Language::all()
             .into_iter()
             .find(|language| {
-                crate::infra::ast::is_supported(*language)
-                    && !SymbolExtractor::is_supported(*language)
+                grammar(*language).is_some() && !SymbolExtractor::is_supported(*language)
             })
-            .expect("a grammar with AST search but no extraction query");
+            .expect("a grammar with no extraction query");
         let status = LanguageStatus {
             language: language.to_string(),
             server: "any".to_string(),
@@ -313,7 +314,7 @@ mod tests {
             version: None,
             tier: "fast".to_string(),
             symbol_extraction: SymbolExtractor::is_supported(language),
-            ast_search: crate::infra::ast::is_supported(language),
+            pattern_edit: grammar(language).is_some(),
             source: None,
             command: None,
             install: None,
@@ -322,7 +323,7 @@ mod tests {
         };
         let value = serde_json::to_value(&status).unwrap();
         assert_eq!(value["symbol_extraction"], false);
-        assert_eq!(value["ast_search"], true);
+        assert_eq!(value["pattern_edit"], true);
     }
 
     /// A binary resolving and a server working are different facts, and the
@@ -339,7 +340,7 @@ mod tests {
             version: None,
             tier: "fast".to_string(),
             symbol_extraction: true,
-            ast_search: true,
+            pattern_edit: true,
             source: None,
             command: None,
             install: Some("`rust-analyzer` resolves but does not serve".to_string()),

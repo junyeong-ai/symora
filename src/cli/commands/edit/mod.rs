@@ -18,7 +18,7 @@ use crate::cli::python_members::qualifier;
 use crate::cli::response::disclosure::{Cap, with_cap};
 use crate::cli::response::{LineRange, Section};
 use crate::cli::supertypes::{Given, Supertypes};
-use crate::cli::utils::shell_arg;
+use crate::cli::utils::{shell_arg, text_search};
 use crate::models::lsp::IndexingDegradation;
 use crate::models::symbol::{Language, Symbol};
 use crate::utils::char_to_byte_index;
@@ -36,7 +36,7 @@ use target::{Addressed, resolve_symbol, symbol_line_span};
 
 pub use preview::EditPreview;
 pub use workspace_edit::{AppliedFileChange, apply_workspace_edits};
-pub(crate) use write::{atomic_write, lock_edits, refresh_store_files};
+pub(crate) use write::lock_edits;
 
 #[derive(Args, Debug)]
 pub struct EditArgs {
@@ -346,7 +346,7 @@ fn ensure_source(command: &EditCommand) -> Result<()> {
 }
 
 /// Shared tail for symbol-targeted line edits: resolve the span with the
-/// stale-range guard, splice, emit one `EditOutput`, refresh the index.
+/// stale-range guard, splice, emit one `EditOutput`, tell the language layer.
 async fn symbol_edit(
     app: &App,
     operation: &'static str,
@@ -474,9 +474,8 @@ fn ensure_exclusive_line_ownership(
 }
 
 /// Refuse a destructive splice whose resolved anchor no longer matches the
-/// bytes on disk. The symbol's span is computed from LSP/index state that can
-/// lag the file about to be spliced (a stale index row, a server overlay
-/// behind disk); if the file changed since, the span may now cover a different
+/// bytes on disk. The symbol's span is computed from language-server state
+/// that can lag the file about to be spliced (an overlay behind disk); if the file changed since, the span may now cover a different
 /// symbol entirely, and a delete/replace there is unrecoverable. A named
 /// symbol absent from its resolved NAME line is the unambiguous signal of
 /// that drift — fail closed and send the agent back to re-resolve. Anonymous
@@ -760,7 +759,7 @@ async fn check_dangling_references(
             true => ("all of them", refs_command.clone()),
             false => (
                 "the rest are among the occurrences of its name",
-                format!("symora search content -- {}", shell_arg(&symbol.name)),
+                text_search(&symbol.name),
             ),
         };
         section = with_cap(
@@ -795,9 +794,9 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
             let hint = if *status == "unsupported" {
                 format!(
                     "Reference lookup is unsupported for this language; verify call \
-                     sites manually (try: symora search content -- {}) and \
+                     sites manually (try: {}) and \
                      rerun without --expect-no-references.",
-                    shell_arg(symbol_name)
+                    text_search(symbol_name)
                 )
             } else {
                 "The reference lookup failed; retry once, check 'symora doctor', or \
@@ -814,9 +813,9 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
             format!(
                 "The language server's symbols lack this declaration, and no definition the \
                  server names at its position is it, so its references cannot be asked for; \
-                 verify call sites manually (try: symora search content -- {}) and rerun \
+                 verify call sites manually (try: {}) and rerun \
                  without --expect-no-references.",
-                shell_arg(symbol_name)
+                text_search(symbol_name)
             ),
         )),
         ReferenceCheck::Checked {
@@ -1047,7 +1046,7 @@ async fn verify_caller_files(
 
 async fn finish(app: &App, file: &Path, dry_run: bool) {
     if !dry_run {
-        refresh_store_files(app, std::slice::from_ref(&file.to_path_buf())).await;
+        app.lsp.note_files_edited(&[file.to_path_buf()]).await;
     }
 }
 
@@ -1155,7 +1154,7 @@ mod tests {
         let out: OutputError = err.into();
         assert!(matches!(out.code, ErrorCode::PreconditionFailed));
         assert!(out.message.contains("references_status: unsupported"));
-        assert!(out.hint.unwrap().contains("search content"));
+        assert!(out.hint.unwrap().contains("rg -nwF -- 'process'"));
     }
 
     /// A failed lookup also fails closed — "could not check" never reads
@@ -1181,7 +1180,7 @@ mod tests {
         assert!(matches!(out.code, ErrorCode::PreconditionFailed));
         assert!(out.message.contains("references_status: unavailable"));
         let hint = out.hint.unwrap();
-        assert!(hint.contains("search content"), "{hint}");
+        assert!(hint.contains("rg -nwF -- 'process'"), "{hint}");
         assert!(!hint.contains("retry"), "{hint}");
     }
 

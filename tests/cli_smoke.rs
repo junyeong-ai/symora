@@ -3,8 +3,8 @@
 //! These tests run the released binary against the Symora repo itself —
 //! every subcommand must parse, every `--help` must print, and the
 //! LSP-less `map` must emit valid JSON.
-//! They give us a fast regression net for clap dispatch, the MCP stdio
-//! loop, and the JSON contract without requiring a real LSP server.
+//! They give us a fast regression net for clap dispatch and the JSON
+//! contract without requiring a real LSP server.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -33,9 +33,7 @@ const ALL_SUBCOMMANDS: &[&str] = &[
     "map",
     "edit",
     "rename",
-    "actions",
     "daemon",
-    "mcp",
 ];
 
 /// An in-process `symora` command isolated from the machine's configuration.
@@ -131,169 +129,6 @@ fn unknown_subcommand_is_rejected_with_nonzero_exit() {
 }
 
 #[test]
-fn mcp_initialize_returns_protocol_version() {
-    let mut child = symora()
-        .args(["mcp", "serve"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn symora mcp serve");
-
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"symora-tests","version":"1"}}}}}}"#
-        )
-        .unwrap();
-    }
-    drop(child.stdin.take());
-
-    let output = child.wait_with_output().expect("wait");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout.lines().next().expect("at least one response line");
-    let json: serde_json::Value = serde_json::from_str(line).expect("valid JSON-RPC response");
-    assert_eq!(
-        json["result"]["protocolVersion"],
-        rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.as_str()
-    );
-    assert_eq!(json["result"]["serverInfo"]["name"], "symora");
-}
-
-/// A client that signals `mcp serve` rather than closing its input still
-/// sees it exit: the read of stdin, which nothing can cancel, does not hold
-/// the exit.
-#[test]
-#[cfg(unix)]
-fn mcp_serve_exits_on_a_signal_while_its_input_is_open() {
-    use std::io::BufRead;
-    use std::time::{Duration, Instant};
-
-    let mut child = symora()
-        .args(["mcp", "serve"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn symora mcp serve");
-    let mut stdin = child.stdin.take().expect("stdin");
-    let mut stdout = std::io::BufReader::new(child.stdout.take().expect("stdout"));
-    let mut answer = || {
-        let mut line = String::new();
-        stdout.read_line(&mut line).unwrap();
-        assert!(line.contains(r#""result""#), "{line}");
-    };
-    writeln!(
-        stdin,
-        r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"symora-tests","version":"1"}}}}}}"#
-    )
-    .unwrap();
-    answer();
-    writeln!(
-        stdin,
-        r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
-    )
-    .unwrap();
-    writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"ping"}}"#).unwrap();
-    answer();
-
-    // SAFETY: the pid is the child this test started.
-    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
-    let deadline = Instant::now() + progress::wait();
-    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let exited = child.try_wait().unwrap().is_some();
-    drop(stdin);
-    let _ = child.kill();
-    let _ = child.wait();
-    assert!(
-        exited,
-        "mcp serve outlived a SIGTERM while its input stayed open"
-    );
-}
-
-/// A read of stdin that fails ends the session as a failure, rather than
-/// being tried again.
-#[test]
-#[cfg(unix)]
-fn mcp_serve_ends_when_its_input_cannot_be_read() {
-    use std::time::{Duration, Instant};
-
-    let dir = tempfile::tempdir().unwrap();
-    let mut child = symora()
-        .args(["mcp", "serve"])
-        .stdin(std::fs::File::open(dir.path()).unwrap())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn symora mcp serve");
-    let deadline = Instant::now() + progress::wait();
-    while child.try_wait().unwrap().is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let status = child.try_wait().unwrap();
-    let _ = child.kill();
-    let _ = child.wait();
-    assert_eq!(
-        status.and_then(|status| status.code()),
-        Some(2),
-        "mcp serve did not end as a failure on a stdin it cannot read"
-    );
-}
-
-#[test]
-fn mcp_tools_list_advertises_pack_and_search() {
-    let mut child = symora()
-        .args(["mcp", "serve"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn symora mcp serve");
-
-    {
-        let stdin = child.stdin.as_mut().expect("stdin");
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{"protocolVersion":"2025-11-25","capabilities":{{}},"clientInfo":{{"name":"symora-tests","version":"1"}}}}}}"#
-        )
-        .unwrap();
-        writeln!(
-            stdin,
-            r#"{{"jsonrpc":"2.0","method":"notifications/initialized"}}"#
-        )
-        .unwrap();
-        writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/list"}}"#).unwrap();
-    }
-    drop(child.stdin.take());
-
-    let output = child.wait_with_output().expect("wait");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let tools_line = stdout.lines().nth(1).expect("two response lines");
-    let json: serde_json::Value = serde_json::from_str(tools_line).expect("valid JSON-RPC");
-    let names: Vec<&str> = json["result"]["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    for required in [
-        "search_symbols",
-        "get_impact",
-        "rename_symbol",
-        "apply_code_action",
-        "replace_symbol_body",
-    ] {
-        assert!(
-            names.contains(&required),
-            "tools/list missing {required}; got {names:?}"
-        );
-    }
-}
-
-#[test]
 fn pretty_format_produces_multiline_output() {
     let out = run(&["--format", "pretty", "map", "summary"]);
     assert!(out.status.success());
@@ -315,8 +150,8 @@ fn quiet_mode_suppresses_stdout_for_success() {
 
 /// End-to-end proof that `output.max_response_chars` governs the emitted
 /// bytes: config load → App → OutputContext → fitted JSON, through the
-/// real binary. `search content` falls back to a filesystem scan in an
-/// unindexed project, so the test needs no language server.
+/// real binary. A grammar answers the search, so the test needs no language
+/// server.
 #[cfg(unix)]
 #[test]
 fn response_size_ceiling_keeps_json_parseable() {
@@ -336,11 +171,11 @@ fn response_size_ceiling_keeps_json_parseable() {
     )
     .unwrap();
 
-    let args = &["--format", "compact", "search", "content", "needle"];
+    let args = &["--format", "compact", "search", "symbols", "needle"];
     let out = run_in(dir.path(), args);
     assert!(
         out.status.success(),
-        "search content failed: {}",
+        "search symbols failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -613,9 +448,9 @@ fn an_unreadable_subtree_is_reported_as_io_rather_than_as_absence() {
         code_of(&["--format", "compact", "search", "symbols", "beta"]),
         "io"
     );
-    // In a work tree the search builds the index first, whose walk was turned
-    // away there too, so its zero is a lower bound naming the path.
-    git(root, &["init", "-q"]);
+    // Beside a language the walk did find, the search answers, and its zero is
+    // a lower bound naming the path.
+    std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
     let search = run_in(root, &["--format", "compact", "search", "symbols", "beta"]);
     let answer: serde_json::Value = common::parse_response(&search.stdout).unwrap();
     assert!(search.status.success(), "{answer}");
@@ -634,177 +469,12 @@ fn an_unreadable_subtree_is_reported_as_io_rather_than_as_absence() {
     );
 
     // A path that genuinely is not there still reads as not there.
-    std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
     assert_eq!(
         code_of(&["--format", "compact", "map", "file", "nope.rs"]),
         "not_found"
     );
 
     std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-/// Every other symbol route confirms a zero against disk — an index miss
-/// fans out live or rescans the tree — but no language server honors `*`, so
-/// a wildcard has only the index. With no rows there is not even a `backend`
-/// field to read, which leaves a bare `count: 0` reading as "no such symbol"
-/// when the truth is "written since the last build".
-#[cfg(unix)]
-#[test]
-fn a_wildcard_zero_says_it_was_never_confirmed_against_disk() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("lib.rs"), "pub struct AlphaWidget;\n").unwrap();
-
-    let out = run_in(root, &["--format", "compact", "search", "index", "build"]);
-    assert!(
-        out.status.success(),
-        "index build failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    std::fs::write(root.join("zeta.rs"), "pub struct ZetaWidget;\n").unwrap();
-
-    let out = run_in(
-        root,
-        &["--format", "compact", "search", "symbols", "*Zeta*"],
-    );
-    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-    assert_eq!(json["count"], 0, "the index has no row for it yet");
-    let hints = json["hints"]
-        .as_array()
-        .expect("an unconfirmed zero says so: {json}");
-    assert!(
-        hints[0].as_str().unwrap().contains("indexed snapshot"),
-        "a wildcard zero must not read as absence: {hints:?}"
-    );
-
-    let out = run_in(
-        root,
-        &["--format", "compact", "search", "symbols", "*Alpha*"],
-    );
-    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-    assert_eq!(json["count"], 1);
-    assert!(
-        json["hints"].as_array().is_some_and(|hints| hints
-            .iter()
-            .any(|hint| hint.as_str().unwrap().contains("indexed snapshot"))),
-        "a positive wildcard also discloses currency: {json}"
-    );
-}
-
-/// A build that could not read some paths leaves the index short for
-/// languages its scope still names, and every route that answers FROM that
-/// index has to say so. The path-like form is the one that regressed: it
-/// reaches the same index for the same languages, and a route that decides
-/// coverage from `vouched` while deciding the lower bound from something else
-/// drops the disclosure for a query that differs only by a `/`.
-#[cfg(unix)]
-#[test]
-fn every_route_that_answers_from_a_holed_index_says_the_count_is_short() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(
-        root.join("lib.rs"),
-        "pub struct UserStore;\nimpl UserStore {\n    pub fn load(&self) {}\n}\n",
-    )
-    .unwrap();
-    let locked = root.join("locked");
-    std::fs::create_dir(&locked).unwrap();
-    std::fs::write(locked.join("hidden.rs"), "pub fn load_hidden() {}\n").unwrap();
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    // Probed against the tree, never read off the output under test: a guard
-    // that consults the answer would take a defect for the environment and
-    // pass silently.
-    let mode_bites = std::fs::read_dir(&locked).is_err();
-    run_in(root, &["--format", "compact", "search", "index", "build"]);
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if !mode_bites {
-        return;
-    }
-
-    for query in ["load", "UserStore/load"] {
-        let out = run_in(root, &["--format", "compact", "search", "symbols", query]);
-        assert!(
-            out.status.success(),
-            "search symbols '{query}' failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-        assert_eq!(
-            json["incomplete"],
-            serde_json::Value::Bool(true),
-            "'{query}' answered from a holed index without marking the count a lower bound: {json}"
-        );
-        // Named for the INDEX specifically. The permissions are restored before
-        // the query runs, so this run's own walk reads the tree whole and has
-        // no shortfall of its own to stand in for the build's.
-        let hints = json["hints"].as_array().expect("a cause names the bound");
-        assert!(
-            hints
-                .iter()
-                .any(|hint| hint.as_str().unwrap().contains("The index was built while")),
-            "'{query}' set the flag without naming the index as its cause: {hints:?}"
-        );
-    }
-}
-
-/// search immediately after the write finds the new content and has no
-/// memory of the old — no manual `search index build` in between.
-#[cfg(unix)]
-#[test]
-fn edit_reindexes_the_store_so_search_sees_the_new_content() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
-
-    let out = run_in(dir.path(), &["search", "index", "build"]);
-    assert!(
-        out.status.success(),
-        "index build failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    // `edit pattern` reads the file through its grammar alone, so this
-    // exercises the write + refresh flow without a language server.
-    let out = run_in(
-        dir.path(),
-        &[
-            "edit",
-            "pattern",
-            "lib.rs",
-            "--pattern",
-            "(function_item) @item",
-            "--lang",
-            "rust",
-            "--text",
-            "fn beta() {}",
-        ],
-    );
-    assert!(
-        out.status.success(),
-        "edit pattern failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-
-    let count_for = |kind: &str, query: &str| -> serde_json::Value {
-        let out = run_in(dir.path(), &["--format", "compact", "search", kind, query]);
-        assert!(
-            out.status.success(),
-            "search {kind} '{query}' failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-        json["count"].clone()
-    };
-
-    assert_eq!(count_for("symbols", "beta"), 1, "edited symbol not indexed");
-    assert_eq!(count_for("symbols", "alpha"), 0, "old symbol still indexed");
-    assert_eq!(
-        count_for("content", "beta"),
-        1,
-        "edited content not indexed"
-    );
 }
 
 #[cfg(unix)]
@@ -872,13 +542,9 @@ fn a_capped_list_names_the_cap_that_cut_it() {
             &[&["--format", "compact", "--deterministic"], args].concat(),
         )
     };
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 3] = [
         (&["symbols", "main.rs"], ""),
-        (
-            &["search", "ast", "(function_item) @f", "--lang", "rust"],
-            "",
-        ),
-        (&["search", "content", "fn"], ""),
+        (&["search", "symbols", "*"], ""),
         (&["map", "summary"], "/entrypoints"),
     ];
     for (args, list) in cases {
@@ -941,7 +607,6 @@ fn a_position_past_its_files_end_reaches_no_server() {
             &["rename", "main.rs:1:14", "renamed", "--dry-run"],
             past_column,
         ),
-        (&["actions", "list", "main.rs:3"], past_line),
         (&["edit", "delete", "main.rs:3", "--dry-run"], past_line),
     ] {
         let out = run_in(dir.path(), &[&["--format", "compact"], args].concat());
@@ -961,429 +626,6 @@ fn a_position_past_its_files_end_reaches_no_server() {
     }
 }
 
-/// The C-1 scenario: a built index covering rust plus a rust LSP that
-/// cannot start. The index has no match, so it vouches for nothing — the
-/// live recheck it triggers is the answer, and its failure leaves a zero
-/// that is not authoritative for rust. The zero says so, and still does
-/// not offer `search index build`: the index is already built, so
-/// rebuilding it is a no-op remedy.
-/// A zero is the one answer read as "nothing exists", so what it rests on has
-/// to be checked rather than assumed. With no language server to confirm it,
-/// the index is the whole authority: current, and the zero is exact; behind the
-/// working tree, and a symbol written since the build has no row to match.
-///
-/// Both directions are pinned here, and so is the remedy — a disclosure whose
-/// fix does not clear it is worse than none, and this one prescribes a rebuild.
-#[cfg(unix)]
-#[test]
-fn a_symbol_zero_is_authoritative_until_the_tree_moves() {
-    let dir = tempfile::tempdir().unwrap();
-    std::fs::write(
-        dir.path().join("main.rs"),
-        "fn main() {}\nfn helper_alpha() {}\n",
-    )
-    .unwrap();
-    let config_dir = dir.path().join(".symora");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.toml"),
-        "[lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer-missing\"\n",
-    )
-    .unwrap();
-
-    let build = || {
-        let out = run_in(dir.path(), &["search", "index", "build"]);
-        assert!(
-            out.status.success(),
-            "index build failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-    let zero = |query: &str| -> serde_json::Value {
-        let out = run_in(
-            dir.path(),
-            &["--format", "compact", "search", "symbols", query],
-        );
-        assert!(
-            out.status.success(),
-            "search symbols '{query}' failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-        assert_eq!(json["count"], 0, "query '{query}' should find nothing");
-        json
-    };
-    let disclosure = |json: &serde_json::Value| -> (Vec<String>, Vec<String>) {
-        let read = |key: &str| {
-            json.get(key)
-                .and_then(|v| v.as_array())
-                .map(|a| {
-                    a.iter()
-                        .map(|v| v.as_str().unwrap_or_default().to_string())
-                        .collect()
-                })
-                .unwrap_or_default()
-        };
-        (read("hints"), read("next_commands"))
-    };
-
-    build();
-    // The build covers rust, so a dead rust server takes nothing out of the
-    // answer's domain — naming a gap here would send an agent to install a
-    // server the answer never needed.
-    for query in ["Nonexistent/missing_xyz", "nonexistent_missing_xyz"] {
-        let json = zero(query);
-        let (hints, next) = disclosure(&json);
-        assert!(
-            json.get("coverage_gaps").is_none(),
-            "query '{query}': rust is in the build's scope, so its zero is not a coverage gap: {json}"
-        );
-        assert!(
-            hints.is_empty() && next.is_empty(),
-            "query '{query}': a current index answers this zero outright: {hints:?} {next:?}"
-        );
-    }
-
-    // A rename to a name of the same length leaves the file exactly as long as
-    // the build found it. That is the shape of the edit these searches are run
-    // to check, so it is the one the currency question has to catch — size
-    // alone would read this tree as untouched.
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    std::fs::write(
-        dir.path().join("main.rs"),
-        "fn main() {}\nfn helper_omega() {}\n",
-    )
-    .unwrap();
-    let (renamed_hints, _) = disclosure(&zero("helper_omega"));
-    assert!(
-        renamed_hints
-            .iter()
-            .any(|h| h.contains("behind the working tree")),
-        "a same-size edit moves the tree as surely as any other: {renamed_hints:?}"
-    );
-
-    // The tree moves again, this time by growing. The same zero now rests on a
-    // build that never saw this declaration, and says so.
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    std::fs::write(
-        dir.path().join("main.rs"),
-        "fn main() {}\nfn helper_alpha() {}\nfn nonexistent_missing_xyz() {}\n",
-    )
-    .unwrap();
-
-    let (hints, next) = disclosure(&zero("nonexistent_missing_xyz"));
-    assert!(
-        hints.iter().any(|h| h.contains("behind the working tree")),
-        "a zero drawn from an index the tree has outrun must say so: {hints:?}"
-    );
-    assert!(
-        next.iter().any(|c| c == "symora search index build"),
-        "the remedy has to be the one that repairs the stated fact: {next:?}"
-    );
-
-    // And the remedy clears it: the rebuild sees the new declaration, so the
-    // query stops being a zero at all.
-    build();
-    let out = run_in(
-        dir.path(),
-        &[
-            "--format",
-            "compact",
-            "search",
-            "symbols",
-            "nonexistent_missing_xyz",
-        ],
-    );
-    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-    assert_eq!(
-        json["count"], 1,
-        "the prescribed rebuild must reach the file the disclosure was about: {json}"
-    );
-}
-
-/// Write a Rust project into `dir` whose language server cannot start, so
-/// whatever a symbol search answers there, it answers from an index or says
-/// why it could not.
-#[cfg(unix)]
-fn write_rust_project(dir: &std::path::Path) {
-    std::fs::write(
-        dir.join("main.rs"),
-        "fn main() {}\nstruct Shape;\nimpl Shape {\n    fn area(&self) -> u32 {\n        0\n    }\n}\nfn helper_alpha() {}\n",
-    )
-    .unwrap();
-    let config_dir = dir.join(".symora");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.toml"),
-        "[lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer-missing\"\n",
-    )
-    .unwrap();
-}
-
-/// A git clone of such a project that no index was ever built for.
-#[cfg(unix)]
-fn unindexed_project() -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
-    git(dir.path(), &["init", "-q"]);
-    write_rust_project(dir.path());
-    dir
-}
-
-/// Whether the index answered a first symbol search run in `dir`.
-#[cfg(unix)]
-fn first_search_answers_from_an_index(dir: &std::path::Path) -> bool {
-    let answer = json_ok(dir, &["search", "symbols", "helper_alpha"]);
-    let built = answer["items"][0]["backend"] == "index";
-    let declined = answer["hints"].as_array().is_some_and(|hints| {
-        hints
-            .iter()
-            .any(|hint| hint.as_str().unwrap().contains("only for a git work tree"))
-    });
-    assert!(built != declined, "{}: {answer}", dir.display());
-    if declined {
-        assert_eq!(
-            answer["next_commands"][0], "symora search index build",
-            "a search that left the build to its caller names it: {answer}"
-        );
-    }
-    built
-}
-
-/// A search builds a missing index only where the project root is in a
-/// repository's work tree, as git reads it: a clone, a directory inside one,
-/// a linked worktree, a repository nested in a directory that is none. A
-/// directory that is in no work tree — a home directory, a downloads folder,
-/// an unpacked tarball or a CI checkout without `.git` — answers from its
-/// servers, says no index took part, and leaves the build to an explicit
-/// `search index build`, even when a repository lies beneath it.
-#[cfg(unix)]
-#[test]
-fn a_search_builds_a_missing_index_only_in_a_work_tree() {
-    let plain = tempfile::tempdir().unwrap();
-    write_rust_project(plain.path());
-    assert!(!first_search_answers_from_an_index(plain.path()));
-    assert!(
-        json_ok(plain.path(), &["search", "index", "status"])["languages"]
-            .as_array()
-            .unwrap()
-            .is_empty(),
-        "nothing was built"
-    );
-    run_in(plain.path(), &["search", "index", "build"]);
-    assert!(
-        first_search_answers_from_an_index(plain.path()),
-        "an explicit build is the caller's to make anywhere"
-    );
-
-    let clone = unindexed_project();
-    assert!(first_search_answers_from_an_index(clone.path()));
-
-    let within = unindexed_project();
-    let package = within.path().join("package");
-    std::fs::create_dir(&package).unwrap();
-    write_rust_project(&package);
-    assert!(first_search_answers_from_an_index(&package));
-
-    let linked = unindexed_project();
-    git(linked.path(), &["add", "main.rs"]);
-    git(
-        linked.path(),
-        &[
-            "-c",
-            "user.name=t",
-            "-c",
-            "user.email=t@t",
-            "commit",
-            "-qm",
-            "init",
-        ],
-    );
-    let worktree = linked.path().join("linked");
-    git(
-        linked.path(),
-        &["worktree", "add", "-q", worktree.to_str().unwrap()],
-    );
-    write_rust_project(&worktree);
-    assert!(first_search_answers_from_an_index(&worktree));
-
-    let holder = tempfile::tempdir().unwrap();
-    let nested = holder.path().join("nested");
-    std::fs::create_dir(&nested).unwrap();
-    git(&nested, &["init", "-q"]);
-    write_rust_project(&nested);
-    write_rust_project(holder.path());
-    assert!(
-        !first_search_answers_from_an_index(holder.path()),
-        "a directory holding a repository is not one"
-    );
-    assert!(first_search_answers_from_an_index(&nested));
-}
-
-/// A project whose index was never built answers its first symbol search
-/// from an index: the search builds it first, the same build `search index
-/// build` runs, rather than leave the answer to a language server whose zero
-/// reads as absence. Every route that reads the index does — a name, a
-/// wildcard, and a path query the index supplements — and the index stays
-/// built for the searches after it.
-#[cfg(unix)]
-#[test]
-fn a_first_symbol_search_builds_the_index_it_answers_from() {
-    for (query, name_path) in [
-        ("helper_alpha", "helper_alpha"),
-        ("*_alpha", "helper_alpha"),
-        ("Shape/area", "Shape/area"),
-    ] {
-        let dir = unindexed_project();
-        let answer = json_ok(dir.path(), &["search", "symbols", query]);
-        assert_eq!(answer["count"], 1, "{query}: {answer}");
-        assert_eq!(answer["items"][0]["name_path"], name_path, "{answer}");
-        assert_eq!(answer["items"][0]["backend"], "index", "{query}: {answer}");
-        assert!(
-            answer.get("coverage_gaps").is_none() && answer.get("hints").is_none(),
-            "{query}: rust is in the index the search built, so a dead server costs it nothing: \
-             {answer}"
-        );
-        let status = json_ok(dir.path(), &["search", "index", "status"]);
-        assert!(
-            status["languages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|language| language == "rust"),
-            "{query}: the build stays for the next search: {status}"
-        );
-    }
-}
-
-/// A checkout whose `.symora` cannot be written cannot hold an index, so its
-/// first symbol search answers from language servers alone and says the index
-/// could not be built — with the name's text as the remedy, never the build
-/// that just failed. A wildcard, which only an index answers, reports the
-/// failure instead.
-#[cfg(unix)]
-#[test]
-fn a_search_that_cannot_build_the_index_says_so_and_prescribes_no_build() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = unindexed_project();
-    let state = dir.path().join(".symora");
-    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let restore = || {
-        std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
-    };
-    // Asked of the directory, not of the answer: permission bits do not
-    // constrain root, and an answer that built its index would pass for one
-    // the environment let build.
-    if std::fs::write(state.join("probe"), "").is_ok() {
-        restore();
-        eprintln!("skipping: this process writes through a read-only directory");
-        return;
-    }
-
-    let answer = json_ok(dir.path(), &["search", "symbols", "helper_alpha"]);
-    let hints = answer["hints"].as_array().expect("hints");
-    assert!(
-        hints[0].as_str().unwrap().contains("could not be built"),
-        "{answer}"
-    );
-    let next: Vec<&str> = answer["next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|command| command.as_str().unwrap())
-        .collect();
-    assert_eq!(
-        next[0], "symora search content -- 'helper_alpha'",
-        "{answer}"
-    );
-    assert!(!next.contains(&"symora search index build"), "{answer}");
-    assert_eq!(
-        answer["coverage_gaps"][0]["reason"], "server_not_installed",
-        "the zero rests on a server that never answered, and says so: {answer}"
-    );
-
-    let wildcard = run_in(
-        dir.path(),
-        &["--format", "compact", "search", "symbols", "*alpha"],
-    );
-    restore();
-    assert!(!wildcard.status.success());
-    let error = common::parse_response(&wildcard.stdout).unwrap();
-    assert!(
-        error["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("could not be built"),
-        "{error}"
-    );
-}
-
-/// A search that finds a build owning the index waits for it rather than
-/// answering without the index, and then reads what it left — here a build
-/// that stopped without completing, so the search builds the index itself.
-#[cfg(unix)]
-#[test]
-fn a_search_waits_out_the_build_that_owns_the_index() {
-    let dir = unindexed_project();
-    let held =
-        symora::infra::file_lock::FileLock::exclusive(&dir.path().join(".symora/index.lock"))
-            .unwrap()
-            .expect("nothing else holds a fresh project's index");
-    let mut search = symora()
-        .args(["--format", "compact", "search", "symbols", "helper_alpha"])
-        .current_dir(dir.path())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(1500));
-    let waited = search.try_wait().unwrap().is_none();
-    drop(held);
-    let output = search.wait_with_output().unwrap();
-    assert!(
-        waited,
-        "a search answered while a build owned the index: {}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(output.status.success());
-    let answer = common::parse_response(&output.stdout).unwrap();
-    assert_eq!(answer["count"], 1, "{answer}");
-    assert_eq!(answer["items"][0]["backend"], "index", "{answer}");
-    assert!(answer.get("hints").is_none(), "{answer}");
-}
-
-/// A file that holds no text is outside a search's domain, not a hole in its
-/// answer — the line the indexer has always drawn, now drawn once for every
-/// surface that reads files. Invalid UTF-8 reaches that verdict through a read
-/// error rather than through a NUL byte, and reading it as "could not read"
-/// would make an answer that is whole report itself as short.
-#[test]
-fn a_file_that_is_not_text_is_outside_the_domain_rather_than_a_hole() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
-    std::fs::write(root.join("bad.rs"), b"\xff\xfe not utf8 \xc3\x28\n").unwrap();
-
-    for args in [
-        &["--format", "compact", "search", "content", "alpha"][..],
-        &[
-            "--format",
-            "compact",
-            "search",
-            "ast",
-            "function_item",
-            "-l",
-            "rust",
-        ][..],
-    ] {
-        let json = json_ok(root, args);
-        assert!(
-            json.get("incomplete").is_none(),
-            "{args:?} called a non-text file a shortfall: {json}"
-        );
-    }
-}
-
 /// A `--path` the caller named is an assertion about the tree. A typo that
 /// searches an empty domain and answers `0` is the worst reading of it, and
 /// "could not be read" is not true either — nothing is there to read.
@@ -1393,22 +635,14 @@ fn a_named_path_that_is_not_there_fails_rather_than_answering_zero() {
     let root = dir.path();
     std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
 
-    for search in [
-        &["ast", "function_item", "-l", "rust"][..],
-        &["content", "alpha"],
-        &["symbols", "alpha"],
-    ] {
-        let mut args = vec!["--deterministic", "search"];
-        args.extend_from_slice(search);
-        args.extend(["--path", "a.rs", "--path", "does/not/exist"]);
-        let out = run_in(root, &args);
-        let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-        assert_eq!(json["error"]["code"], "not_found", "{search:?}: {json}");
-        assert_eq!(
-            json["error"]["message"], "Path not found: does/not/exist",
-            "{search:?}: the path that is missing is the one named"
-        );
-    }
+    let search = ["search", "symbols", "alpha", "--path", "a.rs", "--path"];
+    let out = run_in(root, &[&search[..], &["does/not/exist"]].concat());
+    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
+    assert_eq!(json["error"]["code"], "not_found", "{json}");
+    assert_eq!(
+        json["error"]["message"], "Path not found: does/not/exist",
+        "the path that is missing is the one named"
+    );
 }
 
 /// A file that is not there is refused as the other position errors are:
@@ -1459,12 +693,11 @@ fn a_file_that_is_not_there_is_refused_by_the_path_given() {
     }
 }
 
-/// Naming a path narrows a search and never widens it, so a path the
-/// project's ignore rules exclude is refused by every search, whether it is
-/// the ignored directory or a file beneath it, rather than answered with a
-/// zero about files no search reads.
+/// A path no search reads is refused rather than answered with a zero about
+/// files nobody read: one the project's ignore rules exclude, whether it is the
+/// ignored directory or a file beneath it, and the repository's own metadata.
 #[test]
-fn a_named_path_the_ignore_rules_exclude_is_refused_by_every_search() {
+fn a_named_path_no_search_reads_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     std::fs::write(root.join(".gitignore"), "generated/\n").unwrap();
@@ -1472,56 +705,57 @@ fn a_named_path_the_ignore_rules_exclude_is_refused_by_every_search() {
     std::fs::write(root.join("generated/g.rs"), "pub fn alpha() {}\n").unwrap();
     std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
 
-    for search in [
-        &["ast", "function_item", "-l", "rust"][..],
-        &["content", "alpha"],
-        &["symbols", "alpha"],
-    ] {
-        for ignored in ["generated", "generated/g.rs"] {
-            let mut args = vec!["--deterministic", "search"];
-            args.extend_from_slice(search);
-            args.extend(["--path", "a.rs", "--path", ignored]);
-            let out = run_in(root, &args);
-            let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-            assert_eq!(json["error"]["code"], "unsupported", "{search:?}: {json}");
-            assert_eq!(
-                json["error"]["message"],
-                format!(
-                    "The project's ignore rules exclude {ignored}, and no search reads an \
-                     ignored path"
-                ),
-                "{search:?}"
-            );
-        }
+    let refusal = |path: &str| {
+        let search = ["search", "symbols", "alpha", "--path", "a.rs", "--path"];
+        let out = run_in(root, &[&search[..], &[path]].concat());
+        common::parse_response(&out.stdout).unwrap()["error"].clone()
+    };
+    for ignored in ["generated", "generated/g.rs"] {
+        let error = refusal(ignored);
+        assert_eq!(error["code"], "unsupported", "{error}");
+        assert_eq!(
+            error["message"],
+            format!(
+                "The project's ignore rules exclude {ignored}, and no search reads an ignored path"
+            )
+        );
     }
+    std::fs::create_dir(root.join(".git")).unwrap();
+    assert_eq!(refusal(".git")["code"], "invalid_argument");
 }
 
-/// `--path` confines a symbol search the way it confines content and AST
-/// search, and a follow-up the answer advises keeps the confinement.
+/// `--path` confines a symbol search, brings in the hidden files it names, and
+/// is kept by a follow-up the answer advises.
 #[test]
-fn search_symbols_answers_only_inside_the_named_paths() {
+fn a_symbol_search_answers_only_inside_the_named_paths() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();
-    for file in ["pkg/a/mod.py", "pkg/b/mod.py", "other/mod.py"] {
+    for file in [
+        "pkg/a/mod.py",
+        "pkg/b/mod.py",
+        "other/mod.py",
+        ".hidden/mod.py",
+    ] {
         let path = root.join(file);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, "def shared_marker():\n    pass\n").unwrap();
     }
     let search = |paths: &[&str]| {
-        let mut args = vec!["--deterministic", "search", "symbols", "shared_marker"];
+        let mut args = vec!["search", "symbols", "shared_marker"];
         for path in paths {
             args.extend(["--path", path]);
         }
         json_ok(root, &args)
     };
 
-    let file = search(&["pkg/a/mod.py"]);
-    assert_eq!(file["count"], 1, "{file}");
-    assert_eq!(file["items"][0]["file"], "pkg/a/mod.py");
-    assert_eq!(file["items"][0]["backend"], "ast");
-    assert!(!root.join(".symora/store.db").exists());
-    json_ok(root, &["search", "index", "build"]);
-
+    for (path, file) in [
+        ("pkg/a/mod.py", "pkg/a/mod.py"),
+        (".hidden", ".hidden/mod.py"),
+    ] {
+        let found = search(&[path]);
+        assert_eq!(found["count"], 1, "{found}");
+        assert_eq!(found["items"][0]["file"], file, "{found}");
+    }
     let directory = search(&["pkg"]);
     assert_eq!(directory["count"], 2, "{directory}");
     assert!(
@@ -1535,132 +769,42 @@ fn search_symbols_answers_only_inside_the_named_paths() {
                 .starts_with("symora search symbols --path='pkg' --kind=")),
         "{directory}"
     );
-
-    assert_eq!(search(&["."])["count"], 3);
-
-    std::fs::create_dir(root.join(".hidden")).unwrap();
-    std::fs::write(
-        root.join(".hidden/mod.py"),
-        "def shared_marker():\n    pass\n",
-    )
-    .unwrap();
-    let refusal = |path: &str| {
-        let out = run_in(root, &["search", "symbols", "shared_*", "--path", path]);
-        let refusal = common::parse_response(&out.stdout).unwrap();
-        assert_eq!(refusal["error"]["code"], "unsupported", "{refusal}");
-        refusal["error"]["hint"].as_str().unwrap().to_string()
-    };
-    assert_eq!(
-        refusal(".hidden"),
-        "Read its text with `symora search content --path='.hidden' -- 'shared_'`.",
-        "the advised search reads the query's literal text, not its glob"
-    );
-    assert_eq!(
-        json_ok(
-            root,
-            &["search", "content", "--path=.hidden", "--", "shared_"]
-        )["count"],
-        1,
-        "the advised search finds what symbol search could not cover"
-    );
-    std::fs::write(
-        root.join("pkg/a/mod.py"),
-        "def changed_marker():\n    pass\n",
-    )
-    .unwrap();
-    let current = json_ok(
-        root,
-        &[
-            "--deterministic",
-            "search",
-            "symbols",
-            "changed_marker",
-            "--path",
-            "pkg/a/mod.py",
-        ],
-    );
-    assert_eq!(current["count"], 1, "{current}");
-    assert_eq!(current["items"][0]["backend"], "ast");
-    assert_eq!(search(&["pkg/a/mod.py"])["count"], 0);
-}
-
-/// The build's shortfall names the paths it is about, so the reader can act on
-/// it. A count alone leaves an agent with `--force` and nowhere to look, and
-/// `--force` cannot read a path whose permissions are the problem.
-#[cfg(unix)]
-#[test]
-fn a_holed_build_names_the_paths_it_could_not_read() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("a.rs"), "pub fn alpha() {}\n").unwrap();
-    let blocked = root.join("blocked");
-    std::fs::create_dir(&blocked).unwrap();
-    std::fs::write(blocked.join("b.rs"), "pub fn beta() {}\n").unwrap();
-    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
-
-    // Probed against the tree, never read off the output under test: a guard
-    // that consults the answer would take a defect for the environment and
-    // pass silently.
-    let mode_bites = std::fs::read_dir(&blocked).is_err();
-    run_in(root, &["--format", "compact", "search", "index", "build"]);
-    let out = run_in(root, &["--format", "compact", "search", "index", "status"]);
-    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-    std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    if !mode_bites {
-        return;
+    for whole in [&[][..], &["."]] {
+        assert_eq!(search(whole)["count"], 3, "{whole:?}");
     }
-    let paths = json["unread_paths"]
-        .as_array()
-        .expect("a build that could not read a path names it");
-    assert_eq!(
-        paths
-            .iter()
-            .map(|p| p.as_str().unwrap())
-            .collect::<Vec<_>>(),
-        vec!["blocked"],
-        "the path is named where the reader's own files are: {json}"
-    );
 }
 
-/// `stale` speaks for the files behind the items a response actually emitted.
-/// The index page it is read from is a superset of them — sorting, the kind
-/// filters, and the limit all cut into it — so a page holding one stale row
-/// and one fresh one says nothing about an answer that kept only the fresh
-/// one, and saying otherwise sends an agent to rebuild over nothing.
+/// A search answers from the files as they are when it runs, so a zero is the
+/// tree's own and a declaration written a moment ago is found. A language
+/// server that cannot start takes nothing out of an answer a grammar gives.
 #[test]
-fn stale_speaks_only_for_the_files_behind_the_items_emitted() {
+fn a_symbol_search_answers_from_the_files_as_they_are() {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("f.rs"), "pub fn probe_fn() {}\n").unwrap();
-    std::fs::write(root.join("s.rs"), "pub struct ProbeStruct;\n").unwrap();
-    run_in(root, &["--format", "compact", "search", "index", "build"]);
-
-    // Only the file behind the function moves.
-    std::fs::write(root.join("f.rs"), "pub fn probe_fn() { let _x = 1; }\n").unwrap();
-
-    let stale_of = |args: &[&str]| json_ok(root, args)["stale"].clone();
-    assert_eq!(
-        stale_of(&["--format", "compact", "search", "symbols", "Probe"]),
-        serde_json::Value::Bool(true),
-        "the answer holds the row whose file moved"
-    );
-    assert_eq!(
-        stale_of(&[
-            "--format", "compact", "search", "symbols", "Probe", "--kind", "struct"
-        ]),
-        serde_json::Value::Null,
-        "the only row left is backed by a file that never moved"
-    );
-    assert_eq!(
-        stale_of(&[
-            "--format", "compact", "search", "symbols", "Probe", "--kind", "function"
-        ]),
-        serde_json::Value::Bool(true),
-        "and the row that did move still says so on its own"
-    );
+    std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+    std::fs::create_dir(dir.path().join(".symora")).unwrap();
+    std::fs::write(
+        dir.path().join(".symora/config.toml"),
+        "[lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer-missing\"\n",
+    )
+    .unwrap();
+    for query in ["written_now", "Shape/written_now", "written_*"] {
+        let absent = json_ok(dir.path(), &["search", "symbols", query]);
+        assert_eq!(absent["count"], 0, "{absent}");
+        for qualifier in ["hints", "coverage_gaps", "incomplete", "next_commands"] {
+            assert!(absent.get(qualifier).is_none(), "{query}: {absent}");
+        }
+    }
+    std::fs::write(
+        dir.path().join("shape.rs"),
+        "struct Shape;\nimpl Shape {\n    fn written_now(&self) {}\n}\n",
+    )
+    .unwrap();
+    for query in ["written_now", "Shape/written_now", "written_*"] {
+        let found = json_ok(dir.path(), &["search", "symbols", query]);
+        assert_eq!(found["count"], 1, "{query}: {found}");
+        assert_eq!(found["items"][0]["name_path"], "Shape/written_now");
+        assert_eq!(found["items"][0]["backend"], "ast");
+    }
 }
 
 /// The tier a run answers from is an input, not an outcome. Without the flag
@@ -1737,31 +881,8 @@ fn an_unlimited_file_size_still_allows_grammar_based_symbol_reads() {
     assert_eq!(answer["backend"], "ast");
     assert_eq!(answer["items"][0]["name"], "live_target");
 
-    let built = json_ok(dir.path(), &["search", "index", "build"]);
-    assert_eq!(built["file_count"], 1);
-    let indexed = json_ok(
-        dir.path(),
-        &[
-            "search",
-            "symbols",
-            "live_target",
-            "--lang",
-            "python",
-            "--deterministic",
-        ],
-    );
-    assert_eq!(indexed["items"][0]["name"], "live_target");
-    let syntax = json_ok(
-        dir.path(),
-        &[
-            "search",
-            "ast",
-            "(function_definition) @f",
-            "--lang",
-            "python",
-        ],
-    );
-    assert_eq!(syntax["count"], 1);
+    let found = json_ok(dir.path(), &["search", "symbols", "live_target"]);
+    assert_eq!(found["items"][0]["name"], "live_target");
 }
 
 /// A mutation addresses a declaration through the same reader every other
@@ -1995,32 +1116,24 @@ fn pattern_batches_refuse_overlapping_original_ranges_before_preview_or_write() 
     }
 }
 
-/// The one file a pattern edit names is its query's whole domain, so a file the
-/// query would not read is refused rather than answered with no matches.
+/// Another language's grammar still parses a file, into errors a pattern finds
+/// nothing in, so a file whose extension names another language is refused
+/// rather than answered with no matches. A file whose name names none is read
+/// as the language the caller says it is.
 #[test]
-fn pattern_refuses_a_file_its_query_would_not_read() {
+fn a_pattern_refuses_a_file_whose_extension_names_another_language() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::create_dir(dir.path().join(".symora")).unwrap();
-    std::fs::write(
-        dir.path().join(".symora/config.toml"),
-        "[search]\nmax_file_size_mb = 1\n",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join("deploy"), "#!/bin/sh\necho hello\n").unwrap();
-    std::fs::write(dir.path().join("lib.rs"), "fn f() {}\n").unwrap();
-    std::fs::write(
-        dir.path().join("large.py"),
-        format!("x = 1\n{}", "# padding\n".repeat(120_000)),
-    )
-    .unwrap();
+    std::fs::write(dir.path().join("lib.rs"), "fn alpha() {}\n").unwrap();
+    std::fs::write(dir.path().join("style.css"), "a {}\n").unwrap();
     std::fs::write(dir.path().join("Script.PY"), "x = 1\n").unwrap();
-    let edit = |file, lang| {
+    std::fs::write(dir.path().join("deploy"), "#!/bin/sh\nrelease now\n").unwrap();
+    let edit = |file, lang, pattern| {
         [
             "edit",
             "pattern",
             file,
             "--pattern",
-            "(identifier) @name",
+            pattern,
             "--lang",
             lang,
             "--text",
@@ -2028,40 +1141,28 @@ fn pattern_refuses_a_file_its_query_would_not_read() {
             "--dry-run",
         ]
     };
-    for (file, lang, code, hint) in [
-        (
-            "deploy",
-            "shellscript",
-            "invalid_argument",
-            Some("your own editing tool"),
-        ),
-        ("lib.rs", "python", "invalid_argument", Some("--lang rust")),
-        (
-            "large.py",
-            "python",
-            "file_too_large",
-            Some("search.max_file_size_mb"),
-        ),
+    for (file, hint) in [
+        ("lib.rs", "--lang rust"),
+        ("style.css", "your own editing tool"),
     ] {
-        let out = run_in(dir.path(), &edit(file, lang));
+        let out = run_in(dir.path(), &edit(file, "python", "(identifier) @name"));
         assert!(!out.status.success(), "{file} unexpectedly succeeded");
         let response: serde_json::Value = common::parse_response(&out.stdout).unwrap();
-        assert_eq!(response["error"]["code"], code, "{response}");
-        match hint {
-            Some(hint) => assert!(
-                response["error"]["hint"]
-                    .as_str()
-                    .is_some_and(|text| text.contains(hint)),
-                "{response}"
-            ),
-            None => assert!(response["error"].get("hint").is_none(), "{response}"),
-        }
+        assert_eq!(response["error"]["code"], "invalid_argument", "{response}");
+        assert!(
+            response["error"]["hint"]
+                .as_str()
+                .is_some_and(|text| text.contains(hint)),
+            "{response}"
+        );
     }
-    let read = json_ok(dir.path(), &edit("Script.PY", "python"));
-    assert_eq!(
-        read["count"], 1,
-        "an extension is read without case: {read}"
-    );
+    for (file, lang, pattern) in [
+        ("Script.PY", "python", "(identifier) @name"),
+        ("deploy", "shellscript", "(command_name) @name"),
+    ] {
+        let read = json_ok(dir.path(), &edit(file, lang, pattern));
+        assert_eq!(read["count"], 1, "{file}: {read}");
+    }
 }
 
 #[test]
@@ -2198,16 +1299,11 @@ fn pattern_previews_and_metadata_preserve_original_eof_and_line_endings() {
     }
 }
 
-/// A symbol found across the workspace takes its source from the same read
-/// `symbols <file>` answers from, so it has one whether or not the file's
-/// server answers: the declaration of its path that holds its position, so a
-/// property's getter and setter each keep their own. A row from a file
-/// changed since the index build is placed by its path instead, where the
-/// path names one declaration then and now; the accessors' path names two,
-/// and after the setter is gone, either could be the one that went, as
-/// either of two definitions added under one path could be the one indexed.
+/// A symbol found across the workspace carries its own source: a property's
+/// getter and setter share a path, and each keeps the declaration that holds
+/// its position.
 #[test]
-fn a_searched_symbol_takes_its_source_from_whatever_reads_its_file() {
+fn a_searched_symbol_carries_its_own_source() {
     let dir = tempfile::tempdir().unwrap();
     let svc = dir.path().join("svc.py");
     std::fs::write(
@@ -2217,19 +1313,6 @@ fn a_searched_symbol_takes_its_source_from_whatever_reads_its_file() {
          pass\n",
     )
     .unwrap();
-    let config_dir = dir.path().join(".symora");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
-    )
-    .unwrap();
-    let build = run_in(dir.path(), &["search", "index", "build"]);
-    assert!(
-        build.status.success(),
-        "index build failed: {}",
-        String::from_utf8_lossy(&build.stderr)
-    );
 
     let query = ["search", "symbols", "Service/start", "--lang", "python"];
     let bodied = json_ok(dir.path(), &[&query[..], &["--body"]].concat());
@@ -2267,60 +1350,13 @@ fn a_searched_symbol_takes_its_source_from_whatever_reads_its_file() {
         ],
         "{paired}"
     );
-
-    let source = std::fs::read_to_string(&svc).unwrap();
-    std::fs::write(
-        &svc,
-        format!("import os\n\n\n\n{source}").replace("return 1", "return 2"),
-    )
-    .unwrap();
-    let moved = json_ok(dir.path(), &[&query[..], &["--body"]].concat());
-    assert_eq!(moved["stale"], true, "{moved}");
-    assert_eq!(moved["items"][0]["line"], 6, "{moved}");
-    assert_eq!(
-        moved["items"][0]["body"], "    def start(self):\n        return 2",
-        "{moved}"
-    );
-    let unpaired = json_ok(dir.path(), &accessors);
-    assert_eq!(unpaired["showing"], 2, "{unpaired}");
-    assert_eq!(
-        bodies(&unpaired),
-        [serde_json::Value::Null, serde_json::Value::Null],
-        "{unpaired}"
-    );
-
-    let source = std::fs::read_to_string(&svc).unwrap();
-    let setter = source.find("    @port.setter").unwrap();
-    std::fs::write(&svc, &source[..setter]).unwrap();
-    let widowed = json_ok(dir.path(), &accessors);
-    assert_eq!(widowed["showing"], 2, "{widowed}");
-    assert_eq!(
-        bodies(&widowed),
-        [serde_json::Value::Null, serde_json::Value::Null],
-        "{widowed}"
-    );
-
-    std::fs::write(
-        &svc,
-        "class Service:\n    def start(self):\n        return 1\n\n    def start(self):\n        \
-         return 3\n",
-    )
-    .unwrap();
-    let redefined = json_ok(dir.path(), &[&query[..], &["--body"]].concat());
-    assert_eq!(
-        redefined["items"][0]["body"],
-        serde_json::Value::Null,
-        "{redefined}"
-    );
 }
 
-/// A path query reads the index as a path, as it reads the live answer: the
-/// store's substring match finds `Shape/area` for `E/a`, and neither the
-/// rows nor the count may keep it, while the absolute `/E/a` still finds
-/// what `E/a` names at the top, and `E/a[method]` the method among them,
-/// as a qualified glob does without asking the store for its qualifier.
+/// A path query is matched as a path: `E/a` names no part of `Shape/area`,
+/// the absolute `/E/a` finds what `E/a` names at the top, and `E/a[method]`
+/// the method among them, as a qualified glob does.
 #[test]
-fn a_path_query_answers_from_the_index_by_path_not_by_substring() {
+fn a_path_query_answers_by_path_not_by_substring() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("shapes.py"),
@@ -2328,15 +1364,6 @@ fn a_path_query_answers_from_the_index_by_path_not_by_substring() {
          class E:\n    def a(self):\n        return 2\n",
     )
     .unwrap();
-    let config_dir = dir.path().join(".symora");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
-    )
-    .unwrap();
-    let build = run_in(dir.path(), &["search", "index", "build"]);
-    assert!(build.status.success());
 
     let answer = json_ok(dir.path(), &["search", "symbols", "E/a"]);
     let paths: Vec<_> = answer["items"]
@@ -2365,8 +1392,7 @@ fn a_path_query_answers_from_the_index_by_path_not_by_substring() {
 }
 
 /// A computed member is named by its brackets, whatever kind their text
-/// spells, and no server search lists one. Alone, it is answered by the index
-/// or disclosed as unasked; under what encloses it, by its path.
+/// spells, alone or under what encloses it.
 #[test]
 fn a_computed_member_is_found_by_its_brackets() {
     let dir = tempfile::tempdir().unwrap();
@@ -2377,27 +1403,9 @@ fn a_computed_member_is_found_by_its_brackets() {
          [method](): number {\n    return 2;\n  }\n}\n",
     )
     .unwrap();
-    let config_dir = dir.path().join(".symora");
-    std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("config.toml"),
-        "[lsp.servers.typescript]\ncommand = \"/nonexistent/typescript-language-server\"\n",
-    )
-    .unwrap();
 
-    let unasked = json_ok(dir.path(), &["search", "symbols", "[key]"]);
-    assert_eq!(unasked["count"], 0, "{unasked}");
-    assert_eq!(unasked["incomplete"], true, "{unasked}");
-    assert_eq!(
-        unasked["next_commands"][0], "symora search index build",
-        "{unasked}"
-    );
-
-    let build = run_in(dir.path(), &["search", "index", "build"]);
-    assert!(build.status.success());
     let paths = |query: &str| -> Vec<serde_json::Value> {
         let answer = json_ok(dir.path(), &["search", "symbols", query]);
-        assert!(answer.get("incomplete").is_none(), "{query}: {answer}");
         answer["items"]
             .as_array()
             .unwrap()
@@ -2715,7 +1723,6 @@ fn a_symbol_search_emits_every_match_the_limit_admits() {
         "def alpha_one():\n    pass\n\n\ndef alpha_two():\n    pass\n\n\ndef alpha_three():\n    pass\n\n\nALPHA_LEFT = 1\nALPHA_RIGHT = 2\n",
     )
     .unwrap();
-    json_ok(dir.path(), &["search", "index", "build"]);
 
     let page = json_ok(
         dir.path(),
@@ -3908,7 +2915,7 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
         listed["items"][1]["line"], 1,
         "another file does not move: {applied}"
     );
-    let search = "symora search content -- 'helper'";
+    let search = "rg -nwF -- 'helper'";
     assert_eq!(
         listed["next_commands"],
         serde_json::json!([search]),
@@ -4008,7 +3015,6 @@ fn a_request_the_server_does_not_implement_names_an_alternative() {
         (&["def", "a.py:6:12"][..], "go to definition"),
         (&["typedef", "a.py:6:12"], "go to type definition"),
         (&["hover", "a.py:6:12"], "hover"),
-        (&["actions", "list", "a.py:6:12"], "code actions"),
         (&["rename", "a.py:1:5", "renamed", "--dry-run"], "rename"),
         (&["callees", "a.py:5"], "outgoing calls"),
     ] {
@@ -4025,7 +3031,7 @@ fn a_request_the_server_does_not_implement_names_an_alternative() {
         );
         let hint = error["hint"].as_str().unwrap_or_default();
         assert!(
-            hint.contains("symora ") && !hint.contains("doctor"),
+            (hint.contains("symora ") || hint.contains("rg -nwF ")) && !hint.contains("doctor"),
             "{args:?}: {json}"
         );
         assert!(
@@ -5480,7 +4486,7 @@ fn a_heading_line_changed_modifies_the_declaration_it_headed() {
 
 /// A Rust impl block is an `impl` wherever the grammar answers for it: a
 /// file's listing, a `[kind]` qualifier and its `extension` alias, a `--kind`
-/// filter, the index a search answers from, and the diff-impact row of a
+/// filter, a search, and the diff-impact row of a
 /// change to its header. It is named for the type it implements, beside
 /// which it stays addressable by its kind.
 #[test]
@@ -5541,7 +4547,6 @@ fn an_impl_block_is_an_impl_wherever_the_grammar_answers() {
         assert_eq!(rows(&page), [row("Circle", "impl", 3)], "{args:?}: {page}");
     }
 
-    json_ok(repo, &["search", "index", "build"]);
     let found = json_ok(
         repo,
         &[
@@ -5554,7 +4559,7 @@ fn an_impl_block_is_an_impl_wherever_the_grammar_answers() {
         ],
     );
     assert_eq!(rows(&found), [row("Circle", "impl", 3)], "{found}");
-    assert_eq!(found["items"][0]["backend"], "index", "{found}");
+    assert_eq!(found["items"][0]["backend"], "ast", "{found}");
 
     std::fs::write(
         repo.join("lib.rs"),
@@ -6449,19 +5454,15 @@ fn git(dir: &std::path::Path, args: &[&str]) {
 }
 
 /// An answer is ranked before it is cut, so a small limit returns the best
-/// matches rather than whichever ones the index happened to page in. The
-/// index orders its page by textual relevance alone; the ranking that orders
-/// the answer also demotes test files, and below a cut a demotion is a
-/// removal — so a page selected without the ranking hands back rows the
-/// ranking would have put last.
+/// matches rather than whichever ones the scan met first: the ranking demotes
+/// test files, and below a cut a demotion is a removal.
 #[test]
-fn a_short_answer_holds_the_best_matches_not_the_first_page() {
+fn a_short_answer_holds_the_best_matches_not_the_first_met() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("tests")).unwrap();
     std::fs::create_dir_all(dir.path().join("src")).unwrap();
     // Bare `handler` at the top of each test file: the same textual relevance
-    // as the production method and a shorter symbol path, so the index pages
-    // every one of them in ahead of it.
+    // as the production method and a shorter symbol path.
     for n in 0..6 {
         std::fs::write(
             dir.path().join(format!("tests/test_{n}.py")),
@@ -6474,7 +5475,6 @@ fn a_short_answer_holds_the_best_matches_not_the_first_page() {
         "class RequestDispatcher:\n    def handler(self):\n        pass\n",
     )
     .unwrap();
-    json_ok(dir.path(), &["search", "index", "build"]);
 
     let short = json_ok(
         dir.path(),
@@ -6496,8 +5496,7 @@ fn a_short_answer_holds_the_best_matches_not_the_first_page() {
     assert_eq!(files.len(), 2, "the limit admits two rows: {short}");
     assert!(
         files[0].starts_with("src/"),
-        "the index pages the shorter test paths in first; the ranking leads with the production \
-         declaration: {short}"
+        "the ranking leads with the production declaration: {short}"
     );
 
     let whole = json_ok(
@@ -6568,14 +5567,13 @@ fn an_unknown_kind_is_refused_before_any_source_is_consulted() {
 
 #[cfg(unix)]
 #[test]
-fn indexed_symbol_search_filters_canonical_and_alias_kinds() {
+fn a_symbol_search_filters_canonical_and_alias_kinds() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("lib.rs"),
         "pub fn ProbeHandler() {}\npub trait ProbeInterface {}\n",
     )
     .unwrap();
-    json_ok(dir.path(), &["search", "index", "build"]);
     for query in ["Probe", "*Probe*"] {
         for (kind, expected) in [("function", "ProbeHandler"), ("trait", "ProbeInterface")] {
             let response = json_ok(
@@ -6584,7 +5582,6 @@ fn indexed_symbol_search_filters_canonical_and_alias_kinds() {
             );
             assert_eq!(response["count"], 1, "{response}");
             assert_eq!(response["items"][0]["name"], expected, "{response}");
-            assert_eq!(response["items"][0]["backend"], "index", "{response}");
         }
     }
 }
@@ -6603,7 +5600,6 @@ fn a_symbol_answer_publishes_the_relevance_it_was_ordered_by() {
         "config = {}\n\n\nclass ConfigLoader:\n    def load(self):\n        pass\n",
     )
     .unwrap();
-    json_ok(dir.path(), &["search", "index", "build"]);
 
     let page = json_ok(
         dir.path(),
@@ -7130,10 +6126,10 @@ exec cat > /dev/null
     assert_eq!(
         keys,
         [
-            "ast_search",
             "command",
             "installed",
             "language",
+            "pattern_edit",
             "server",
             "serves",
             "source",
@@ -7142,103 +6138,6 @@ exec cat > /dev/null
             "version"
         ]
     );
-}
-
-#[test]
-#[cfg(unix)]
-fn positive_index_results_disclose_new_files_of_their_language_until_rebuilt() {
-    let fixture = tempfile::tempdir().unwrap();
-    let root = fixture.path();
-    std::fs::write(root.join("first.py"), "def snapshot_marker():\n    pass\n").unwrap();
-    std::fs::write(root.join("lib.rs"), "fn snapshot_marker() {}\n").unwrap();
-    json_ok(root, &["search", "index", "build"]);
-    std::fs::write(root.join("second.py"), "def snapshot_marker():\n    pass\n").unwrap();
-    let confined = json_ok(
-        root,
-        &[
-            "--deterministic",
-            "search",
-            "symbols",
-            "snapshot_marker",
-            "--path",
-            "lib.rs",
-        ],
-    );
-    assert_eq!(confined["count"], 1, "{confined}");
-    assert!(
-        !confined["hints"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .any(|hint| hint.as_str().unwrap().contains("indexed snapshot")),
-        "a path holding only Rust is not behind for Python: {confined}"
-    );
-    for mode in ["symbols", "content"] {
-        let untouched = json_ok(
-            root,
-            &[
-                "--deterministic",
-                "search",
-                mode,
-                "snapshot_marker",
-                "--lang",
-                "rust",
-            ],
-        );
-        assert_eq!(untouched["count"], 1, "{untouched}");
-        assert!(
-            !untouched["hints"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .any(|hint| hint.as_str().unwrap().contains("indexed snapshot")),
-            "{untouched}"
-        );
-
-        let result = json_ok(
-            root,
-            &[
-                "--deterministic",
-                "search",
-                mode,
-                "snapshot_marker",
-                "--lang",
-                "python",
-            ],
-        );
-        assert_eq!(result["count"], 1, "{result}");
-        assert!(
-            result["hints"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|hint| hint.as_str().unwrap().contains("indexed snapshot")),
-            "{result}"
-        );
-        assert!(
-            result["next_commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|command| command == "symora search index build"),
-            "{result}"
-        );
-    }
-    json_ok(root, &["search", "index", "build"]);
-    for mode in ["symbols", "content"] {
-        let result = json_ok(
-            root,
-            &[
-                "--deterministic",
-                "search",
-                mode,
-                "snapshot_marker",
-                "--lang",
-                "python",
-            ],
-        );
-        assert_eq!(result["count"], 2, "{result}");
-    }
 }
 
 /// An agent reads a usage error from stdout and never sees clap's prose, so
@@ -7266,40 +6165,11 @@ fn a_usage_error_names_what_is_wrong_and_how_the_command_is_used() {
     assert!(hint.contains("'symbols'"), "{hint}");
 }
 
-/// A host the HTTP transport refuses is bad input, as a port out of range
-/// is, so it arrives with the same code. The host is from a documentation
-/// range no machine holds, so a refusal that went missing fails to bind
-/// rather than serving.
-#[test]
-fn mcp_http_refuses_a_non_loopback_host_as_bad_input() {
-    for args in [
-        &[
-            "mcp",
-            "serve",
-            "--transport",
-            "http",
-            "--host",
-            "192.0.2.1",
-            "--port",
-            "0",
-        ][..],
-        &["mcp", "serve", "--transport", "http", "--port", "99999"][..],
-    ] {
-        let out = run(args);
-        assert_eq!(out.status.code(), Some(2), "{args:?}");
-        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            json["error"]["code"], "invalid_argument",
-            "{args:?}: {json}"
-        );
-    }
-}
-
 #[test]
 #[cfg(unix)]
-fn code_action_ranges_remain_bound_to_the_request_content() {
+fn a_rename_is_refused_where_its_source_changed_during_the_request() {
     if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("code-action protocol fixture requires python3");
+        eprintln!("rename protocol fixture requires python3");
         return;
     }
     for mutate in [false, true] {
@@ -7313,7 +6183,7 @@ fn code_action_ranges_remain_bound_to_the_request_content() {
         .unwrap();
         std::fs::create_dir(root.path().join(".symora")).unwrap();
         let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/lsp/code_action_server.py");
+            .join("tests/fixtures/lsp/scripted_server.py");
         let config = serde_json::json!({"lsp": {"servers": {"go": {"command": "python3", "args": [server.to_str().unwrap(), source.to_str().unwrap(), if mutate { "mutate" } else { "keep" }]}}}});
         let config: symora::models::config::SymoraConfig = serde_json::from_value(config).unwrap();
         std::fs::write(
@@ -7323,23 +6193,15 @@ fn code_action_ranges_remain_bound_to_the_request_content() {
         .unwrap();
         let output = run_in(
             root.path(),
-            &[
-                "actions",
-                "apply",
-                "main.go:1:1",
-                "Rename first token",
-                "--format",
-                "compact",
-            ],
+            &["rename", "main.go:1:1", "renamed", "--accept-unconfirmed"],
         );
         let payload: serde_json::Value = common::parse_response(&output.stdout).unwrap();
         if mutate {
             assert!(!output.status.success(), "{payload}");
-            assert!(payload.get("error").is_some(), "{payload}");
+            assert_eq!(payload["error"]["code"], "cancelled", "{payload}");
             assert_eq!(std::fs::read_to_string(&source).unwrap(), "prefixabc()\n");
         } else {
             assert!(output.status.success(), "{payload}");
-            assert_eq!(payload["applied"], true);
             assert_eq!(std::fs::read_to_string(&source).unwrap(), "renamed()\n");
         }
     }
@@ -7366,7 +6228,7 @@ fn an_implementation_lookup_the_server_does_not_implement_is_unsupported() {
     .unwrap();
     std::fs::create_dir(root.path().join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"go": {
         "command": "python3", "args": [server, source, "method-not-found"]
     }}}});
@@ -7477,14 +6339,14 @@ fn a_command_stops_what_its_language_server_started() {
         (&in_group, true),
         (&in_session, false),
     ] {
-        let root = served(launcher, "code_action_server.py", &|root| {
+        let root = served(launcher, "scripted_server.py", &|root| {
             vec![
                 json!(root.join("main.go")),
                 json!(if fails { "mutate" } else { "keep" }),
             ]
         });
         let output = symora()
-            .args(["actions", "apply", "main.go:1:1", "Rename first token"])
+            .args(["rename", "main.go:1:1", "renamed", "--accept-unconfirmed"])
             .args(["--format", "compact"])
             .current_dir(root.path())
             .output()
@@ -7579,7 +6441,7 @@ fn a_command_stops_what_its_language_server_started() {
             .unwrap()
             .success()
     );
-    let root = served(&in_session, "code_action_server.py", &|root| {
+    let root = served(&in_session, "scripted_server.py", &|root| {
         vec![json!(root.join("main.go")), json!("keep")]
     });
     let through_daemon = |args: &[&str]| {
@@ -7593,7 +6455,7 @@ fn a_command_stops_what_its_language_server_started() {
             .output()
             .unwrap()
     };
-    let output = through_daemon(&["actions", "apply", "main.go:1:1", "Rename first token"]);
+    let output = through_daemon(&["rename", "main.go:1:1", "renamed", "--accept-unconfirmed"]);
     let status: serde_json::Value =
         serde_json::from_slice(&through_daemon(&["daemon", "status"]).stdout).unwrap();
     assert_eq!(status["running"], true, "{status}");
@@ -7613,12 +6475,85 @@ fn a_command_stops_what_its_language_server_started() {
     );
 }
 
-/// A path query's live answer is cut to its limit after the ranking every
+/// A language no grammar reads is listed by its server, which is asked only
+/// about the files that spell the query: the scripted server lists `use()` in
+/// whatever file it is asked about.
+#[test]
+#[cfg(unix)]
+fn a_language_without_a_grammar_is_searched_through_its_server() {
+    if !Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_ok_and(|output| output.status.success())
+    {
+        eprintln!("outline protocol fixture requires python3");
+        return;
+    }
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.css"), "a { }\n.use { }\n").unwrap();
+    std::fs::write(dir.join("b.css"), "a { }\n.other { }\n").unwrap();
+    std::fs::write(dir.join("lib.rs"), "fn use_it() {}\n").unwrap();
+    std::fs::create_dir(dir.join(".symora")).unwrap();
+    let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/lsp/scripted_server.py");
+    let config = |command: &str| {
+        let config = serde_json::json!({"lsp": {"servers": {"css": {
+            "command": command, "args": [server, dir.join("a.css"), "sourcekit-outline"]
+        }}}});
+        std::fs::write(
+            dir.join(".symora/config.toml"),
+            toml::to_string(&config).unwrap(),
+        )
+        .unwrap();
+    };
+    let found = |answer: &serde_json::Value| -> Vec<(String, String)> {
+        answer["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["file"].as_str().unwrap().to_string(),
+                    row["backend"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let row = |file: &str, backend: &str| (file.to_string(), backend.to_string());
+
+    config("python3");
+    let answer = json_ok(dir, &["search", "symbols", "use"]);
+    let mut rows = found(&answer);
+    rows.sort();
+    assert_eq!(
+        rows,
+        [row("a.css", "document"), row("lib.rs", "ast")],
+        "{answer}"
+    );
+    assert!(answer.get("coverage_gaps").is_none(), "{answer}");
+
+    config("/nonexistent/css-language-server");
+    let answer = json_ok(dir, &["search", "symbols", "use"]);
+    assert_eq!(found(&answer), [row("lib.rs", "ast")], "{answer}");
+    assert_eq!(
+        answer["coverage_gaps"],
+        serde_json::json!([{"language": "css", "reason": "server_not_installed"}]),
+        "{answer}"
+    );
+    let answer = json_ok(dir, &["search", "symbols", "use_it"]);
+    assert!(
+        answer.get("coverage_gaps").is_none(),
+        "no style sheet spells it, so none is missing from the answer: {answer}"
+    );
+}
+
+/// A workspace search's answer is cut to its limit after the ranking every
 /// symbol surface shares has ordered it, so the cut keeps the match the
 /// answer leads with, not the one the server happened to list first.
 #[test]
 #[cfg(unix)]
-fn a_live_path_query_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() {
+fn a_workspace_search_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() {
     if !Command::new("python3")
         .arg("--version")
         .output()
@@ -7634,7 +6569,7 @@ fn a_live_path_query_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() {
     std::fs::write(root.path().join("go.mod"), "module example.com/fixture\n").unwrap();
     std::fs::create_dir(root.path().join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"go": {
         "command": "python3",
         "args": [server, root.path().canonicalize().unwrap().join("svc.go"), "ranked-symbols"]
@@ -7646,7 +6581,7 @@ fn a_live_path_query_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() {
     .unwrap();
 
     let output = symora()
-        .args(["search", "symbols", "Svc/Go", "--workspace-symbols"])
+        .args(["search", "symbols", "Go", "--workspace-symbols"])
         .args(["--limit", "1", "--format", "compact"])
         .current_dir(root.path())
         .env("SYMORA_NO_DAEMON", "1")
@@ -7658,58 +6593,7 @@ fn a_live_path_query_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() {
     assert_eq!(answer["items"][0]["file"], "svc.go", "{answer}");
 }
 
-/// A computed member is listed by no workspace search, so a live search finds
-/// it through what encloses it, whatever kind the member is asked for as.
-#[cfg(unix)]
-#[test]
-fn a_computed_member_is_found_live_through_what_encloses_it() {
-    if !std::process::Command::new("python3")
-        .arg("--version")
-        .output()
-        .is_ok_and(|output| output.status.success())
-    {
-        eprintln!("computed-member protocol fixture requires python3");
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("c.ts"),
-        "const key = \"k\";\nexport class C {\n  [key](): number {\n    return 1;\n  }\n}\n",
-    )
-    .unwrap();
-    std::fs::create_dir(root.path().join(".symora")).unwrap();
-    let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
-    let config = serde_json::json!({"lsp": {"servers": {"typescript": {
-        "command": "python3",
-        "args": [server, root.path().canonicalize().unwrap().join("c.ts"), "computed-members"]
-    }}}});
-    std::fs::write(
-        root.path().join(".symora/config.toml"),
-        toml::to_string(&config).unwrap(),
-    )
-    .unwrap();
-
-    for kind in [None, Some("method")] {
-        let mut command = symora();
-        command.args(["search", "symbols", "--format", "compact"]);
-        if let Some(kind) = kind {
-            command.arg(format!("--kind={kind}"));
-        }
-        let output = command
-            .args(["--", "C/[key]"])
-            .current_dir(root.path())
-            .env("SYMORA_NO_DAEMON", "1")
-            .output()
-            .unwrap();
-        let answer: serde_json::Value = common::parse_response(&output.stdout).unwrap();
-        assert!(output.status.success(), "{answer}");
-        assert_eq!(answer["count"], 1, "{kind:?}: {answer}");
-        assert_eq!(answer["items"][0]["name_path"], "C/[key]", "{answer}");
-    }
-}
-
-/// A declaration the index finds and the language server's tree lacks — the
+/// A declaration the grammar reads and the language server's tree lacks — the
 /// Dart analyzer outlines no extension type's or enum's primary constructor —
 /// is answered from the grammar by every surface that names it, by path or by
 /// where its name is placed, never as absent or as the type whose name ends
@@ -7737,7 +6621,7 @@ fn a_declaration_the_servers_tree_lacks_is_answered_from_the_grammar() {
     .unwrap();
     std::fs::create_dir(dir.join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"dart": {
         "command": "python3",
         "args": [server, dir.canonicalize().unwrap().join("f.dart"), "dart-outline"]
@@ -7839,7 +6723,6 @@ fn a_declaration_the_servers_tree_lacks_is_answered_from_the_grammar() {
         );
     }
 
-    json_ok(dir, &["search", "index", "build"]);
     let answer = json_ok(dir, &["search", "symbols", "X/X", "--signature"]);
     assert_eq!(answer["items"][0]["name_path"], "X/X", "{answer}");
     assert_eq!(answer["items"][0]["signature"], "X(int raw)", "{answer}");
@@ -7894,7 +6777,7 @@ fn clangd_shaped_project() -> Option<tempfile::TempDir> {
     .unwrap();
     std::fs::create_dir(dir.join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"cpp": {
         "command": "python3",
         "args": [server, dir.canonicalize().unwrap().join("w.cpp"), "clangd-outline"]
@@ -7923,7 +6806,7 @@ fn listed_references(answer: &serde_json::Value, field: &str) -> Vec<String> {
 
 /// clangd selects an out-of-line destructor at its `~` and an operator or a
 /// conversion operator at its `operator` keyword, where the grammar's name
-/// begins at the qualifier. At the position the index publishes, the
+/// begins at the qualifier. At the position a search publishes, the
 /// server's own declaration answers an edit, so its references are asked
 /// where clangd reads that declaration and not at the qualifier, which names
 /// the class.
@@ -8015,7 +6898,7 @@ fn a_server_symbol_over_two_declarations_answers_for_neither() {
     .unwrap();
     std::fs::create_dir(dir.join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"swift": {
         "command": "python3",
         "args": [server, dir.canonicalize().unwrap().join("p.swift"), "sourcekit-outline"]
@@ -8063,7 +6946,7 @@ fn pyright_shaped_project() -> Option<tempfile::TempDir> {
     .unwrap();
     std::fs::create_dir(dir.join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"python": {
         "command": "python3",
         "args": [server, dir.canonicalize().unwrap().join("o.py"), "pyright-outline"]
@@ -8165,7 +7048,7 @@ impl UnconfirmedRename {
         std::fs::write(root.join("go.mod"), "module example.com/fixture\n").unwrap();
         std::fs::create_dir(root.join(".symora")).unwrap();
         let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/lsp/code_action_server.py");
+            .join("tests/fixtures/lsp/scripted_server.py");
         let config = serde_json::json!({"lsp": {"servers": {"go": {
             "command": "python3", "args": [server, fixture.source(), mode]
         }}}});
@@ -8283,7 +7166,7 @@ fn unrelated_hover_text_cannot_suppress_a_rename() {
     .unwrap();
     std::fs::create_dir(root.path().join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"go": {
         "command": python, "args": [server, source, "unrelated-hover"]
     }}}});
@@ -8338,7 +7221,7 @@ fn typedef_lists_every_type_the_server_names() {
     .unwrap();
     std::fs::create_dir(root.path().join(".symora")).unwrap();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/code_action_server.py");
+        .join("tests/fixtures/lsp/scripted_server.py");
     let quoted = |text: &str| toml::Value::String(text.to_string()).to_string();
     let configure = |limits: &str| {
         std::fs::write(
@@ -8479,72 +7362,6 @@ fn a_large_body_keeps_the_selected_declaration_and_discloses_omission() {
     assert!(serde_json::to_string(&answer).unwrap().chars().count() <= 2000);
 }
 
-#[test]
-fn explicit_content_paths_search_hidden_text_without_expanding_the_default_scope() {
-    let dir = tempfile::tempdir().unwrap();
-    for path in [".claude", ".git", ".symora"] {
-        std::fs::create_dir(dir.path().join(path)).unwrap();
-    }
-    std::fs::write(dir.path().join(".claude/guide.md"), "unique_scope_marker\n").unwrap();
-    std::fs::write(
-        dir.path().join(".claude/team's guide.md"),
-        "unique_scope_marker: driver's ready\n",
-    )
-    .unwrap();
-    std::fs::write(dir.path().join(".claude/skip.md"), "unique_scope_marker\n").unwrap();
-    std::fs::write(dir.path().join(".gitignore"), "skip.md\n").unwrap();
-    std::fs::write(dir.path().join(".git/metadata"), "unique_scope_marker\n").unwrap();
-    std::fs::write(dir.path().join(".symora/metadata"), "unique_scope_marker\n").unwrap();
-    assert_eq!(
-        json_ok(
-            dir.path(),
-            &[
-                "search",
-                "content",
-                "unique_scope_marker",
-                "--lang",
-                "markdown"
-            ]
-        )["count"],
-        0
-    );
-    let answer = json_ok(
-        dir.path(),
-        &[
-            "search",
-            "content",
-            "unique_scope_marker",
-            "--path",
-            ".claude",
-            "--path",
-            ".claude/guide.md",
-        ],
-    );
-    assert_eq!(answer["count"], 2, "{answer}");
-    assert_eq!(answer["items"][0]["file"], ".claude/guide.md");
-    assert_eq!(answer["items"][0]["backend"], "scan");
-    assert!(answer.get("next_commands").is_none(), "{answer}");
-    let missing = json_ok(
-        dir.path(),
-        &[
-            "search",
-            "content",
-            "missing_scope_marker",
-            "--path",
-            ".claude",
-        ],
-    );
-    assert_eq!(missing["count"], 0);
-    assert!(missing.get("hints").is_none(), "{missing}");
-    let denied = run_in(
-        dir.path(),
-        &["search", "content", "unique_scope_marker", "--path", ".git"],
-    );
-    assert!(!denied.status.success());
-    let denied: serde_json::Value = serde_json::from_slice(&denied.stdout).unwrap();
-    assert_eq!(denied["error"]["code"], "invalid_argument");
-}
-
 #[cfg(unix)]
 #[test]
 fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
@@ -8584,7 +7401,6 @@ fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
     };
 
-    json_ok(root, &["--deterministic", "search", "index", "build"]);
     let found = json_ok(
         root,
         &[
@@ -8607,7 +7423,9 @@ fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
         .expect("file follow-up");
     assert_eq!(execute_followup(map_file)["file"], first);
 
-    let search = json_ok(
+    // Only a language server lists what a style sheet declares, and none is
+    // asked here, so the answer advises the same search without the flag.
+    let unasked = json_ok(
         root,
         &[
             "--deterministic",
@@ -8615,27 +7433,13 @@ fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
             "symbols",
             "--lang",
             "css",
-            "--workspace-symbols",
             "--",
             query,
         ],
     );
-    let content = search["next_commands"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(serde_json::Value::as_str)
-        .find(|command| command.starts_with("symora search content "))
-        .expect("content follow-up");
-    let found = execute_followup(content);
-    assert_eq!(found["count"], 1, "{found}");
-    assert_eq!(found["items"][0]["file"], "style.css");
-    assert!(
-        found["items"][0]["content"]
-            .as_str()
-            .unwrap()
-            .contains(query)
-    );
+    let again = unasked["next_commands"][0].as_str().unwrap();
+    assert!(again.starts_with("symora search symbols "), "{unasked}");
+    assert_eq!(execute_followup(again), unasked);
 }
 
 #[cfg(unix)]

@@ -135,41 +135,6 @@ impl From<crate::error::LspError> for RpcError {
     }
 }
 
-impl From<crate::error::StoreError> for RpcError {
-    fn from(error: crate::error::StoreError) -> Self {
-        use crate::error::StoreError;
-        let code = match error {
-            StoreError::NotInitialized => StoreError::NOT_INITIALIZED_CODE,
-            StoreError::AlreadyIndexing => StoreError::ALREADY_INDEXING_CODE,
-            StoreError::Busy => StoreError::BUSY_CODE,
-            StoreError::Io(_) => StoreError::IO_CODE,
-            StoreError::Rebuilding => StoreError::REBUILDING_CODE,
-            StoreError::EmptyScope => StoreError::EMPTY_SCOPE_CODE,
-            // No wire code of their own: a client reconstructs them as
-            // `Database`, which renders identically because they share its
-            // output code. Named rather than caught by a `_`, so a variant
-            // added to `StoreError` fails to compile here until someone
-            // decides which of the two it is.
-            StoreError::Database(_)
-            | StoreError::Corrupt(_)
-            | StoreError::SchemaMismatch { .. } => -32603,
-            // Only a client of a remote store can fail to reach it, and a
-            // daemon owns its store outright — so this arm exists to fail
-            // loudly in tests if that ever stops being true, rather than
-            // shipping a transport error as a store error the client would
-            // then reconstruct as one.
-            StoreError::Unreachable(_) => {
-                debug_assert!(false, "a daemon cannot fail to reach its own store");
-                -32603
-            }
-        };
-        // The variant's own message, unprefixed: the code names the domain,
-        // and a caller reconstructing the error puts this straight back into
-        // it, so any decoration here would compound on the way out.
-        Self::new(code, error.to_string())
-    }
-}
-
 impl From<serde_json::Error> for RpcError {
     fn from(error: serde_json::Error) -> Self {
         Self::internal_error(&error.to_string())
@@ -198,8 +163,7 @@ pub mod methods {
     pub const DIAGNOSTICS: &str = "diagnostics";
     pub const INCOMING_CALLS: &str = "incoming_calls";
     pub const OUTGOING_CALLS: &str = "outgoing_calls";
-    pub const CODE_ACTIONS: &str = "code_actions";
-    pub const APPLY_CODE_ACTION: &str = "apply_code_action";
+    pub const QUICK_FIXES: &str = "quick_fixes";
     pub const PREPARE_RENAME: &str = "prepare_rename";
     pub const RENAME: &str = "rename";
     pub const PING: &str = "ping";
@@ -207,15 +171,7 @@ pub mod methods {
     pub const SHUTDOWN: &str = "shutdown";
     pub const RESTART_PROJECT: &str = "restart_project";
 
-    pub const REFRESH_FILES: &str = "refresh_files";
     pub const NOTE_FILES_EDITED: &str = "note_files_edited";
-
-    pub const SEARCH_SYMBOLS: &str = "search_symbols";
-    pub const SEARCH_CONTENT: &str = "search_content";
-    pub const INDEX_BUILD: &str = "index_build";
-    pub const INDEX_STATUS: &str = "index_status";
-    pub const INDEXED_LANGUAGES: &str = "indexed_languages";
-    pub const INDEX_CLEAR: &str = "index_clear";
 
     /// Whether a request's answer belongs to the command that sends it, so
     /// that every such request of one command must be answered by the daemon
@@ -227,7 +183,7 @@ pub mod methods {
     pub fn binds_to_instance(daemon_method: &str) -> bool {
         !matches!(
             daemon_method,
-            PING | STATUS | SHUTDOWN | RESTART_PROJECT | REFRESH_FILES | NOTE_FILES_EDITED
+            PING | STATUS | SHUTDOWN | RESTART_PROJECT | NOTE_FILES_EDITED
         )
     }
 
@@ -243,12 +199,9 @@ pub mod methods {
             DIAGNOSTICS => Some("textDocument/publishDiagnostics"),
             INCOMING_CALLS => Some("callHierarchy/incomingCalls"),
             OUTGOING_CALLS => Some("callHierarchy/outgoingCalls"),
-            CODE_ACTIONS => Some("textDocument/codeAction"),
-            APPLY_CODE_ACTION => Some("codeAction/resolve"),
+            QUICK_FIXES => Some("textDocument/codeAction"),
             PREPARE_RENAME => Some("textDocument/prepareRename"),
             RENAME => Some("textDocument/rename"),
-            PING | STATUS | SHUTDOWN | RESTART_PROJECT | REFRESH_FILES | NOTE_FILES_EDITED
-            | INDEX_BUILD | INDEX_STATUS | INDEX_CLEAR | SEARCH_SYMBOLS | SEARCH_CONTENT => None,
             _ => None,
         }
     }

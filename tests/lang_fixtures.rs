@@ -18,13 +18,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
 mod common;
-mod mcp_session;
+mod isolated_daemon;
 
 use common::symora;
-use mcp_session::McpSession;
+use isolated_daemon::IsolatedDaemon;
 
 fn fixture_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/python/monorepo")
@@ -80,32 +80,52 @@ fn run_in_fixture(args: &[String]) -> Value {
     serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"))
 }
 
-/// What `tool` answers once pyright has read what `found` rests on.
-///
-/// A cold pyright answers before it has read the workspace: the package
-/// importing the one asked about, or a file just written. The session keeps
-/// pyright running, so the question is asked again while it reads, and the
-/// test fails with `what` and the last answer if `found` never holds.
-fn settled(
-    session: &mut McpSession,
-    tool: &str,
-    arguments: Value,
-    found: impl Fn(&Value) -> bool,
-    what: &str,
-) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        let page = session
-            .call(tool, arguments.clone())
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| panic!("{tool} answered nothing"));
-        assert!(page.get("error").is_none(), "{what}: {page}");
-        if found(&page) {
-            return page;
+/// The commands one test runs in a project, answered by a daemon of its own,
+/// whose language servers stay warm between them.
+struct Session {
+    daemon: IsolatedDaemon,
+    root: PathBuf,
+}
+
+impl Session {
+    fn new(test: &str, root: &Path) -> Self {
+        Self {
+            daemon: IsolatedDaemon::for_test(test),
+            root: root.to_path_buf(),
         }
-        assert!(Instant::now() < deadline, "{what}: {page}");
-        std::thread::sleep(Duration::from_secs(1));
+    }
+
+    fn ask(&self, args: &[&str]) -> Value {
+        let output = self
+            .daemon
+            .command(&self.root)
+            .args(args)
+            .args(["--format", "compact"])
+            .stderr(Stdio::null())
+            .output()
+            .expect("run symora");
+        common::parse_response(&output.stdout)
+            .unwrap_or_else(|error| panic!("invalid JSON for {args:?}: {error}"))
+    }
+
+    /// What a command answers once its server has read what `found` rests on.
+    ///
+    /// A cold pyright answers before it has read the workspace: the package
+    /// importing the one asked about, or a file just written. The question is
+    /// asked again while it reads, and the test fails with `what` and the last
+    /// answer if `found` never holds.
+    fn settled(&self, args: &[&str], found: impl Fn(&Value) -> bool, what: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let page = self.ask(args);
+            assert!(page.get("error").is_none(), "{what}: {page}");
+            if found(&page) {
+                self.daemon.assert_serving();
+                return page;
+            }
+            assert!(Instant::now() < deadline, "{what}: {page}");
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }
 
@@ -255,12 +275,13 @@ fn pyright_resolves_across_package_boundaries() {
     );
 
     // refs on `area`'s definition include the call site in app.
-    let mut session = McpSession::new(Some(&fixture_root()));
+    let session = Session::new(
+        "pyright_resolves_across_package_boundaries",
+        &fixture_root(),
+    );
     let (area_line, area_col) = find_identifier(&geometry, "area", 1);
-    settled(
-        &mut session,
-        "find_references",
-        json!({"file": geometry_rel, "line": area_line, "column": area_col}),
+    session.settled(
+        &["refs", &format!("{geometry_rel}:{area_line}:{area_col}")],
         |refs| {
             refs["items"]
                 .as_array()
@@ -343,10 +364,11 @@ fn pyright_resolves_across_package_boundaries() {
     // The parameter is still addressed: as the binding it is, under the name
     // it is written with.
     let (radius_line, radius_col) = find_identifier(&geometry, "radius", 1);
-    let radius = settled(
-        &mut session,
-        "find_references",
-        json!({"file": geometry_rel, "line": radius_line, "column": radius_col}),
+    let radius = session.settled(
+        &[
+            "refs",
+            &format!("{geometry_rel}:{radius_line}:{radius_col}"),
+        ],
         |refs| refs["count"] == 1,
         "`area` passes its parameter on once",
     );
@@ -385,10 +407,8 @@ fn pyright_resolves_across_package_boundaries() {
         rows.iter()
             .any(|(row, _)| row["name_path"] == path && row[field].as_u64() >= Some(1))
     };
-    let counted = settled(
-        &mut session,
-        "list_file_symbols",
-        json!({"file": geometry_rel, "depth": 2, "refs": true}),
+    let counted = session.settled(
+        &["symbols", geometry_rel, "--depth", "2", "--refs"],
         |page| {
             counted_once(page, "area", "prod_refs")
                 && counted_once(page, "Circle/perimeter", "refs")
@@ -405,10 +425,8 @@ fn pyright_resolves_across_package_boundaries() {
 
     // diagnostics on the importing file are clean: a broken venv or
     // wiped settings surface as phantom missing-import diagnostics.
-    let diagnostics = settled(
-        &mut session,
-        "get_diagnostics",
-        json!({"file": report_rel}),
+    let diagnostics = session.settled(
+        &["diagnostics", report_rel],
         |page| page.get("status").is_none(),
         "pyright confirms the importing file's diagnostics",
     );
@@ -537,9 +555,12 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
     let geometry = fixture_root().join("packages/core/src/fixture_core/geometry.py");
     let at = |ident: &str| {
         let (line, column) = find_identifier(&geometry, ident, 1);
-        json!({"file": "packages/core/src/fixture_core/geometry.py", "line": line, "column": column})
+        format!("packages/core/src/fixture_core/geometry.py:{line}:{column}")
     };
-    let mut session = McpSession::new(Some(&fixture_root()));
+    let session = Session::new(
+        "an_empty_reference_set_says_what_kind_of_empty_it_is",
+        &fixture_root(),
+    );
 
     let counted = |page: &Value| page["count"].as_u64().is_some_and(|n| n > 0);
 
@@ -554,10 +575,8 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
             })
         })
     };
-    let constructor = settled(
-        &mut session,
-        "find_references",
-        at("__init__"),
+    let constructor = session.settled(
+        &["refs", &at("__init__")],
         constructed,
         "the fixture builds a `Circle`",
     );
@@ -565,10 +584,8 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
         constructor["count"], 0,
         "the fixture never names the constructor: {constructor}"
     );
-    let callers = settled(
-        &mut session,
-        "find_callers",
-        at("__init__"),
+    let callers = session.settled(
+        &["callers", &at("__init__")],
         constructed,
         "the call of `Circle` runs the constructor",
     );
@@ -586,18 +603,14 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
         .collect();
     assert_eq!(named, [("describe", Some(7))], "{callers}");
 
-    settled(
-        &mut session,
-        "find_references",
-        at("area"),
+    session.settled(
+        &["refs", &at("area")],
         counted,
         "the fixture calls `area` across the package boundary",
     );
 
-    let class = settled(
-        &mut session,
-        "find_references",
-        at("Circle"),
+    let class = session.settled(
+        &["refs", &at("Circle")],
         counted,
         "the fixture builds a `Circle`",
     );
@@ -845,155 +858,6 @@ fn a_variable_pyright_answers_for_is_edited_as_its_whole_assignment() {
     assert_eq!(addressed["target_symbol"], "handle", "{addressed}");
 }
 
-/// A path search over a file changed since the index build lists each
-/// declaration once and loses none. A path the index holds once is placed
-/// where the grammar finds it now, so it merges with pyright's row of it. A
-/// property's two accessors share a path pyright answers once, so neither
-/// snapshot row is known to be the live one, and both stay, even where a
-/// snapshot line is now where another declaration of the path sits.
-#[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_path_search_over_a_changed_file_lists_each_declaration_once_and_loses_none() {
-    if !pyright_on_path() {
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    let svc = root.path().join("svc.py");
-    let source = "class Service:\n    def start(self):\n        return 1\n\n    @property\n    \
-                  def port(self):\n        return 1\n\n    @port.setter\n    def port(self, value):\n        \
-                  pass\n";
-    std::fs::write(&svc, source).unwrap();
-    let shadow_root = tempfile::tempdir().unwrap();
-    let nested = shadow_root.path().join("nested.py");
-    let comments = "# one\n# two\n# three\n";
-    let shadowed = "class C:\n    def n(self):\n        return 1\n\n    class n:\n        pass\n";
-    std::fs::write(&nested, format!("{comments}{shadowed}")).unwrap();
-    for dir in [root.path(), shadow_root.path()] {
-        std::fs::write(dir.join("pyrightconfig.json"), r#"{"include":["."]}"#).unwrap();
-    }
-    let run_in = |dir: &Path, args: &[&str]| -> Value {
-        let output = symora()
-            .args(args)
-            .args(["--format", "compact"])
-            .current_dir(dir)
-            .env("SYMORA_NO_DAEMON", "1")
-            .output()
-            .unwrap();
-        let result: Value = common::parse_response(&output.stdout).unwrap();
-        assert!(output.status.success(), "{args:?}: {result}");
-        result
-    };
-    let run = |args: &[&str]| run_in(root.path(), args);
-    run(&["search", "index", "build"]);
-    run_in(shadow_root.path(), &["search", "index", "build"]);
-    std::fs::write(&svc, format!("import os\n\n{source}")).unwrap();
-    std::fs::write(&nested, shadowed).unwrap();
-
-    let start = run(&["search", "symbols", "Service/start", "--body"]);
-    assert_eq!(start["count"], 1, "{start}");
-    assert_eq!(start["items"][0]["line"], 4, "{start}");
-    assert!(
-        start["items"][0]["body"]
-            .as_str()
-            .is_some_and(|body| body.contains("def start")),
-        "{start}"
-    );
-
-    let port = run(&["search", "symbols", "Service/port"]);
-    let lines: Vec<u64> = port["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|row| row["backend"] == "index")
-        .map(|row| row["line"].as_u64().unwrap())
-        .collect();
-    assert_eq!(lines, [6, 10], "{port}");
-    assert_eq!(port["count"], port["showing"], "{port}");
-
-    // The live row is what the merge is tested against.
-    let shadow = settled(
-        &mut McpSession::new(Some(shadow_root.path())),
-        "search_symbols",
-        json!({"query": "C/n"}),
-        |shadow| {
-            shadow["items"].as_array().is_some_and(|rows| {
-                rows.iter()
-                    .any(|row| row["backend"] != "index" && row["line"] == 5)
-            })
-        },
-        "pyright lists the class now at the method's old line",
-    );
-    let rows = shadow["items"].as_array().unwrap();
-    let lines: Vec<u64> = rows
-        .iter()
-        .filter(|row| row["backend"] == "index")
-        .map(|row| row["line"].as_u64().unwrap())
-        .collect();
-    assert_eq!(lines, [5, 8], "{shadow}");
-}
-
-/// Pyright never confirms workspace readiness, so a symbol search that only
-/// pyright answers rests on an answer it cannot vouch for, and the index it
-/// extracts Python into is what to build — whether there is no index yet or
-/// the last build left Python out.
-#[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_build_is_advised_where_pyright_answers_alone() {
-    if !pyright_on_path() {
-        return;
-    }
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("target.py"),
-        "def target():\n    return 1\n",
-    )
-    .unwrap();
-    std::fs::write(
-        root.path().join("pyrightconfig.json"),
-        r#"{"include":["."]}"#,
-    )
-    .unwrap();
-    let run = |args: &[&str]| -> Value {
-        let output = symora()
-            .args(args)
-            .args(["--format", "compact"])
-            .current_dir(root.path())
-            .env("SYMORA_NO_DAEMON", "1")
-            .output()
-            .unwrap();
-        let result: Value = common::parse_response(&output.stdout).unwrap();
-        assert!(output.status.success(), "{args:?}: {result}");
-        result
-    };
-    let search = ["search", "symbols", "target", "--lang", "python"];
-    let advised = |result: &Value| {
-        assert_eq!(result["indexing"], "unconfirmed", "{result}");
-        assert!(
-            result["next_commands"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|command| command == "symora search index build"),
-            "{result}"
-        );
-    };
-
-    let unbuilt = run(&search);
-    advised(&unbuilt);
-
-    run(&["search", "index", "build", "--lang", "rust"]);
-    let narrowed = run(&search);
-    advised(&narrowed);
-    assert!(
-        narrowed["hints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|hint| hint.as_str().is_some_and(|h| h.contains("left out python"))),
-        "{narrowed}"
-    );
-}
-
 #[test]
 #[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
 fn pyright_rename_applies_only_once_its_unconfirmed_edits_are_accepted() {
@@ -1068,29 +932,30 @@ fn a_caller_read_right_after_an_edit_answers_for_it() {
         ("lib.py", "def f(x: int) -> int:\n    return x\n"),
         ("app.py", "from lib import f\n\nf(1)\n"),
     ]);
-    let mut session = McpSession::new(Some(repo.path()));
-    let caller = json!({"file": "app.py"});
-    let before = settled(
-        &mut session,
-        "get_diagnostics",
-        caller.clone(),
+    let session = Session::new(
+        "a_caller_read_right_after_an_edit_answers_for_it",
+        repo.path(),
+    );
+    let caller = ["diagnostics", "app.py"];
+    let before = session.settled(
+        &caller,
         |page| page.get("status").is_none(),
         "pyright confirms the caller before the edit",
     );
     assert_eq!(errors(&before), 0, "{before}");
     for (parameter, broken) in [("str", 1), ("int", 0), ("bytes", 1)] {
-        let edited = session
-            .call(
-                "replace_symbol_body",
-                json!({
-                    "file": "lib.py",
-                    "symbol": "f",
-                    "body": format!("def f(x: {parameter}) -> int:\n    return 0\n"),
-                }),
-            )
-            .remove(0);
+        let body = format!("def f(x: {parameter}) -> int:\n    return 0\n");
+        let edited = session.ask(&[
+            "edit",
+            "replace-body",
+            "lib.py",
+            "--symbol",
+            "f",
+            "--body",
+            &body,
+        ]);
         assert!(edited.get("error").is_none(), "{edited}");
-        let page = session.call("get_diagnostics", caller.clone()).remove(0);
+        let page = session.ask(&caller);
         assert!(page.get("status").is_none(), "{parameter}: {page}");
         assert_eq!(errors(&page), broken, "{parameter}: {page}");
     }
@@ -1137,17 +1002,16 @@ fn an_editable_package_read_after_its_importer_reports_its_errors() {
         ),
     )
     .unwrap();
-    let mut session = McpSession::new(Some(repo.path()));
-    settled(
-        &mut session,
-        "get_diagnostics",
-        json!({"file": "app.py"}),
+    let session = Session::new(
+        "an_editable_package_read_after_its_importer_reports_its_errors",
+        repo.path(),
+    );
+    session.settled(
+        &["diagnostics", "app.py"],
         |page| page.get("status").is_none(),
         "pyright reads the module that imports the package",
     );
-    let page = session
-        .call("get_diagnostics", json!({"file": module}))
-        .remove(0);
+    let page = session.ask(&["diagnostics", module]);
     assert!(page.get("status").is_none(), "{page}");
     assert_eq!(errors(&page), 1, "{page}");
 }
@@ -1170,19 +1034,20 @@ fn rust_analyzer_diagnostics_answer_for_each_edit() {
         ),
         ("src/lib.rs", "pub fn f() -> u32 {\n    \"s\"\n}\n"),
     ]);
-    let mut session = McpSession::new(Some(repo.path()));
-    let arguments = json!({"file": "src/lib.rs"});
-    settled(
-        &mut session,
-        "get_diagnostics",
-        arguments.clone(),
+    let session = Session::new(
+        "rust_analyzer_diagnostics_answer_for_each_edit",
+        repo.path(),
+    );
+    let read = ["diagnostics", "src/lib.rs"];
+    session.settled(
+        &read,
         |page| page.get("status").is_none() && errors(page) == 1,
         "rust-analyzer reports the type error once its workspace is ready",
     );
     for (body, expected) in [("1", 0), ("2", 0), ("\"t\"", 1)] {
         let content = format!("pub fn f() -> u32 {{\n    {body}\n}}\n");
         std::fs::write(repo.path().join("src/lib.rs"), &content).unwrap();
-        let page = session.call("get_diagnostics", arguments.clone()).remove(0);
+        let page = session.ask(&read);
         assert!(page.get("status").is_none(), "{content}: {page}");
         assert_eq!(errors(&page), expected, "{content}: {page}");
     }
@@ -1190,9 +1055,7 @@ fn rust_analyzer_diagnostics_answer_for_each_edit() {
     let elsewhere = tempfile::tempdir().unwrap();
     let outside = elsewhere.path().join("outside.rs");
     std::fs::write(&outside, "pub fn g() -> u32 {\n    \"s\"\n}\n").unwrap();
-    let page = session
-        .call("get_diagnostics", json!({"file": outside}))
-        .remove(0);
+    let page = session.ask(&["diagnostics", outside.to_str().unwrap()]);
     assert_eq!(page["status"], "unconfirmed", "{page}");
 }
 
@@ -1219,30 +1082,29 @@ fn pyright_uses_through_a_supertype_are_named_where_they_are_counted() {
              return target.save()\n\n\ndef poke(base: Base) -> int:\n    return base.ping()\n",
         ),
     ]);
-    let mut session = McpSession::new(Some(repo.path()));
+    let session = Session::new(
+        "pyright_uses_through_a_supertype_are_named_where_they_are_counted",
+        repo.path(),
+    );
     for (line, above, supertype, caller) in [
         (14, 5, "`Saver/save` (store.py:5:9, a Protocol", "sync"),
         (17, 9, "`Base/ping` (store.py:9:9)", "poke"),
     ] {
-        settled(
-            &mut session,
-            "find_callers",
-            json!({"file": "store.py", "line": above}),
+        session.settled(
+            &["callers", &format!("store.py:{above}")],
             |page| page["items"][0]["name"] == caller,
             "pyright has read the file that uses the supertype",
         );
-        for tool in ["find_callers", "find_references"] {
-            let page = session
-                .call(tool, json!({"file": "store.py", "line": line}))
-                .remove(0);
-            assert_eq!(page["count"], 0, "{tool}: {page}");
+        for command in ["callers", "refs"] {
+            let page = session.ask(&[command, &format!("store.py:{line}")]);
+            assert_eq!(page["count"], 0, "{command}: {page}");
             assert!(
                 page["hints"]
                     .as_array()
                     .into_iter()
                     .flatten()
                     .any(|hint| hint.as_str().unwrap().contains(supertype)),
-                "{tool}: {page}"
+                "{command}: {page}"
             );
         }
     }
@@ -1270,12 +1132,12 @@ fn rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused
              pub fn sync(target: &dyn Saver) -> bool {\n    target.save()\n}\n",
         ),
     ]);
-    let mut session = McpSession::new(Some(repo.path()));
-    let at = json!({"file": "src/lib.rs", "line": 8});
-    let page = settled(
-        &mut session,
-        "find_references",
-        at.clone(),
+    let session = Session::new(
+        "rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused",
+        repo.path(),
+    );
+    let page = session.settled(
+        &["refs", "src/lib.rs:8"],
         |page| page.get("indexing").is_none(),
         "rust-analyzer confirms its workspace",
     );
@@ -1283,10 +1145,13 @@ fn rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused
     let named = |text: &Value| text.to_string().contains("`Saver/save` (src/lib.rs:2:8)");
     assert!(named(&page["hints"]), "{page}");
 
-    let mut arguments = at;
-    arguments["expect_no_references"] = json!(true);
-    arguments["dry_run"] = json!(true);
-    let refused = session.call("delete_symbol", arguments).remove(0);
+    let refused = session.ask(&[
+        "edit",
+        "delete",
+        "src/lib.rs:8",
+        "--expect-no-references",
+        "--dry-run",
+    ]);
     assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
     assert!(named(&refused["error"]["hint"]), "{refused}");
 }
@@ -1343,11 +1208,12 @@ fn an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar() {
         page
     };
 
-    let mut session = McpSession::new(Some(repo.path()));
-    let served = settled(
-        &mut session,
-        "list_file_symbols",
-        json!({"file": "src/lib.rs", "depth": 1}),
+    let session = Session::new(
+        "an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar",
+        repo.path(),
+    );
+    let served = session.settled(
+        &["symbols", "src/lib.rs", "--depth", "1"],
         |page| page["backend"] == "document",
         "rust-analyzer lists the file's symbols",
     );
@@ -1375,30 +1241,9 @@ fn an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar() {
     assert_eq!(impls(&listed), [7, 13], "{served}");
     assert_eq!(impls(&declared), impls(&listed), "{grammar}");
 
-    let selected = settled(
-        &mut session,
-        "search_symbols",
-        json!({"query": "Circle[impl]", "path": ["src/lib.rs"]}),
-        // A workspace lookup that runs out of time leaves the index's rows,
-        // the same two, to answer the path query alone; this waits for
-        // rust-analyzer's own.
-        |page| {
-            page["count"] == 2
-                && page["items"]
-                    .as_array()
-                    .is_some_and(|items| items.iter().all(|item| item["backend"] == "document"))
-        },
-        "a kind qualifier selects the impl blocks",
-    );
+    let selected = session.ask(&["symbols", "src/lib.rs", "--symbol", "Circle[impl]"]);
+    assert_eq!(selected["backend"], "document", "{selected}");
     let mut chosen = Vec::new();
     rows(&selected["items"], &mut chosen);
     assert_eq!(impls(&chosen), [7, 13], "{selected}");
-    assert!(
-        selected["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|item| item["backend"] == "document"),
-        "{selected}"
-    );
 }

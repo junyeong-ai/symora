@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::exclude::lsp_exclude_subtree_globs;
 
 pub(super) fn php_init_options(root: &Path) -> Value {
-    // Policy-derived dependency dirs (so intelephense and the index agree) ∪
+    // Policy-derived dependency dirs (so intelephense and symora's walk agree) ∪
     // Laravel runtime dirs that hold generated PHP — compiled Blade views,
     // framework cache — server-specific, not an ignore-policy concern.
     let mut exclude = lsp_exclude_subtree_globs(root);

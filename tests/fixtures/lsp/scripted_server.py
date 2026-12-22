@@ -4,7 +4,7 @@ import sys
 
 source = pathlib.Path(sys.argv[1])
 mode = sys.argv[2]
-concurrent = mode.startswith("concurrent-")
+concurrent = mode == "concurrent-rename"
 pending = None
 requested = False
 
@@ -88,14 +88,13 @@ while True:
     if method == "initialize":
         result = {"capabilities": {
             "textDocumentSync": 1,
-            "codeActionProvider": {"resolveProvider": True},
             "hoverProvider": True,
             "renameProvider": {"prepareProvider": True},
-            "workspaceSymbolProvider": mode in ("ranked-symbols", "computed-members"),
-            "documentSymbolProvider": mode in ("computed-members", *NAMES)
+            "workspaceSymbolProvider": mode == "ranked-symbols",
+            "documentSymbolProvider": mode in NAMES
         }}
     elif method == "initialized":
-        if mode in ("unrelated-hover", "busy-rename", "ranked-symbols", "computed-members",
+        if mode in ("unrelated-hover", "busy-rename", "ranked-symbols",
                     "dart-outline", "type-definitions"):
             server_status()
         elif mode in ("warning-rename", "error-rename"):
@@ -105,19 +104,6 @@ while True:
             "start": {"line": 1, "character": 5},
             "end": {"line": 1, "character": 8}
         }}
-    elif method == "textDocument/documentSymbol" and mode == "computed-members":
-        # A class holding a computed member, which no workspace search lists.
-        def span(start, end):
-            return {"start": {"line": start[0], "character": start[1]},
-                    "end": {"line": end[0], "character": end[1]}}
-        result = [{
-            "name": "C", "kind": 5, "range": span((1, 0), (5, 1)),
-            "selectionRange": span((1, 13), (1, 14)),
-            "children": [{
-                "name": "[key]", "kind": 6, "range": span((2, 2), (4, 3)),
-                "selectionRange": span((2, 2), (2, 7))
-            }]
-        }]
     elif method == "textDocument/documentSymbol" and mode == "dart-outline":
         # The Dart analyzer's outline: an extension type is a namespace, and
         # neither it nor the enum lists its primary constructor or the fields
@@ -190,10 +176,6 @@ while True:
             result = result[:declared]
     elif method == "textDocument/documentSymbol":
         result = []
-    elif method == "workspace/symbol" and mode == "computed-members":
-        result = [{"name": "C", "kind": 5, "location": {"uri": source.as_uri(), "range": {
-            "start": {"line": 1, "character": 13}, "end": {"line": 1, "character": 14}
-        }}}]
     elif method == "workspace/symbol" and mode == "ranked-symbols":
         # The test file's declaration first, as a server may list it.
         result = [{
@@ -229,35 +211,25 @@ while True:
                       "end": {"line": line, "character": column + 3}},
             "newText": message["params"]["newName"]
         } for line, column in [(1, 5), (2, 16)]]}}
-    elif method == "textDocument/codeAction":
+    elif method == "textDocument/rename" and mode in ("keep", "mutate"):
         if mode == "mutate":
             source.write_text("prefixabc()\n")
-        action = {"title": "Rename first token", "kind": "quickfix"}
-        if mode == "concurrent-resolve":
-            action["data"] = {"token": "abc"}
-        else:
-            action["edit"] = workspace_edit()
-        result = [action]
-    elif concurrent and method in ("textDocument/rename", "codeAction/resolve"):
+        result = workspace_edit()
+    elif concurrent and method == "textDocument/rename":
         if requested:
             edit = workspace_edit()
             edit["changes"][source.as_uri()][0]["range"]["end"]["character"] = 14
-            send(message["id"], edit if method == "textDocument/rename" else {
-                "title": "Rename first token", "edit": edit
-            })
+            send(message["id"], edit)
             continue
         requested = True
-        pending = (message["id"], method)
+        pending = message["id"]
         source.write_text("package main\nfunc prefixabc() {}\n")
         (source.parent / "ready").write_text("ready")
         continue
     elif method == "textDocument/didChange" and pending:
-        request_id, operation = pending
-        pending = None
         (source.parent / "changed").write_text("changed")
-        send(request_id, workspace_edit() if operation == "textDocument/rename" else {
-            "title": "Rename first token", "edit": workspace_edit()
-        })
+        send(pending, workspace_edit())
+        pending = None
     elif mode == "method-not-found" and method == "textDocument/implementation":
         # rust-analyzer's answer to a request it does not implement.
         send(message["id"], error={"code": -32601, "message": "unknown request"})

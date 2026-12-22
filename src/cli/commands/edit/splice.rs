@@ -125,7 +125,7 @@ impl FileDocument {
         let preview = if dry_run {
             Some(splice.unified_hunk(&self.lines))
         } else {
-            write_file(&self.file, &new_content, Some(&self.content))?;
+            write_file(&self.file, &new_content, &self.content)?;
             None
         };
 

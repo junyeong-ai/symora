@@ -268,8 +268,7 @@ pub(crate) mod test_support {
 
     use crate::error::LspError;
     use crate::models::lsp::{
-        ApplyActionResult, CodeAction, FindSymbolsOptions, HoverInfo, Indexed, PrepareRenameResult,
-        RenameResult,
+        FindSymbolsOptions, HoverInfo, Indexed, PrepareRenameResult, RenameResult,
     };
     use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 
@@ -442,19 +441,12 @@ pub(crate) mod test_support {
         ) -> Result<Indexed<Option<RenameResult>>, LspError> {
             unreachable!()
         }
-        async fn code_actions(
+        async fn quick_fixes(
             &self,
             _file: &Path,
             _line: u32,
             _column: u32,
-        ) -> Result<Vec<CodeAction>, LspError> {
-            unreachable!()
-        }
-        async fn apply_code_action(
-            &self,
-            _file: &Path,
-            _action: &CodeAction,
-        ) -> Result<ApplyActionResult, LspError> {
+        ) -> Result<Vec<String>, LspError> {
             unreachable!()
         }
     }

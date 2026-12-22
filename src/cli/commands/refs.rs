@@ -9,7 +9,7 @@ use crate::cli::response::disclosure::{Cap, with_cap};
 use crate::cli::response::{LocationOutput, RefsOutput, Section, TargetOutput};
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::symbol_discovery::is_single_file_concentration;
-use crate::cli::utils::{read_line_at, read_lines_around, shell_arg};
+use crate::cli::utils::{read_line_at, read_lines_around, shell_arg, text_search};
 use crate::models::lsp::FindSymbolsOptions;
 
 use super::common::{anchor_of, lsp_error_at};
@@ -170,7 +170,7 @@ fn refs_next_commands(
     if total == 0
         && let Some(name) = declared
     {
-        commands.push(format!("symora search content -- {}", shell_arg(name)));
+        commands.push(text_search(name));
     }
     if total > limit && unique_files > 1 {
         commands.push(format!("symora impact -- {anchor}"));
@@ -202,7 +202,7 @@ mod tests {
     fn no_usages_steers_to_a_text_search_for_the_name() {
         assert_eq!(
             refs_next_commands(&[], 0, 20, "src/main.rs:10:5", Some("main")),
-            vec!["symora search content -- 'main'"]
+            vec!["rg -nwF -- 'main'"]
         );
     }
 

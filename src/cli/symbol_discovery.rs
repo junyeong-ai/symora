@@ -19,12 +19,6 @@ use crate::services::test_scope::TestScope;
 /// is disclosed as a lower bound rather than a complete enumeration.
 pub const SYMBOL_CANDIDATE_LIMIT: usize = 1000;
 
-/// How many rows to ask the index for so the ranking, not the index's own
-/// order, decides which ones the caller sees.
-pub fn candidate_budget(limit: usize) -> usize {
-    limit.max(SYMBOL_CANDIDATE_LIMIT)
-}
-
 /// What ranking reads from a match, over the row types the surfaces carry.
 #[derive(Clone, Copy)]
 pub struct RankedSymbol<'a> {

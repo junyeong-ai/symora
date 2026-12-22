@@ -3,7 +3,6 @@ use clap::Args;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::cli::commands::edit::refresh_store_files;
 use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
@@ -119,7 +118,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                     if !args.preview.dry_run {
                         let changed_files: Vec<_> =
                             applied_changes.iter().map(|c| c.file.clone()).collect();
-                        refresh_store_files(app, &changed_files).await;
+                        app.lsp.note_files_edited(&changed_files).await;
                     }
 
                     let changes: Vec<FileChangeOutput> = applied_changes

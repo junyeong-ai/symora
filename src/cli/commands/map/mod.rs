@@ -11,9 +11,11 @@ use crate::cli::response::disclosure::{Cap, as_paths, relative_paths, with_cap};
 use crate::cli::response::{Section, SymbolOutput};
 use crate::cli::utils::shell_arg;
 use crate::constants::defaults;
+use crate::infra::ast::pattern::matches_of;
 use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Language, Symbol};
+use crate::services::source_scan::scan;
 
 mod modfile;
 mod tests_of;
@@ -167,13 +169,9 @@ async fn execute_summary(app: &App, limit: usize) -> Result<()> {
     let mut scan = scan_project_files(app);
     let mut declared = workspace::read(&scan.records, app.root());
     scan.unread_paths.append(&mut declared.unread);
-    match go_commands(app, std::mem::take(&mut declared.go_mains)).await {
-        Ok((commands, mut unread)) => {
-            declared.entrypoints.extend(commands);
-            scan.unread_paths.append(&mut unread);
-        }
-        Err(hint) => declared.hints.push(hint),
-    }
+    let (commands, unread) = go_commands(app, std::mem::take(&mut declared.go_mains)).await;
+    declared.entrypoints.extend(commands);
+    scan.unread_paths.extend(unread);
     declared
         .entrypoints
         .sort_by(|a, b| a.file.cmp(&b.file).then(a.kind.cmp(&b.kind)));
@@ -353,31 +351,33 @@ const GO_MAIN_PACKAGE: &str =
 
 /// The `main.go` files among `candidates` that declare package `main`, and
 /// those the reading could not open.
-async fn go_commands(
-    app: &App,
-    candidates: Vec<PathBuf>,
-) -> Result<(Vec<EntryPointOutput>, Vec<PathBuf>), String> {
-    if candidates.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
-    let scope = FileFilter::for_paths(app.root(), candidates);
-    let answer = app
-        .ast
-        .query(GO_MAIN_PACKAGE, Language::Go, &scope)
-        .await
-        .map_err(|e| format!("Go commands were not read: {e}"))?;
-    let files: std::collections::BTreeSet<String> = answer
-        .matches
-        .iter()
-        .filter_map(|found| {
-            let file = found.file.strip_prefix(app.root()).unwrap_or(&found.file);
+async fn go_commands(app: &App, candidates: Vec<PathBuf>) -> (Vec<EntryPointOutput>, Vec<PathBuf>) {
+    let read = scan(
+        candidates,
+        app.config().search.max_file_size_bytes(),
+        None,
+        |commands: &mut Vec<PathBuf>, file, content| {
+            let found = matches_of(GO_MAIN_PACKAGE, content, Language::Go);
+            if !found.expect("a query of the Go grammar").is_empty() {
+                commands.push(file.to_path_buf());
+            }
+        },
+    )
+    .await;
+    let mut files: Vec<String> = read
+        .gathered
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let file = file.strip_prefix(app.root()).unwrap_or(&file);
             file.to_str().map(str::to_string)
         })
         .collect();
-    Ok((
+    files.sort();
+    (
         files.into_iter().map(EntryPointOutput::go_main).collect(),
-        answer.unread_paths,
-    ))
+        read.unread,
+    )
 }
 
 fn scan_project_files(app: &App) -> ProjectScan {

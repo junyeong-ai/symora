@@ -328,15 +328,13 @@ impl Language {
         ]
     }
 
-    /// Whether an unscoped search covers this language — the fan-out it pays
-    /// for, the files it ranks and scans. Documentation
-    /// and data formats are covered only when named: a symbol query has
-    /// nothing to ask one, and listing it as a language the answer could not
-    /// cover is noise rather than a gap. Narrowing this narrows every one of
-    /// those at once.
+    /// Whether an unscoped search covers this language: the files it scans and
+    /// the servers it asks. Documentation and data formats are covered only
+    /// when named: a symbol query has nothing to ask one, and listing it as a
+    /// language the answer could not cover is noise rather than a gap.
     ///
     /// The match is exhaustive so a new language cannot join the default
-    /// fan-out by omission.
+    /// scope by omission.
     pub fn is_code(self) -> bool {
         match self {
             Self::Markdown | Self::Mdx | Self::Yaml | Self::Toml | Self::Json => false,
@@ -483,9 +481,9 @@ mod tests {
 
     #[test]
     fn lsp_id_round_trips_through_parse() {
-        // The store persists languages as `lsp_id()` and the daemon wire
-        // carries that same value, so every language must parse back to
-        // itself — otherwise a daemon-mode `--lang` filter silently breaks.
+        // The daemon wire carries a language as `lsp_id()`, so every language
+        // must parse back to itself — otherwise a daemon-mode `--lang` filter
+        // silently breaks.
         for language in Language::all() {
             assert_eq!(
                 Language::parse_or_default(language.lsp_id()),

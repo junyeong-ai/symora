@@ -1,119 +1,35 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::cli::output::OutputSink;
 use crate::cli::{OutputContext, OutputOptions};
 use crate::config::LspRuntimeConfig;
 use crate::infra::lsp::watch::FileWatch;
 use crate::models::config::SymoraConfig;
-use crate::services::ast_query::{AstQueryService, DefaultAstQueryService};
 use crate::services::config::{ConfigService, DefaultConfigService};
 #[cfg(unix)]
 use crate::services::daemon_lsp::DaemonLspService;
-#[cfg(unix)]
-use crate::services::daemon_store::DaemonStoreService;
 use crate::services::lsp::{DefaultLspService, DeterministicLspService, LspService};
-use crate::services::store::{DefaultStoreService, StoreConfig, StoreService};
 
 pub struct App {
     root: PathBuf,
     pub(crate) output: OutputContext,
     pub(crate) lsp: Arc<dyn LspService + Send + Sync>,
-    pub(crate) ast: Arc<dyn AstQueryService>,
-    pub(crate) store: Arc<dyn StoreService>,
     pub(crate) config_service: Arc<dyn ConfigService>,
     pub(crate) config: SymoraConfig,
     test_scope: crate::services::TestScope,
-    /// What `lsp`, `ast` and `store` were built from.
-    runtime: Arc<LspRuntimeConfig>,
-    /// How they were reached, whether a daemon can serve already decided.
-    wiring: Wiring,
 }
 
-/// The store's slice of the resolved configuration. The size ceiling is one
-/// user-facing knob (`search.max_file_size_mb`) and every reader takes it from
-/// the same place, so a file is never outside one surface's domain and inside
-/// another's.
-pub fn store_config(runtime: &LspRuntimeConfig) -> StoreConfig {
-    StoreConfig {
-        max_file_size_bytes: runtime.max_file_size_bytes,
-        ..StoreConfig::default()
-    }
-}
-
-/// How a run reaches the services it answers from.
+/// How a run reaches the language servers it answers from.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Wiring {
-    /// Forward to a `symora daemon` rather than opening servers and the store
-    /// in this process.
+    /// Forward to a `symora daemon` rather than starting servers in this
+    /// process.
     pub use_daemon: bool,
-    /// Never consult a language server: answer from the index, the
-    /// compiled-in grammars and file scans. The tier is then an input rather
-    /// than an outcome, which is what makes two machines
-    /// with different servers installed agree on the same tree.
+    /// Never consult a language server: answer from the compiled-in grammars
+    /// and file scans. The tier is then an input rather than an outcome,
+    /// which is what makes two machines with different servers installed agree
+    /// on the same tree.
     pub deterministic: bool,
-    /// Whether language servers started in this process follow the disk: on
-    /// for a process that answers until stopped (`mcp serve`), off for one
-    /// command.
-    pub file_watch: FileWatch,
-}
-
-struct Services {
-    lsp: Arc<dyn LspService + Send + Sync>,
-    ast: Arc<dyn AstQueryService>,
-    store: Arc<dyn StoreService>,
-}
-
-impl Services {
-    fn build(root: &Path, runtime: &Arc<LspRuntimeConfig>, wiring: Wiring) -> anyhow::Result<Self> {
-        let Wiring {
-            use_daemon,
-            deterministic,
-            file_watch,
-        } = wiring;
-
-        let ast = Arc::new(DefaultAstQueryService::new(runtime.max_file_size_bytes));
-
-        #[cfg(unix)]
-        let lsp: Arc<dyn LspService + Send + Sync> = if use_daemon {
-            Arc::new(DaemonLspService::new(root)?)
-        } else {
-            Arc::new(DefaultLspService::new(
-                root,
-                Arc::clone(runtime),
-                file_watch,
-            ))
-        };
-
-        #[cfg(not(unix))]
-        let lsp: Arc<dyn LspService + Send + Sync> = {
-            let _ = use_daemon;
-            Arc::new(DefaultLspService::new(
-                root,
-                Arc::clone(runtime),
-                file_watch,
-            ))
-        };
-
-        let lsp = if deterministic {
-            Arc::new(DeterministicLspService::new(lsp)) as Arc<dyn LspService + Send + Sync>
-        } else {
-            lsp
-        };
-
-        #[cfg(unix)]
-        let store: Arc<dyn StoreService> = if use_daemon {
-            Arc::new(DaemonStoreService::new(root)?)
-        } else {
-            Arc::new(DefaultStoreService::new(root, store_config(runtime)))
-        };
-
-        #[cfg(not(unix))]
-        let store: Arc<dyn StoreService> =
-            Arc::new(DefaultStoreService::new(root, store_config(runtime)));
-
-        Ok(Self { lsp, ast, store })
-    }
 }
 
 /// The configuration a run answers under, and why any of it was not applied:
@@ -140,7 +56,7 @@ impl App {
     /// the current directory; rooting elsewhere lets a caller drive a
     /// specific tree without mutating process-global cwd.
     pub(crate) async fn new_at(
-        root: std::path::PathBuf,
+        root: PathBuf,
         output_options: OutputOptions,
         wiring: Wiring,
     ) -> anyhow::Result<Self> {
@@ -150,96 +66,47 @@ impl App {
         let (config, config_errors) = read_config(config_service.as_ref()).await;
 
         #[cfg(unix)]
-        let wiring = Wiring {
-            use_daemon: wiring.use_daemon
-                && crate::daemon::DaemonClient::new(&root)?.can_start_daemon(),
-            ..wiring
-        };
+        let use_daemon =
+            wiring.use_daemon && crate::daemon::DaemonClient::new(&root)?.can_start_daemon();
+        #[cfg(not(unix))]
+        let use_daemon = false;
 
-        let runtime = Arc::new(LspRuntimeConfig::from(&config));
-        let services = Services::build(&root, &runtime, wiring)?;
+        let in_process = || {
+            Arc::new(DefaultLspService::new(
+                &root,
+                Arc::new(LspRuntimeConfig::from(&config)),
+                FileWatch::Off,
+            )) as Arc<dyn LspService + Send + Sync>
+        };
+        #[cfg(unix)]
+        let lsp = match use_daemon {
+            true => Arc::new(DaemonLspService::new(&root)?) as Arc<dyn LspService + Send + Sync>,
+            false => in_process(),
+        };
+        #[cfg(not(unix))]
+        let lsp = in_process();
+        let lsp = match wiring.deterministic {
+            true => Arc::new(DeterministicLspService::new(lsp)),
+            false => lsp,
+        };
 
         tracing::info!(
             "Symora initialized (daemon: {})",
-            if wiring.use_daemon {
-                "enabled"
-            } else {
-                "disabled"
-            }
+            if use_daemon { "enabled" } else { "disabled" }
         );
 
-        let output = OutputContext::new(root.clone(), output_options);
-        Ok(Self::assemble(
-            root,
-            output,
-            config_service,
-            (config, config_errors),
-            runtime,
-            services,
-            wiring,
-        ))
-    }
-
-    /// The app a command starting now runs in, for a process that serves many
-    /// (`mcp serve`): the configuration as it reads now, over this app's
-    /// services wherever they were built from settings that still read the
-    /// same, so editing an output or search setting keeps the servers warm.
-    pub(crate) async fn reloaded(&self) -> anyhow::Result<Self> {
-        let (config, config_errors) = read_config(self.config_service.as_ref()).await;
-        let runtime = LspRuntimeConfig::from(&config);
-        let (runtime, services) = if runtime == *self.runtime {
-            let services = Services {
-                lsp: Arc::clone(&self.lsp),
-                ast: Arc::clone(&self.ast),
-                store: Arc::clone(&self.store),
-            };
-            (Arc::clone(&self.runtime), services)
-        } else {
-            let runtime = Arc::new(runtime);
-            let services = Services::build(&self.root, &runtime, self.wiring)?;
-            (runtime, services)
-        };
-        Ok(Self::assemble(
-            self.root.clone(),
-            self.output.clone(),
-            Arc::clone(&self.config_service),
-            (config, config_errors),
-            runtime,
-            services,
-            self.wiring,
-        ))
-    }
-
-    fn assemble(
-        root: PathBuf,
-        output: OutputContext,
-        config_service: Arc<dyn ConfigService>,
-        (config, config_errors): (SymoraConfig, Vec<String>),
-        runtime: Arc<LspRuntimeConfig>,
-        Services { lsp, ast, store }: Services,
-        wiring: Wiring,
-    ) -> Self {
-        let output = output
+        let output = OutputContext::new(root.clone(), output_options)
             .with_max_response_chars(config.output.max_response_chars)
             .with_config_errors(config_errors);
         let test_scope = crate::services::TestScope::from_config(&config.test).with_root(&root);
-        Self {
+        Ok(Self {
             root,
             output,
             lsp,
-            ast,
-            store,
             config_service,
             config,
             test_scope,
-            runtime,
-            wiring,
-        }
-    }
-
-    /// Whether `other` answers through this app's services.
-    pub(crate) fn shares_services_with(&self, other: &App) -> bool {
-        Arc::ptr_eq(&self.runtime, &other.runtime)
+        })
     }
 
     pub fn root(&self) -> &Path {
@@ -271,35 +138,6 @@ impl App {
     /// binary crate's `main` once the command has answered.
     pub async fn shutdown(&self) {
         self.lsp.shutdown().await;
-    }
-
-    /// For a one-shot command about to exit: give up the work its search's
-    /// build left — the build the budget cut off, or the upkeep after one
-    /// that published — rather than wait past that budget for it.
-    pub fn abandon_unfinished_work(&self) {
-        self.store.abandon_unfinished_work();
-    }
-
-    /// Return a clone of `self` with the output sink replaced.
-    ///
-    /// Used by the MCP adapter to capture command output into a buffer
-    /// instead of stdout, without spawning a subprocess.
-    pub fn with_output_sink(&self, sink: Arc<dyn OutputSink>, options: OutputOptions) -> Self {
-        let output = OutputContext::with_sink(self.root.clone(), options, sink)
-            .with_max_response_chars(self.config.output.max_response_chars)
-            .with_config_errors(self.output.config_errors_snapshot());
-        Self {
-            root: self.root.clone(),
-            output,
-            lsp: Arc::clone(&self.lsp),
-            ast: Arc::clone(&self.ast),
-            store: Arc::clone(&self.store),
-            config_service: Arc::clone(&self.config_service),
-            config: self.config.clone(),
-            test_scope: self.test_scope.clone(),
-            runtime: Arc::clone(&self.runtime),
-            wiring: self.wiring,
-        }
     }
 }
 
@@ -336,7 +174,6 @@ mod tests {
                 Wiring {
                     use_daemon,
                     deterministic: true,
-                    ..Wiring::default()
                 },
             )
             .await

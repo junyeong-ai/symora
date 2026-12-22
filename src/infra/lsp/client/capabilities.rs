@@ -118,21 +118,9 @@ pub(super) fn client_capabilities(language: Language, file_watching: bool) -> Cl
         })),
         code_action: Some(serde_json::json!({
             "dynamicRegistration": false,
-            "isPreferredSupport": true,
-            "disabledSupport": true,
-            "dataSupport": true,
-            "resolveSupport": {
-                "properties": ["edit"]
-            },
             "codeActionLiteralSupport": {
-                "codeActionKind": {
-                    "valueSet": [
-                        "", "quickfix", "refactor", "refactor.extract", "refactor.inline",
-                        "refactor.rewrite", "source", "source.organizeImports", "source.fixAll"
-                    ]
-                }
-            },
-            "honorsChangeAnnotations": true
+                "codeActionKind": { "valueSet": ["", "quickfix"] }
+            }
         })),
         code_lens: Some(serde_json::json!({
             "dynamicRegistration": false

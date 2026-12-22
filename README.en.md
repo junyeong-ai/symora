@@ -36,17 +36,17 @@ symora search symbols AuthService
 
 ## What can you ask?
 
-| Question | CLI | MCP tool |
-| --- | --- | --- |
-| Where is this name declared? | `symora search symbols <name>` | `search_symbols` |
-| What is in this file? | `symora symbols <file>` | `list_file_symbols` |
-| What does this symbol do, and what does it touch? | `symora context <loc> --all` | `get_context` |
-| Who references it? | `symora refs <loc>` | `find_references` |
-| Who calls it? | `symora callers <loc>` | `find_callers` |
-| What does a change to it reach? | `symora impact <loc>` | `get_impact` |
-| What does my current diff reach? | `symora diff-impact` | `get_diff_impact` |
-| How do I replace one declaration? | `symora edit replace-body <file> --symbol <path>` | `replace_symbol_body` |
-| How do I rename it everywhere? | `symora rename <loc> <new-name>` | `rename_symbol` |
+| Question | Command |
+| --- | --- |
+| Where is this name declared? | `symora search symbols <name>` |
+| What is in this file? | `symora symbols <file>` |
+| What does this symbol do, and what does it touch? | `symora context <loc> --all` |
+| Who references it? | `symora refs <loc>` |
+| Who calls it? | `symora callers <loc>` |
+| What does a change to it reach? | `symora impact <loc>` |
+| What does my current diff reach? | `symora diff-impact` |
+| How do I replace one declaration? | `symora edit replace-body <file> --symbol <path>` |
+| How do I rename it everywhere? | `symora rename <loc> <new-name>` |
 
 `<loc>` is `file:line[:column]`, with lines and columns counted from 1.
 
@@ -55,19 +55,19 @@ symora search symbols AuthService
 
 | Group | Commands |
 | --- | --- |
-| Find | `search symbols` `search content` `search ast` `search index` |
+| Find | `search symbols` |
 | Overview | `map summary` `map file` `symbols` |
 | Navigate | `def` `typedef` `implementations` `hover` `refs` `callers` `callees` |
 | Analyse | `context` `impact` `diff-impact` `diagnostics` |
-| Edit | `edit` (`replace-body` `insert-before` `insert-after` `delete` `pattern`) `rename` `actions` |
-| Manage | `doctor` `daemon` `config` `setup` `mcp` `self` |
+| Edit | `edit` (`replace-body` `insert-before` `insert-after` `delete` `pattern`) `rename` |
+| Manage | `doctor` `daemon` `config` `setup` `self` |
 
 `symora <command> --help` lists a command's options. Every command takes these:
 
 | Option | Effect |
 | --- | --- |
 | `--format pretty\|compact` | Indented or single-line JSON. Defaults to `pretty` on a terminal, `compact` in a pipe |
-| `--deterministic` | Answer from the index, built-in grammars and file scans, without asking a language server |
+| `--deterministic` | Answer from the files and the built-in grammars, without asking a language server |
 | `--check-version <req>` | Refuse to run unless the binary satisfies the SemVer requirement |
 | `-q` · `-v` | Print errors only · log debug detail to stderr |
 
@@ -100,7 +100,7 @@ symora search symbols processOrder
   "items": [
     { "name": "processOrder", "name_path": "CheckoutService/processOrder", "kind": "method",
       "file": "src/services/checkout.ts", "line": 12, "column": 9,
-      "container": "CheckoutService", "backend": "index", "score": 1.0 }
+      "container": "CheckoutService", "backend": "ast", "score": 1.0 }
   ]
 }
 ```
@@ -158,23 +158,20 @@ symora edit replace-body src/services/checkout.ts --symbol CheckoutService/proce
 
 ```mermaid
 flowchart LR
-    A["CLI"] --> C
-    B["MCP server"] --> C["Shared command layer"]
-    C --> D["daemon<br/>keeps servers warm"]
-    C -. "SYMORA_NO_DAEMON=1" .-> E
-    D --> E{{"Engines"}}
-    E --> L["<b>language server</b><br/>definitions · references<br/>calls · renames"]
-    E --> I["<b>SQLite index</b><br/>name · content search"]
-    E --> T["<b>tree-sitter</b><br/>declarations · syntax patterns"]
+    A["symora command"] --> T["<b>tree-sitter</b><br/>name search · declarations<br/>syntax patterns"]
+    A --> D["daemon<br/>keeps servers warm"]
+    A -. "SYMORA_NO_DAEMON=1" .-> L
+    D --> L["<b>language server</b><br/>definitions · references<br/>calls · renames"]
+    T --> F[("the files,<br/>as they are now")]
+    L --> F
 ```
 
 | Engine | Main commands | Language server |
 | --- | --- | --- |
 | language server | `refs` `callers` `callees` `context` `impact` `diff-impact` `rename` `def` `hover` `diagnostics` | Required |
-| SQLite index | `search symbols` `search content` | Not required |
-| tree-sitter | `search ast` `map` `edit` | Not required |
+| tree-sitter | `search symbols` `symbols` `map` `edit` | Not required |
 
-- **The CLI and MCP give the same answer.** Both run one command layer.
+- **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast. Where no daemon can run, commands do the work themselves.
 - **Declarations need no server.** When a server does not answer, `symbols` and `map file` read the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`).
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
@@ -200,7 +197,6 @@ Every list has `count` (found), `showing` (printed) and `items`. A limit on the 
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer carries this | Retrying does not clear it. Do not read a zero as "none" |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
-| `stale` | Some results come from files changed since the index was built | `symora search index build` |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
 > [!IMPORTANT]
@@ -211,8 +207,6 @@ A failure exits non-zero and prints this to stdout. `hint` is there only when yo
 ```json
 { "error": { "code": "not_found", "message": "File not found: nope.ts", "hint": "…" } }
 ```
-
-The tool descriptions and output schemas in `symora mcp tools` explain the other fields, and hold for the CLI too.
 
 <details>
 <summary><b>Naming a position or a symbol</b></summary>
@@ -251,46 +245,27 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | A rename may be missing places | `rename` refuses to apply. If the answer is `unconfirmed`, review the preview and pass `--accept-unconfirmed` |
 | You want to check the result | `--with-diagnostics` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
-One file is replaced atomically. `rename` and `actions apply` can touch several, and those are not one transaction: if a write fails partway, the error names the files already changed.
+One file is replaced atomically. `rename` can touch several, and that is not one transaction: if a write fails partway, the error names the files already changed.
 
 ---
 
 ## Connecting an agent
 
-| Through | Set up | Suits |
-| --- | --- | --- |
-| **Skill** | `symora setup skill` | Claude Code with a shell. The install script sets it up by default |
-| **MCP** | `symora setup mcp` | Detects and connects Claude Code (the project's `.mcp.json`) and Codex (`~/.codex/config.toml`) |
-
-Instructions for the agent ship inside the binary either way, so they always match its version.
-
 ```bash
-symora setup mcp --dry-run               # show the changes only
-symora setup mcp --uninstall             # disconnect
-symora mcp serve                         # run over stdio yourself
-symora mcp serve --profile read-only     # hide the writing tools and refuse calls to them
-symora mcp serve --transport http        # 127.0.0.1:7700
-symora mcp tools                         # tools and their schemas
+symora setup skill
 ```
 
-> [!WARNING]
-> The HTTP transport has no authentication, so it listens on loopback only. Put an authenticated proxy in front for remote use.
+This installs the Claude Code skill, as the install script already does. The skill ships inside the binary, so it always matches its version. Any other agent with a shell runs the same commands: give it [`SKILL.md`](.claude/skills/symora/SKILL.md) as instructions.
 
 ---
 
-## Search index
+## What a search reads
 
-The symbol and content index lives in the project's `.symora/store.db`. The `.symora/.gitignore` Symora writes keeps it out of commits.
+`search symbols` follows `.gitignore`, and `.symora/ignore` leaves out more. Hidden files are skipped unless you name the path, as in `search symbols render --path .storybook`.
 
-| When | What happens |
-| --- | --- |
-| The first `search symbols` in a git work tree | Builds the index, then answers |
-| A search with `--path` | Reads current declarations without building the whole index |
-| Outside a git work tree | Nothing is built unasked. Run `symora search index build` |
-| A file changes | A hint says so. `symora search index build` updates only what changed |
-| A project too large to finish in time | The next search continues the build; `symora search index build` runs it to the end |
+A language with a built-in grammar is read by it. In any other language, the language server lists the files that spell the name, and if it is not installed, `coverage_gaps` says so.
 
-Searches follow `.gitignore`, and `.symora/ignore` leaves out more. Hidden files are skipped unless you name the path, as in `search content 'text' --path .claude`. Content search reads code only, so name the format for documents and configuration files, as in `--lang markdown`.
+To search text that is not a declaration's name, use `rg`.
 
 ---
 
@@ -342,9 +317,7 @@ symora setup                        # install the skill and language servers, as
 symora setup deps --group core      # Rust · TypeScript · Python · Go servers
 symora self update                  # replace the binary with the latest release
 
-# Remove it: disconnect MCP first
-symora setup mcp --uninstall
-symora self uninstall
+symora self uninstall               # remove it
 ```
 
 <details>
@@ -374,12 +347,12 @@ Every download is checked against its SHA-256. With `gh` installed, `symora self
 
 | Symptom | Fix |
 | --- | --- |
-| A search finds 0 | Read the response's `hints` and `coverage_gaps` first. If no index was built, run `symora search index build` |
+| A search finds 0 | Read the response's `hints` and `coverage_gaps` first |
 | `server_not_installed` | Install it with the command `symora doctor <language>` prints |
 | `doctor` says `installed: true`, `serves: false` | The executable is there but does not work, often a version manager's shim. Run it directly to see why |
 | `conflict` | The file changed or another operation is running. Read it again and retry |
 | `precondition_failed` | A condition you asked for does not hold. Follow the `hint`; retrying alone does not help |
-| `unsupported` | The server has no such feature. Use `search symbols`, `search ast` or `search content` |
+| `unsupported` | The server has no such feature. Use `search symbols` or `rg` |
 | `timeout` | Narrow the request or raise `lsp.timeout_secs` |
 | The daemon does not start | `symora daemon status` says why. Commands work without it |
 | Anything else | `symora -v <command>` prints logs |

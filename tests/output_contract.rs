@@ -24,11 +24,10 @@ use symora::cli::commands::diff_impact::{
 use symora::cli::errors::{ErrorCode, OutputError};
 use symora::cli::response::disclosure::{Cap, with_cap};
 use symora::cli::response::{
-    ActionOutput, AffectedFileOutput, ApplyActionOutput, CallHierarchyOutput, CoverageGap,
-    DefinitionOutput, DiagnosticOutput, EditOutput, FileChangeOutput, HoverOutput, ImpactOutput,
-    LineRange, LocationOutput, NARROW_THE_QUERY, PositionOutput, RefOutput, Section,
-    ServerStatusOutput, SymbolOutput, TargetOutput, TestCoverageOutput, TestOutput, TypeInfoOutput,
-    fit_to_char_budget,
+    AffectedFileOutput, CallHierarchyOutput, CoverageGap, DefinitionOutput, DiagnosticOutput,
+    EditOutput, FileChangeOutput, HoverOutput, ImpactOutput, LineRange, LocationOutput,
+    NARROW_THE_QUERY, PositionOutput, RefOutput, Section, ServerStatusOutput, SymbolOutput,
+    TargetOutput, TestCoverageOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
 };
 use symora::models::diagnostic::DiagnosticsStatus;
 use symora::models::lsp::{CallHierarchyItem, IndexingDegradation};
@@ -229,7 +228,6 @@ fn output_error_all_codes_serialize_in_snake_case() {
         ErrorCode::ServerNotInstalled,
         ErrorCode::Cancelled,
         ErrorCode::ParseError,
-        ErrorCode::StoreNotInitialized,
         ErrorCode::Conflict,
         ErrorCode::PreconditionFailed,
         ErrorCode::FileTooLarge,
@@ -272,13 +270,13 @@ fn location_output_includes_snippet_when_present() {
 
 #[test]
 fn section_discloses_coverage_gaps() {
-    // A search for an explicitly requested but unindexed --lang discloses a
-    // machine-branchable gap, so an empty result reads "not indexed here, try
-    // ast/content" rather than "no such symbol". Omitted when there are none.
+    // A search for a language it could not cover discloses a machine-branchable
+    // gap, so an empty result reads "not searched here" rather than "no such
+    // symbol". Omitted when there are none.
     let section: Section<LocationOutput> =
         Section::new(vec![]).with_coverage_gaps(vec![CoverageGap {
-            language: "lua".to_string(),
-            reason: "not_indexed".to_string(),
+            language: "css".to_string(),
+            reason: "server_not_installed".to_string(),
             message: None,
         }]);
     assert_json_snapshot!(section, @r#"
@@ -287,8 +285,8 @@ fn section_discloses_coverage_gaps() {
       "showing": 0,
       "coverage_gaps": [
         {
-          "language": "lua",
-          "reason": "not_indexed"
+          "language": "css",
+          "reason": "server_not_installed"
         }
       ],
       "items": []
@@ -951,34 +949,6 @@ fn file_change_output() {
     let out = FileChangeOutput {
         file: "src/api.rs".to_string(),
         edit_count: 4,
-    };
-    assert_json_snapshot!(out);
-}
-
-#[test]
-fn action_output_with_diagnostics() {
-    let out = ActionOutput {
-        title: "Import Foo".to_string(),
-        kind: "quickfix".to_string(),
-        is_preferred: true,
-        diagnostics: vec!["E0432".to_string()],
-    };
-    assert_json_snapshot!(out);
-}
-
-#[test]
-fn apply_action_output_success() {
-    let out = ApplyActionOutput {
-        preview_id: None,
-        title: "Import Foo".to_string(),
-        kind: "quickfix".to_string(),
-        applied: true,
-        files_changed: 1,
-        changes: vec![FileChangeOutput {
-            file: "src/main.rs".to_string(),
-            edit_count: 1,
-        }],
-        message: None,
     };
     assert_json_snapshot!(out);
 }

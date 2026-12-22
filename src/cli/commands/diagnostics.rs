@@ -73,8 +73,6 @@ pub struct DiagnosticContextItem {
 #[derive(Debug, Serialize)]
 pub struct DiagnosticSuggestion {
     pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
 }
 
 /// Parse and validate the raw severity filter. Unknown values are
@@ -261,21 +259,17 @@ async fn fetch_suggestions(
     line: u32,
     column: u32,
 ) -> (Vec<DiagnosticSuggestion>, Option<&'static str>) {
-    let actions = match app.lsp.code_actions(file, line, column).await {
-        Ok(a) => a,
+    let titles = match app.lsp.quick_fixes(file, line, column).await {
+        Ok(titles) => titles,
         // The quickfix lookup failed — disclose it so an empty suggestion list
         // reads as "unknown", never an authoritative "no fixes available".
         Err(_) => return (vec![], Some("unavailable")),
     };
 
-    let suggestions = actions
+    let suggestions = titles
         .into_iter()
-        .filter(|a| a.kind.to_string().contains("quickfix"))
         .take(3)
-        .map(|a| DiagnosticSuggestion {
-            title: a.title,
-            code: None,
-        })
+        .map(|title| DiagnosticSuggestion { title })
         .collect();
     (suggestions, None)
 }

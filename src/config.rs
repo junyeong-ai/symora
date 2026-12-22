@@ -6,7 +6,7 @@ use std::time::Duration;
 use crate::models::config::SymoraConfig;
 use crate::models::symbol::Language;
 
-/// What the language-server layer and the store are built from: two values
+/// What the language-server layer is built from: two values
 /// that compare equal build services that answer alike, so a process that
 /// serves many commands keeps its services while the value it built them from
 /// stands.

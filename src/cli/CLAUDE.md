@@ -1,7 +1,5 @@
 # CLI command layer
 
-The MCP tools run these same commands, so an option or output change here also touches `src/mcp/tools/`.
-
 A command that goes around one of these answers about another symbol, miscounts or overwrites work, and nothing downstream can tell:
 
 - **What a location means.** `anchor_of` reads it, and `utils::symbol_nav` reads it for a declaration edit. `PathPattern` reads `--symbol` and `[kind]`. Ask a server about a declaration a file lists only through `FileSymbols::served_as`: the grammar's position may be another declaration to the server, and then the count is `unavailable`.

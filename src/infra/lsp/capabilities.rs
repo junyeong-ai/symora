@@ -121,22 +121,21 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
     match (language, feature) {
         // PHP alternatives
         (Language::PHP, Rename) => {
-            "Rename requires Intelephense Premium. Try: symora search content \"<symbol>\"".into()
+            "Rename requires Intelephense Premium. Try: rg -nwF \"<symbol>\"".into()
         }
         (Language::PHP, FindImplementations) => "Try: symora refs <location>".into(),
 
         // Python alternatives
         (Language::Python, FindImplementations | IncomingCalls | OutgoingCalls) => {
-            "Try: symora refs <location> or symora search content \"<symbol>\"".into()
+            "Try: symora refs <location> or rg -nwF \"<symbol>\"".into()
         }
 
         // Kotlin alternatives
         (Language::Kotlin, FindSymbol) => {
-            "Only class-level symbols. Try: symora search ast \"(class_declaration)\" -l kotlin"
-                .into()
+            "Only class-level symbols. Try: symora --deterministic symbols <file>".into()
         }
         (Language::Kotlin, FindReferences) => {
-            "References may be incomplete. Try: symora search content \"<symbol>\"".into()
+            "References may be incomplete. Try: rg -nwF \"<symbol>\"".into()
         }
         (Language::Kotlin, FindImplementations | IncomingCalls | OutgoingCalls) => {
             "Try: symora refs <location>".into()
@@ -144,7 +143,7 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
 
         // TypeScript/JavaScript alternatives
         (Language::TypeScript | Language::JavaScript, FindReferences) => {
-            "May return incomplete results. Try: symora search content \"<symbol>\"".into()
+            "May return incomplete results. Try: rg -nwF \"<symbol>\"".into()
         }
 
         // C/C++ alternatives
@@ -158,20 +157,20 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
 }
 
 /// What answers in a feature's place whatever the language: the commands
-/// that read the tree, the index or the text rather than this request.
+/// that read the tree or the text rather than this request.
 fn default_alternative(feature: LspFeature) -> &'static str {
     use LspFeature::*;
 
     match feature {
         FindSymbol => "Try: symora --deterministic symbols <file>",
-        FindReferences => "Try: symora search content \"<symbol>\"",
+        FindReferences => "Try: rg -nwF \"<symbol>\"",
         GotoDefinition => "Try: symora search symbols \"<symbol>\"",
         GotoTypeDefinition => "Try: symora hover <location> or symora def <location>",
         FindImplementations | IncomingCalls => "Try: symora refs <location>",
         OutgoingCalls => "Read the calls in its body: symora search symbols \"<symbol>\" --body",
         Hover => "Try: symora search symbols \"<symbol>\" --signature",
         Diagnostics => "Run the project's own compiler or linter for the file's diagnostics.",
-        Rename => "Find its occurrences with: symora search content \"<symbol>\"",
+        Rename => "Find its occurrences with: rg -nwF \"<symbol>\"",
         CodeActions => {
             "Make the change by declaration: symora edit replace-body <location> --body - --dry-run"
         }
@@ -246,7 +245,7 @@ mod tests {
             ] {
                 let suggestion = get_alternative_suggestion(language, feature);
                 assert!(
-                    suggestion.contains("symora "),
+                    suggestion.contains("symora ") || suggestion.contains("rg -nwF "),
                     "{language:?} {feature:?}: {suggestion}"
                 );
             }

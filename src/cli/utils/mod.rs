@@ -23,6 +23,13 @@ pub fn shell_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
 
+/// The command that finds a name in the project's text, for what no language
+/// server or grammar reports: a use by string, by reflection, or in a file no
+/// server reads.
+pub fn text_search(name: &str) -> String {
+    format!("rg -nwF -- {}", shell_arg(name))
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::shell_arg;

@@ -1,4 +1,3 @@
-pub mod actions;
 pub mod callees;
 pub mod callers;
 pub mod common;
@@ -15,7 +14,6 @@ pub mod hover;
 pub mod impact;
 pub mod implementations;
 pub mod map;
-pub mod mcp;
 pub mod refs;
 pub mod rename;
 pub mod search;

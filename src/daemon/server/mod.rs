@@ -3,7 +3,6 @@ mod connection;
 mod context;
 mod dispatch;
 mod handlers;
-mod store_handlers;
 
 use std::collections::HashMap;
 #[cfg(unix)]
@@ -27,8 +26,8 @@ use context::{ProjectContext, ProjectsMap};
 /// How long a daemon that has stopped serving waits for the requests it was
 /// working on to be answered before it stops their language servers and
 /// exits. A request's own budget, `lsp.timeout_secs`, ends most of them
-/// sooner; this bounds the rest — an index build no budget bounds, a server
-/// that answers nothing — so a stopped or replaced daemon lingers no longer.
+/// sooner; this bounds the rest, so a stopped or replaced daemon lingers no
+/// longer.
 /// A request still running at the bound is answered `DaemonStopping`.
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 
@@ -212,10 +211,11 @@ impl DaemonServer {
         }
 
         // Serving ends here, so the socket is released here — before the
-        // drain and teardown below, which wait for the requests in progress,
-        // checkpoint every project's store and shut down its language
-        // servers, and can take many times longer than the client's wait. A bound listener answers connections whether or not
-        // anything is being served, so holding it across teardown makes a
+        // drain and teardown below, which wait for the requests in progress
+        // and shut down every project's language servers, and can take many
+        // times longer than the client's wait. A bound listener answers
+        // connections whether or not anything is being served, so holding it
+        // across teardown makes a
         // daemon that has stopped look like one that never did, and a
         // successful shutdown gets reported as a timeout. Nothing here
         // unlinks the path: the next daemon settles it under the bind lock,

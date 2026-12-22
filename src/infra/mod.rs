@@ -9,10 +9,8 @@ pub mod request;
 pub mod retry;
 pub mod signal;
 
-/// Stable 64-bit content fingerprint (FNV-1a) used to detect file changes.
-/// The algorithm is fixed and portable on purpose: this value is persisted
-/// as the store's incremental-reindex currency key, so it must stay identical
-/// across toolchains and target platforms for the same bytes.
+/// A 64-bit fingerprint of a file's content (FNV-1a), which tells whether a file
+/// still holds what a request read.
 #[inline]
 pub fn hash_content(content: &str) -> u64 {
     const OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;

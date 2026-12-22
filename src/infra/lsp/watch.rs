@@ -26,7 +26,7 @@ pub const WATCHED_FILES_METHOD: &str = "workspace/didChangeWatchedFiles";
 /// Whether a manager keeps the servers it starts current with the disk.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FileWatch {
-    /// Its owner answers until stopped — the daemon, `mcp serve` — so a file
+    /// Its owner answers until stopped — the daemon — so a file
     /// that changes on disk meanwhile has to reach the servers.
     On,
     /// Its owner answers one command and exits. Its servers read the disk as
@@ -1238,7 +1238,7 @@ mod tests {
                 ),
                 event(
                     EventKind::Create(CreateKind::File),
-                    &root.join(".symora/store.db-wal"),
+                    &root.join(".symora/edit.lock"),
                 ),
                 event(EventKind::Create(CreateKind::File), &root.join(".git/HEAD")),
             ],
@@ -1260,7 +1260,7 @@ mod tests {
     fn a_component_that_is_not_utf8_keeps_its_place() {
         use std::os::unix::ffi::OsStrExt;
         let odd = Path::new(OsStr::from_bytes(b"caf\xe9"));
-        assert!(!is_excluded(&odd.join(".symora/store.db")));
+        assert!(!is_excluded(&odd.join(".symora/edit.lock")));
         assert!(!is_excluded(&Path::new(".git").join(odd).join("objects")));
         assert!(is_excluded(&odd.join(".git/objects/ab")));
     }

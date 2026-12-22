@@ -7,11 +7,11 @@ use crate::models::lsp::path_to_uri;
 pub(super) fn java_init_options(root_path: &Path) -> Value {
     let root_uri = path_to_uri(root_path);
     let java_home = detect_java_home();
-    // Dependency/build dirs come from the native-index ignore policy so jdtls
-    // and the index agree on which files exist (see init_options/exclude.rs).
+    // Dependency/build dirs come from the project's ignore policy so jdtls
+    // and symora's walk agree on which files exist (see init_options/exclude.rs).
     // The jdtls-specific dirs appended after — Eclipse `bin` output, Maven
     // archetype/metadata, generated stubs — are server health, not an
-    // ignore-policy concern, and the index does not special-case them.
+    // ignore-policy concern, and the walk does not special-case them.
     let mut import_exclusions = lsp_exclude_subtree_globs(root_path);
     import_exclusions.extend(
         [

@@ -122,7 +122,7 @@ impl PositionConverter {
     }
 
     /// 0-indexed Unicode-scalar offset for an inbound wire `(line0, character)`
-    /// on `file` — decodes a RESULT position (hover/def/refs/code-action) for
+    /// on `file` — decodes a RESULT position (hover/def/refs) for
     /// display.
     ///
     /// When the line is unreadable it degrades to `wire_char`. This is exact for

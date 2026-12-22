@@ -30,23 +30,22 @@ use clap::{Parser, Subcommand};
 #[cfg(unix)]
 use commands::daemon::DaemonArgs;
 use commands::{
-    actions::ActionsArgs, callees::CalleesArgs, callers::CallersArgs, config::ConfigArgs,
-    context::ContextArgs, def::DefArgs, diagnostics::DiagnosticsArgs, diff_impact::DiffImpactArgs,
-    doctor::DoctorArgs, edit::EditArgs, hover::HoverArgs, impact::ImpactArgs,
-    implementations::ImplementationsArgs, map::MapArgs, mcp::McpArgs, refs::RefsArgs,
-    rename::RenameArgs, search::SearchArgs, selfcmd::SelfcmdArgs, setup::SetupArgs,
-    symbols::SymbolsArgs, typedef::TypedefArgs,
+    callees::CalleesArgs, callers::CallersArgs, config::ConfigArgs, context::ContextArgs,
+    def::DefArgs, diagnostics::DiagnosticsArgs, diff_impact::DiffImpactArgs, doctor::DoctorArgs,
+    edit::EditArgs, hover::HoverArgs, impact::ImpactArgs, implementations::ImplementationsArgs,
+    map::MapArgs, refs::RefsArgs, rename::RenameArgs, search::SearchArgs, selfcmd::SelfcmdArgs,
+    setup::SetupArgs, symbols::SymbolsArgs, typedef::TypedefArgs,
 };
 
 const LONG_ABOUT: &str = r#"
 Symora - Symbol-centric code intelligence CLI for AI coding agents
 
-Answers navigation, impact, and edit questions from language servers, a
-SQLite symbol/content index, and tree-sitter grammars, as JSON on stdout.
+Answers navigation, impact, and edit questions from language servers and
+tree-sitter grammars, as JSON on stdout.
 
 CHOOSE A QUERY:
   Known file or symbol:   symbols <file> [--symbol <path>]
-  Unknown name or text:   search symbols <query> | search content <query>
+  Unknown file:           search symbols <name>
   Who uses it:            refs <loc> | callers <loc> | context <loc>
   What a change reaches:  impact <loc> | diff-impact [REVISION]
   Orientation:            map summary
@@ -84,8 +83,8 @@ pub struct Cli {
     )]
     pub check_version: Option<String>,
 
-    /// Never consult a language server: answer from the index, compiled-in
-    /// grammars and file scans; a command that needs one fails as `unsupported`
+    /// Never consult a language server: answer from compiled-in grammars and
+    /// file scans; a command that needs one fails as `unsupported`
     #[arg(long, global = true, help_heading = GLOBAL)]
     pub deterministic: bool,
 
@@ -176,7 +175,7 @@ pub enum Commands {
     Diagnostics(DiagnosticsArgs),
 
     // Search
-    /// Search rough symbol/content matches when you do not know the exact file yet
+    /// Find declarations by name when you do not know the file yet
     Search(SearchArgs),
     /// Project overview, or one file's declarations, tests, and neighbours
     Map(MapArgs),
@@ -186,18 +185,13 @@ pub enum Commands {
     Edit(EditArgs),
     /// Rename symbol
     Rename(RenameArgs),
-    /// Code actions (refactoring, quickfix)
-    Actions(ActionsArgs),
 
     // Daemon (Unix only)
     #[cfg(unix)]
     /// Daemon server management
     Daemon(DaemonArgs),
 
-    /// Run as a Model Context Protocol server (exposes Symora tools to AI agents)
-    Mcp(McpArgs),
-
-    // Lifecycle (CLI-only — not surfaced over MCP)
+    // Lifecycle
     /// Configure the Claude Code skill and language-server dependencies
     Setup(SetupArgs),
     /// Manage this binary itself (update, uninstall)

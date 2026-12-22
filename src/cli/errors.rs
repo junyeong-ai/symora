@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::error::{ConfigError, LspError, SearchError, StoreError};
+use crate::error::{ConfigError, LspError};
 use crate::infra::lsp::protocol::error_codes;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -16,10 +16,9 @@ pub enum ErrorCode {
     ServerNotInstalled,
     Cancelled,
     ParseError,
-    StoreNotInitialized,
     /// What the command needs moved or is held by someone else: an edit
     /// range that no longer matches the on-disk file (the analysis ran
-    /// against a stale revision), or an index another process is rebuilding.
+    /// against a stale revision), or the project's edit lock.
     /// Agents branch on this to retry — re-reading first, where the state
     /// is a file revision — rather than treating it as a generic internal
     /// failure.
@@ -127,15 +126,15 @@ impl From<&LspError> for OutputError {
                         .to_string(),
                     false => "The server never answered initialize, so restarting repeats it — \
                               run `symora doctor` for what it does on this workspace. \
-                              `symora symbols`, `symora search` and `symora map` answer without \
+                              `symora symbols`, `symora search symbols` and `symora map` answer without \
                               a language server."
                         .to_string(),
                 })
             }
             LspError::ServerStart(_) => Self::new(ErrorCode::LspUnavailable, message).with_hint(
                 "The server reported why above — resolve that, then retry. \
-                 `symora search content`, `symora search ast`, and `symora map` \
-                 answer without a language server.",
+                 `symora symbols`, `symora search symbols` and `symora map` answer without \
+                 a language server.",
             ),
             LspError::NotConnected => {
                 Self::new(ErrorCode::LspUnavailable, message).with_hint("Try: symora daemon start")
@@ -154,8 +153,7 @@ impl From<&LspError> for OutputError {
                     Some(unread) => format!(
                         "The {:?} language server has taken none of its input for {}s, so a \
                          retry meets the same server: run `symora daemon restart --project` to \
-                         start it afresh (MCP has no equivalent; a `symora mcp serve` running \
-                         without the daemon restarts with that process).",
+                         start it afresh.",
                         unread.language, unread.secs
                     ),
                     None => "The language server did not answer within `lsp.timeout_secs`; \
@@ -196,7 +194,7 @@ fn classify_server_error(code: i32, message: &str, full: String) -> OutputError 
         error_codes::METHOD_NOT_FOUND => {
             return OutputError::new(ErrorCode::Unsupported, full).with_hint(
                 "This language server does not implement the request, so asking again \
-                 cannot answer it. Try: symora search content \"<symbol>\"",
+                 cannot answer it. Try: rg -nwF \"<symbol>\"",
             );
         }
         error_codes::INVALID_PARAMS => {
@@ -241,39 +239,6 @@ fn classify_server_error(code: i32, message: &str, full: String) -> OutputError 
     }
 }
 
-impl From<SearchError> for OutputError {
-    fn from(err: SearchError) -> Self {
-        let message = err.to_string();
-        match err {
-            SearchError::InvalidPattern(_) => Self::new(ErrorCode::InvalidArgument, message)
-                .with_hint("See tree-sitter query syntax: https://tree-sitter.github.io/tree-sitter/using-parsers#pattern-matching-with-queries"),
-            SearchError::UnsupportedLanguage(_) => Self::new(ErrorCode::Unsupported, message),
-            SearchError::Failed(_) => Self::new(ErrorCode::Internal, message),
-        }
-    }
-}
-
-impl From<StoreError> for OutputError {
-    fn from(err: StoreError) -> Self {
-        let message = err.to_string();
-        match err {
-            StoreError::NotInitialized => Self::new(ErrorCode::StoreNotInitialized, message)
-                .with_hint("Run: symora search index build"),
-            StoreError::AlreadyIndexing | StoreError::Busy | StoreError::Rebuilding => {
-                Self::new(ErrorCode::Conflict, message).with_hint("Wait a moment and retry.")
-            }
-            StoreError::Database(_)
-            | StoreError::SchemaMismatch { .. }
-            | StoreError::Corrupt(_) => Self::new(ErrorCode::Internal, message),
-            StoreError::EmptyScope => Self::new(ErrorCode::InvalidArgument, message).with_hint(
-                "Name at least one language, or omit --lang to cover every indexed one.",
-            ),
-            StoreError::Io(_) => Self::new(ErrorCode::Io, message),
-            StoreError::Unreachable(err) => Self::from(*err),
-        }
-    }
-}
-
 impl From<ConfigError> for OutputError {
     fn from(err: ConfigError) -> Self {
         let message = err.to_string();
@@ -306,14 +271,6 @@ impl From<anyhow::Error> for OutputError {
             Err(e) => e,
         };
         let err = match err.downcast::<LspError>() {
-            Ok(e) => return e.into(),
-            Err(e) => e,
-        };
-        let err = match err.downcast::<StoreError>() {
-            Ok(e) => return e.into(),
-            Err(e) => e,
-        };
-        let err = match err.downcast::<SearchError>() {
             Ok(e) => return e.into(),
             Err(e) => e,
         };
@@ -363,20 +320,6 @@ mod tests {
         .into();
         assert!(matches!(err.code, ErrorCode::ServerNotInstalled));
         assert!(err.hint.unwrap().contains("rustup"));
-    }
-
-    #[test]
-    fn store_not_initialized_carries_hint() {
-        let err: OutputError = StoreError::NotInitialized.into();
-        assert!(matches!(err.code, ErrorCode::StoreNotInitialized));
-        assert!(err.hint.unwrap().contains("symora search index build"));
-    }
-
-    #[test]
-    fn search_invalid_pattern_carries_doc_hint() {
-        let err: OutputError = SearchError::InvalidPattern("oops".into()).into();
-        assert!(matches!(err.code, ErrorCode::InvalidArgument));
-        assert!(err.hint.is_some());
     }
 
     #[test]
@@ -462,8 +405,7 @@ mod tests {
         .into();
         assert!(matches!(err.code, ErrorCode::Unsupported));
         let hint = err.hint.expect("a remedy");
-        assert!(hint.contains("symora search content"), "{hint}");
-        crate::cli::assert_named_commands_parse(&hint);
+        assert!(hint.contains("rg -nwF"), "{hint}");
     }
 
     #[test]

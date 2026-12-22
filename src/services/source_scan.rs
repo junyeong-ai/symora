@@ -1,0 +1,165 @@
+//! Reading the project's files as they are now, for the searches that answer
+//! from their text.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use tokio::time::Instant;
+
+/// What a scan gathered, and what kept it from the rest of the files.
+pub struct Scan<A> {
+    /// One accumulator per worker. Which files share one is not an order a
+    /// caller may read anything from.
+    pub gathered: Vec<A>,
+    /// Files whose text could not be learned, so what they hold is unknown.
+    pub unread: Vec<PathBuf>,
+    /// The deadline passed with files left to read.
+    pub timed_out: bool,
+}
+
+struct Worker<A> {
+    gathered: A,
+    unread: Vec<PathBuf>,
+    timed_out: bool,
+}
+
+/// Hand `gather` the text of each of `files`, in parallel, with the
+/// accumulator of the worker that read it.
+///
+/// A file over the size cap or holding no text is outside a search rather than
+/// a hole in it, and is passed over in silence.
+pub async fn scan<A: Default + Send + 'static>(
+    files: Vec<PathBuf>,
+    max_file_size_bytes: u64,
+    deadline: Option<Instant>,
+    gather: impl Fn(&mut A, &Path, &str) + Send + Sync + 'static,
+) -> Scan<A> {
+    let abandoned = Arc::new(AtomicBool::new(false));
+    // A blocking task outlives the future that waits for it, and a command
+    // stopped by a signal would hold its exit until every file was read.
+    let _stop = SetOnDrop(Arc::clone(&abandoned));
+    let workers = tokio::task::spawn_blocking(move || {
+        crate::infra::in_shares(&files, |share| {
+            let mut worker = Worker {
+                gathered: A::default(),
+                unread: Vec::new(),
+                timed_out: false,
+            };
+            for file in share {
+                if abandoned.load(Ordering::Relaxed) {
+                    break;
+                }
+                if deadline.is_some_and(|end| Instant::now() >= end) {
+                    worker.timed_out = true;
+                    break;
+                }
+                match read_text(file, max_file_size_bytes) {
+                    FileText::Text(text) => gather(&mut worker.gathered, file, &text),
+                    FileText::Outside => {}
+                    FileText::Unread => worker.unread.push(file.clone()),
+                }
+            }
+            worker
+        })
+    })
+    .await
+    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+
+    let mut scan = Scan {
+        gathered: Vec::with_capacity(workers.len()),
+        unread: Vec::new(),
+        timed_out: false,
+    };
+    for worker in workers {
+        scan.gathered.push(worker.gathered);
+        scan.unread.extend(worker.unread);
+        scan.timed_out |= worker.timed_out;
+    }
+    scan.unread.sort();
+    scan
+}
+
+struct SetOnDrop(Arc<AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+enum FileText {
+    Text(String),
+    Outside,
+    Unread,
+}
+
+fn read_text(file: &Path, max_file_size_bytes: u64) -> FileText {
+    let unread = |hides: bool| match hides {
+        true => FileText::Unread,
+        false => FileText::Outside,
+    };
+    match std::fs::metadata(file) {
+        Ok(metadata) if metadata.len() > max_file_size_bytes => return FileText::Outside,
+        Ok(_) => {}
+        Err(error) => return unread(crate::infra::hides_content(&error)),
+    }
+    match std::fs::read_to_string(file) {
+        // A NUL byte marks the file as binary, git's own test.
+        Ok(text) if text.contains('\0') => FileText::Outside,
+        Ok(text) => FileText::Text(text),
+        Err(error) => unread(crate::infra::hides_text(&error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn every_text_file_is_gathered_once_and_only_an_unknown_one_is_a_hole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let mut files: Vec<PathBuf> = (0..40).map(|n| path(&format!("{n}.txt"))).collect();
+        for file in &files {
+            std::fs::write(file, file.display().to_string()).unwrap();
+        }
+        let read = files.clone();
+        std::fs::write(path("binary"), b"a\0b").unwrap();
+        std::fs::write(path("latin1"), b"\xe9").unwrap();
+        std::fs::write(path("large"), "x".repeat(4096)).unwrap();
+        // Reading a directory fails without saying what it holds.
+        std::fs::create_dir(path("dir")).unwrap();
+        files.extend(["binary", "latin1", "large", "dir", "absent"].map(path));
+
+        let scan = scan(files, 1024, None, |seen: &mut Vec<PathBuf>, file, text| {
+            assert_eq!(text, file.display().to_string());
+            seen.push(file.to_path_buf());
+        })
+        .await;
+
+        let mut seen: Vec<PathBuf> = scan.gathered.into_iter().flatten().collect();
+        seen.sort();
+        let mut read = read;
+        read.sort();
+        assert_eq!(seen, read);
+        assert_eq!(scan.unread, [path("dir")]);
+        assert!(!scan.timed_out);
+    }
+
+    #[tokio::test]
+    async fn a_passed_deadline_says_files_were_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let scan = scan(
+            vec![file],
+            1024,
+            Some(Instant::now()),
+            |n: &mut usize, _, _| *n += 1,
+        )
+        .await;
+        assert!(scan.timed_out);
+        assert_eq!(scan.gathered.iter().sum::<usize>(), 0);
+    }
+}

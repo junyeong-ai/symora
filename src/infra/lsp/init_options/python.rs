@@ -15,8 +15,8 @@ pub(super) fn python_init_options(root: &Path) -> Value {
                 "autoImportCompletions": false,
                 "indexing": true,
                 "logLevel": "Information",
-                // Derived from the native-index ignore policy so pyright's
-                // workspace scan and the index agree on which files exist —
+                // Derived from the project's ignore policy so pyright's
+                // workspace scan and symora's walk agree on which files exist —
                 // see init_options/exclude.rs. A hand-kept literal here drifts
                 // (it once missed the host's `.<tool>/worktrees/<slug>` trees,
                 // double-counting every ref into an in-flight worktree copy).
@@ -96,7 +96,7 @@ mod tests {
     fn exclude_is_derived_from_ignore_policy() {
         // The exclude is the shared policy, not a hand-kept literal — so it
         // carries the hidden-directory class (the worktree fix) and stays in
-        // lockstep with the native index.
+        // lockstep with symora's walk.
         let dir = tempfile::tempdir().unwrap();
         let options = python_init_options(dir.path());
         let exclude = options["python"]["analysis"]["exclude"].as_array().unwrap();

@@ -220,7 +220,7 @@ impl Symbol {
     }
 
     /// The path without the kind that tells this symbol from same-named
-    /// siblings: the key an index or workspace row carries for it.
+    /// siblings: the key a workspace row carries for it.
     pub fn unqualified_path(&self) -> &str {
         Self::unqualified(self.path(), &self.name, self.kind.as_str())
     }
@@ -338,12 +338,12 @@ impl Symbol {
     }
 
     /// Normalize a raw LSP documentSymbol name into the segment used for
-    /// symbol paths, the name the index extractor reads for the same
-    /// declaration (`declared_name`); an `impl` block
-    /// collapses to its bare implementing type, so a method reads
-    /// `Type/method` on every surface — `impl Foo`, `impl Trait for Foo`, and
-    /// `impl<T> Foo<T>` all yield `Foo`, matching the index extractor (which
-    /// keys on the impl's self type, not the trait).
+    /// symbol paths, the name the grammar extractor reads for the same
+    /// declaration (`declared_name`); an `impl` block collapses to its bare
+    /// implementing type, so a method reads `Type/method` on every surface —
+    /// `impl Foo`, `impl Trait for Foo`, and `impl<T> Foo<T>` all yield `Foo`,
+    /// matching the extractor (which keys on the impl's self type, not the
+    /// trait).
     pub fn normalize_symbol_name(name: &str) -> String {
         let name = name.trim();
         if let Some(rest) = name.strip_prefix("impl")
@@ -355,7 +355,7 @@ impl Symbol {
     }
 
     /// Reduce a self-type expression to its path segment — the one rule every
-    /// name_path producer (the index extractor, the documentSymbol converter,
+    /// name_path producer (the grammar extractor, the documentSymbol converter,
     /// and the workspace-symbol path) applies to an impl's self type so they
     /// agree. From an impl header it is the type after ` for ` (trait impl)
     /// else the head type; a structural type (tuple/array/pointer/fn-ptr/
@@ -415,7 +415,7 @@ impl Symbol {
 
     /// The path an unresolved workspace symbol is addressed by: its container
     /// reduced via [`Self::self_type_segment`] and then to its IMMEDIATE
-    /// segment — so an impl method matches the index/documentSymbol name_path
+    /// segment — so an impl method matches the grammar/documentSymbol name_path
     /// (`Type/method`, never `Outer/Inner/method`) and a copied path
     /// round-trips to `symbols`/`edit`. Language container separators (`::`,
     /// `.`, `#`, `\`) normalize to `/`; only the last segment is kept, because
@@ -576,7 +576,7 @@ impl Symbol {
 /// A qualifier selects the declarations of the kind it names. A listing prints
 /// one where it tells same-named siblings apart (`Cart[struct]` beside
 /// `Cart[impl]`), and it keeps naming that declaration whatever is added or
-/// removed beside it; a declaration printed without one, such as an index row,
+/// removed beside it; a declaration printed without one, such as a workspace row,
 /// answers it by its kind.
 ///
 /// Where the name before the bracket ends in `/`, the text cannot say whether
@@ -645,36 +645,6 @@ impl<'a> PathPattern<'a> {
             path == pattern || path.ends_with(&format!("/{pattern}"))
         } else {
             path.rsplit('/').next().unwrap_or(path) == pattern
-        }
-    }
-
-    /// The last segment of a path — what its declaration is called — after
-    /// the path of what encloses it, if anything does. A segment is never
-    /// empty, so a trailing `/` ends a name (`operator/`) rather than opening
-    /// another segment. A `/` inside a name (`operator/=`) reads as a
-    /// separator: the path alone cannot say where such a name begins.
-    pub fn split_name(path: &str) -> (Option<&str>, &str) {
-        let path = path.strip_prefix('/').unwrap_or(path);
-        let named = path.strip_suffix('/').unwrap_or(path);
-        match named.rfind('/') {
-            Some(slash) => (Some(&path[..slash]), &path[slash + 1..]),
-            None => (None, path),
-        }
-    }
-
-    /// Whether a name is a computed member's: an expression in brackets, such
-    /// as TypeScript's `[key]`. A name that only begins with a bracket, as
-    /// Ruby's `[]` and `[]=` do, is spelled like any other.
-    pub fn is_computed(name: &str) -> bool {
-        name.len() > 2 && name.starts_with('[') && name.ends_with(']')
-    }
-
-    /// A name without the type parameters a bracket opens after it, as in
-    /// Scala's `Foo[A]`: the name a server lists the declaration under.
-    pub fn bare_name(name: &str) -> &str {
-        match name.find('[') {
-            Some(bracket) if bracket > 0 => &name[..bracket],
-            _ => name,
         }
     }
 }
@@ -932,7 +902,7 @@ mod tests {
         assert!(!sym.matches_path("/get*Name"));
     }
 
-    /// A server's label names the declaration the index reads under the same
+    /// A server's label names the declaration the grammar reads under the same
     /// name: never an empty one for a Go method or an operator.
     #[test]
     fn normalize_symbol_name_reads_the_name_a_label_gives() {
@@ -969,7 +939,7 @@ mod tests {
     }
 
     /// An LSP `impl` block collapses to its bare implementing type so a
-    /// method's path reads `Type/method` on every surface (matching the index
+    /// method's path reads `Type/method` on every surface (matching the grammar
     /// extractor) — inherent, trait, generic, and module-qualified alike.
     #[test]
     fn normalize_symbol_name_collapses_impl_to_the_self_type() {
@@ -1007,7 +977,7 @@ mod tests {
             "Foo"
         );
         // structural self types reduce to their first nominal type identifier,
-        // matching the index extractor (so search↔symbols↔edit agree)
+        // matching the grammar extractor (so search↔symbols↔edit agree)
         assert_eq!(
             Symbol::normalize_symbol_name("impl Trait for (Foo, Bar)"),
             "Foo"
@@ -1494,20 +1464,6 @@ mod tests {
         assert_eq!(Symbol::filter_by_path(&symbols, "S/f").len(), 1);
     }
 
-    /// The last segment of a path is what its declaration is called, and a
-    /// segment is never empty, so a trailing `/` belongs to the name.
-    #[test]
-    fn a_path_ends_in_the_name_of_its_declaration() {
-        assert_eq!(PathPattern::split_name("A/B/c"), (Some("A/B"), "c"));
-        assert_eq!(PathPattern::split_name("/c"), (None, "c"));
-        assert_eq!(
-            PathPattern::split_name("Derived/operator/"),
-            (Some("Derived"), "operator/")
-        );
-        assert_eq!(PathPattern::split_name("operator/"), (None, "operator/"));
-        assert_eq!(PathPattern::split_name("C/[key]"), (Some("C"), "[key]"));
-    }
-
     /// Brackets carry type parameters in several languages. Reading one as
     /// a qualifier would leave `Foo[A]` matching nothing and make a bare
     /// `Foo` match it, neither of which the caller asked for.
@@ -1520,5 +1476,28 @@ mod tests {
         generic.name_path = Some("Foo[A]".to_string());
         assert!(generic.matches_path("Foo[A]"));
         assert!(!generic.matches_path("Foo"));
+    }
+
+    /// A workspace row carries the path every other surface gives its
+    /// declaration: a structural or module-qualified self type is reduced to its
+    /// nominal head, so a path copied from a search resolves in a file.
+    #[test]
+    fn a_workspace_row_is_named_by_its_containers_nominal_type() {
+        let path = |container: &str| {
+            let location = Location::point(PathBuf::from("a.rs"), 1, 1);
+            Symbol::new("tm".to_string(), SymbolKind::Method, location)
+                .with_container(container)
+                .workspace_name_path()
+        };
+        for (container, expected) in [
+            ("(Foo, Bar)", "Foo/tm"),
+            ("[Elem; 4]", "Elem/tm"),
+            ("*const Ptr", "Ptr/tm"),
+            ("<Qual as Baz>::Out", "Qual/tm"),
+            ("Language", "Language/tm"),
+            ("fn_mod::Named", "Named/tm"),
+        ] {
+            assert_eq!(path(container).as_deref(), Some(expected), "{container}");
+        }
     }
 }

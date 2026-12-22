@@ -29,17 +29,15 @@ clap = { version = "4.6.10", features = ["derive", "env", "wrap_help"] }
 # Serialization
 serde = { version = "1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object key order on round-trip (structs already
-# serialize in declaration order; this only affects `Value` maps), so the MCP
-# installer never reshuffles a user's existing config keys.
+# serialize in declaration order; this only affects `Value` maps), so a response
+# edited as a `Value` before it is printed keeps the order its fields declare.
 serde_json = { version = "1.0.157", features = ["preserve_order"] }
 serde_repr = "0.1.21"
 # Reports the config keys deserialization ignored, so a mistyped or retired
 # setting is disclosed instead of silently doing nothing.
 serde_ignored = "0.1.14"
-toml = "1.2.3"
-# Format-preserving TOML edits (comments, ordering, all table forms) for the
-# MCP installer's Codex config — the canonical crate for surgical TOML editing.
-toml_edit = "0.25.22"
+# preserve_order keeps the keys `config init` writes in the order they declare.
+toml = { version = "1.2.3", features = ["preserve_order"] }
 # YAML for the manifests `map` reads (`pnpm-workspace.yaml`, `pubspec.yaml`):
 # the parser and version pnpm 12.23.0 reads its workspace file with, so a
 # file pnpm reads is one this reads alike — a flow sequence closed at the
@@ -95,19 +93,9 @@ notify = "9.0.1"
 # below a directory that went away. globset already builds it with these.
 regex-automata = { version = "0.4.19", default-features = false, features = ["std", "syntax", "hybrid"] }
 tempfile = "3.27"
-rmcp = { version = "3.16.0", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
 
-# HTTP transport for the MCP server (`symora mcp serve --transport http`).
-axum = { version = "0.8.9", default-features = false, features = ["json", "tokio", "http1"] }
-
-# SQLite (symbol/content indexing). The async adapter is in-house
-# (services/store/db.rs: one owner thread + channel), so the driver is a
-# direct dependency and tracks upstream on our schedule.
-rusqlite = { version = "0.44.0", features = ["bundled"] }
-
-# jemalloc on Linux/macOS: cuts fragmentation across SQLite batches and the
-# LSP fan-out arena. cfg-gated because the upstream crate doesn't build on
-# Windows or wasm.
+# jemalloc on Linux/macOS: cuts fragmentation of the daemon's long-lived heap.
+# cfg-gated because the upstream crate doesn't build on Windows or wasm.
 [target.'cfg(all(not(target_env = "msvc"), not(target_os = "windows")))'.dependencies]
 tikv-jemallocator = "0.8.0"
 
@@ -117,10 +105,6 @@ tikv-jemallocator = "0.8.0"
 libc = "0.2.192"
 
 [dev-dependencies]
-# The progress handler lets a store test land another connection's commit
-# between the statements of one read, which is how a read that belongs in one
-# snapshot is shown to be in one.
-rusqlite = { version = "0.44.0", features = ["bundled", "hooks"] }
 tokio-test = "0.4.6"
 insta = { version = "1.49.0", features = ["json", "redactions"] }
 
@@ -133,7 +117,7 @@ strip = true
 opt-level = 0
 debug = true
 
-# The grammars, their query compiler, regex and SQLite do most of a command's
+# The grammars, their query compiler and regex do most of a command's
 # work: optimizing them alone makes each run of a debug binary, and so the
 # tests, faster while the crate itself still rebuilds unoptimized.
 [profile.dev.package."*"]

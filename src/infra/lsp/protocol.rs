@@ -3,7 +3,7 @@ use serde_json::Value;
 use serde_repr::{Deserialize_repr, Serialize_repr};
 
 // Re-export commonly used types from models
-pub use crate::models::lsp::{Position, Range, TextEdit, WorkspaceEdit};
+pub use crate::models::lsp::{Position, Range, TextEdit};
 
 // JSON-RPC 2.0 Core Types
 

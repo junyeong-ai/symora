@@ -179,8 +179,8 @@ pub async fn declared_in(
 /// language server's tree holds nothing `addresses` finds and the grammar's
 /// reading of the same file does.
 ///
-/// A server's tree can lack a declaration the grammar reads, and with it the
-/// index and `--deterministic`: the Dart analyzer outlines no primary
+/// A server's tree can lack a declaration the grammar reads, and with it a
+/// search and `--deterministic`: the Dart analyzer outlines no primary
 /// constructor of an extension type or an enum, nor the fields their
 /// parameters declare, and lists an extension type as a namespace, which
 /// qualifies no member's path (`E/twice` is `twice` there). A request naming

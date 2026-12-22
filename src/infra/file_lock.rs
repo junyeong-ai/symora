@@ -1,6 +1,6 @@
 //! Advisory locks over a file, for the state two symora processes share.
 //!
-//! A daemon and a direct run touch the same index and the same socket, so
+//! A daemon and a direct run edit the same sources and share one socket, so
 //! some operations need a turn rather than a merge. An OS file lock (`flock`
 //! on Unix) gives that with the one property a lease cannot: the OS releases
 //! it however the holder ends, so a killed process leaves nothing to time out

@@ -44,10 +44,6 @@ expression: payload
     "message": "x"
   },
   {
-    "code": "store_not_initialized",
-    "message": "x"
-  },
-  {
     "code": "conflict",
     "message": "x"
   },

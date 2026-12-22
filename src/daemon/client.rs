@@ -21,46 +21,20 @@ use crate::infra::file_lock::FileLock;
 /// timeout — what it saw of the server meanwhile — never arrives.
 const ANSWER_MARGIN: Duration = Duration::from_millis(250);
 
-/// How long the client waits for a method's answer; `None` waits for as long
-/// as the daemon takes, which a daemon that exits still ends, as a lost
-/// connection.
-pub(super) fn calculate_timeout(config: &LspRuntimeConfig, method: &str) -> Option<Duration> {
-    // Daemon-only operations with fixed timeouts
-    match method {
-        methods::PING
-        | methods::STATUS
-        | methods::SHUTDOWN
-        | methods::RESTART_PROJECT
-        | methods::REFRESH_FILES
-        | methods::NOTE_FILES_EDITED => {
-            return Some(Duration::from_secs(30));
-        }
-        // A build spends its caller's budget where one is in force — a
-        // symbol search's — and has none otherwise: `search index build`
-        // runs to completion, as it does in process.
-        methods::INDEX_BUILD => {
-            return crate::infra::deadline::current().map(|_| config.request_timeout());
-        }
-        methods::INDEX_CLEAR | methods::INDEX_STATUS => return Some(Duration::from_secs(120)),
-        methods::SEARCH_SYMBOLS | methods::SEARCH_CONTENT => return Some(Duration::from_secs(60)),
-        methods::INDEXED_LANGUAGES => {
-            return Some(config.request_timeout());
-        }
-        _ => {}
-    }
+/// How long the client waits for the answer to a request no project's
+/// configuration bounds.
+const LIFECYCLE_TIMEOUT: Duration = Duration::from_secs(30);
 
-    Some(
-        crate::daemon::lsp_request_timeout(config, method)
-            .expect("LSP request method must have a mapping"),
-    )
+/// How long the client waits for a method's answer.
+pub(super) fn calculate_timeout(config: &LspRuntimeConfig, method: &str) -> Duration {
+    crate::daemon::lsp_request_timeout(config, method).unwrap_or(LIFECYCLE_TIMEOUT)
 }
 
 /// Whether a method spends the caller's shared budget: its wait and the
 /// daemon's start consume the caller's remaining allowance, which the request
-/// carries to the daemon. Every LSP request does; an index build does where
-/// its caller has a budget to spend.
+/// carries to the daemon. Every LSP request does.
 fn spends_caller_budget(method: &str) -> bool {
-    methods::to_lsp_method(method).is_some() || method == methods::INDEX_BUILD
+    methods::to_lsp_method(method).is_some()
 }
 
 tokio::task_local! {
@@ -76,7 +50,7 @@ tokio::task_local! {
 /// accepts is not taken to a new one. A command that spans a daemon's
 /// restart would otherwise go on against its successor, whose sessions hold
 /// none of what the earlier answers rested on, and answer with a mix of the
-/// two. The CLI runs each invocation as one, the MCP server each tool call.
+/// two.
 pub async fn one_command<F: std::future::Future>(command: F) -> F::Output {
     ANSWERED_BY.scope(std::sync::OnceLock::new(), command).await
 }
@@ -453,7 +427,7 @@ impl DaemonClient {
     /// from a different binary.
     async fn ping(&self) -> Result<bool, LspError> {
         let response = self
-            .send_request(methods::PING, None, Some(Duration::from_secs(30)))
+            .send_request(methods::PING, None, LIFECYCLE_TIMEOUT)
             .await?;
         if response.error.is_some() {
             return Err(LspError::Protocol("Ping failed".to_string()));
@@ -480,20 +454,12 @@ impl DaemonClient {
         &self,
         method: &str,
         params: Option<serde_json::Value>,
-        timeout_duration: Option<Duration>,
+        limit: Duration,
     ) -> Result<Response, LspError> {
-        match timeout_duration.filter(|_| spends_caller_budget(method)) {
-            Some(limit) => {
-                crate::infra::deadline::run(
-                    limit,
-                    self.send_request_inner(method, params, timeout_duration),
-                )
-                .await
-            }
-            None => {
-                self.send_request_inner(method, params, timeout_duration)
-                    .await
-            }
+        let answer = self.send_request_inner(method, params, limit);
+        match spends_caller_budget(method) {
+            true => crate::infra::deadline::run(limit, answer).await,
+            false => answer.await,
         }
     }
 
@@ -501,7 +467,7 @@ impl DaemonClient {
         &self,
         method: &str,
         params: Option<serde_json::Value>,
-        timeout_duration: Option<Duration>,
+        limit: Duration,
     ) -> Result<Response, LspError> {
         let stream = UnixStream::connect(&self.config.socket_path)
             .await
@@ -524,7 +490,7 @@ impl DaemonClient {
         }
         request.request_age_ms =
             crate::infra::request::age().map(|age| age.as_millis().try_into().unwrap_or(u64::MAX));
-        if let Some(limit) = timeout_duration.filter(|_| spends_caller_budget(method)) {
+        if spends_caller_budget(method) {
             request.timeout_ms = Some(
                 crate::infra::deadline::remaining(limit)
                     .saturating_sub(ANSWER_MARGIN)
@@ -549,19 +515,16 @@ impl DaemonClient {
             .map_err(|e| request_io_error(method, e))?;
 
         let mut line = String::new();
-        let read = match timeout_duration {
-            Some(limit) => timeout(limit, reader.read_line(&mut line))
-                .await
-                .map_err(|_| {
-                    LspError::timeout(format!(
-                        "Operation '{}' timed out after {}s",
-                        method,
-                        limit.as_secs()
-                    ))
-                })?,
-            None => reader.read_line(&mut line).await,
-        }
-        .map_err(|e| request_io_error(method, e))?;
+        let read = timeout(limit, reader.read_line(&mut line))
+            .await
+            .map_err(|_| {
+                LspError::timeout(format!(
+                    "Operation '{}' timed out after {}s",
+                    method,
+                    limit.as_secs()
+                ))
+            })?
+            .map_err(|e| request_io_error(method, e))?;
 
         // End of stream: the daemon closed without answering — it exited or
         // was replaced while this request was in flight. Parsing the empty
@@ -612,14 +575,8 @@ impl DaemonClient {
         method: &str,
         params: serde_json::Value,
     ) -> Result<Response, LspError> {
-        let budget =
-            calculate_timeout(&self.lsp_config, method).filter(|_| spends_caller_budget(method));
-        match budget {
-            Some(limit) => {
-                crate::infra::deadline::run(limit, self.request_project_inner(method, params)).await
-            }
-            None => self.request_project_inner(method, params).await,
-        }
+        let limit = calculate_timeout(&self.lsp_config, method);
+        crate::infra::deadline::run(limit, self.request_project_inner(method, params)).await
     }
 
     async fn request_project_inner(
@@ -649,7 +606,7 @@ impl DaemonClient {
     }
 
     /// An error the daemon typed as an [`LspError`] carries its variant in
-    /// `data` and is reconstructed from it. Anything else — a store error, a
+    /// `data` and is reconstructed from it. Anything else — a
     /// JSON-RPC framing failure — did not come from a language server, so it
     /// is carried through verbatim: `server_error_friendly` rewrites messages
     /// by matching language-server prose, and applied here it would restate
@@ -682,7 +639,7 @@ impl DaemonClient {
         incoming_calls => methods::INCOMING_CALLS,
         outgoing_calls => methods::OUTGOING_CALLS,
         prepare_rename => methods::PREPARE_RENAME,
-        code_actions => methods::CODE_ACTIONS,
+        quick_fixes => methods::QUICK_FIXES,
     }
 
     // File-based LSP Operations
@@ -741,25 +698,10 @@ impl DaemonClient {
             .and_then(Self::extract_result)
     }
 
-    pub async fn apply_code_action(
-        &self,
-        file: &Path,
-        action: &serde_json::Value,
-    ) -> Result<serde_json::Value, LspError> {
-        let params = serde_json::json!({
-            "file": file.display().to_string(),
-            "action": action
-        });
-        self.request_with_project(methods::APPLY_CODE_ACTION, params)
-            .await
-            .and_then(Self::extract_result)
-    }
-
     /// Tell the daemon symora just wrote these files, so its LSP layer
     /// (symbol caches, workspace generation, live overlays) catches up.
-    /// Best-effort with the same gating as `refresh_files`: a daemon that
-    /// is not running has no caches or overlays to catch up, so this never
-    /// starts one.
+    /// Best-effort: a daemon that is not running has no caches or overlays to
+    /// catch up, so this never starts one.
     pub async fn note_files_edited(&self, files: &[PathBuf]) -> Result<(), LspError> {
         let Some(params) = self.edited_files_params(files).await else {
             return Ok(());
@@ -770,86 +712,11 @@ impl DaemonClient {
             .map(|_| ())
     }
 
-    // Search Operations
-
-    pub async fn search_symbols(
-        &self,
-        query: &str,
-        limit: Option<usize>,
-        kind: Option<&str>,
-        language: Option<&str>,
-        within: &[std::path::PathBuf],
-    ) -> Result<serde_json::Value, LspError> {
-        let params = serde_json::json!({
-            "query": query,
-            "limit": limit,
-            "kind": kind,
-            "language": language,
-            "within": within
-                .iter()
-                .map(|path| path.to_string_lossy())
-                .collect::<Vec<_>>(),
-        });
-        self.request_with_project(methods::SEARCH_SYMBOLS, params)
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn search_content(
-        &self,
-        query: &str,
-        limit: Option<usize>,
-        languages: &[String],
-    ) -> Result<serde_json::Value, LspError> {
-        let params = serde_json::json!({
-            "query": query,
-            "limit": limit,
-            "languages": languages,
-        });
-        self.request_with_project(methods::SEARCH_CONTENT, params)
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn index_build(
-        &self,
-        force: bool,
-        languages: Option<Vec<String>>,
-    ) -> Result<serde_json::Value, LspError> {
-        let params = serde_json::json!({
-            "force": force,
-            "languages": languages,
-        });
-        self.request_with_project(methods::INDEX_BUILD, params)
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn index_status(&self) -> Result<serde_json::Value, LspError> {
-        self.request_with_project(methods::INDEX_STATUS, serde_json::json!({}))
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn indexed_languages(&self) -> Result<serde_json::Value, LspError> {
-        self.request_with_project(methods::INDEXED_LANGUAGES, serde_json::json!({}))
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    pub async fn index_clear(&self) -> Result<serde_json::Value, LspError> {
-        self.request_with_project(methods::INDEX_CLEAR, serde_json::json!({}))
-            .await
-            .and_then(Self::extract_result)
-    }
-
-    // Store Operations
-
-    /// Shared gating for the post-edit batch calls: only a live,
-    /// same-version daemon gets them — the wire format is guaranteed
-    /// within one version, and a best-effort note is not worth replacing
-    /// a stale daemon over. Uses a short 2-second ping timeout to avoid
-    /// blocking edit workflows. `None` means "skip silently".
+    /// The note of files just written, for a live daemon of this version
+    /// alone: the wire format is guaranteed within one version, and a
+    /// best-effort note is not worth replacing a stale daemon over. Uses a
+    /// short 2-second ping timeout to avoid blocking edit workflows. `None`
+    /// means "skip silently".
     async fn edited_files_params(&self, files: &[PathBuf]) -> Option<serde_json::Value> {
         if files.is_empty() {
             return None;
@@ -867,19 +734,6 @@ impl DaemonClient {
                 .map(|f| f.display().to_string())
                 .collect::<Vec<_>>(),
         }))
-    }
-
-    /// Re-index just-edited files in the daemon's store. Does not start a
-    /// daemon; a refresh failure from a running daemon is returned so the
-    /// edit layer can log the disclosed warn (the edit already succeeded).
-    pub async fn refresh_files(&self, files: &[PathBuf]) -> Result<(), LspError> {
-        let Some(params) = self.edited_files_params(files).await else {
-            return Ok(());
-        };
-        self.send_request_with_project(methods::REFRESH_FILES, params)
-            .await
-            .and_then(Self::extract_result)
-            .map(|_| ())
     }
 
     // Daemon Control Operations
@@ -905,7 +759,7 @@ impl DaemonClient {
     }
 
     pub async fn status(&self) -> Result<serde_json::Value, LspError> {
-        self.send_request(methods::STATUS, None, Some(Duration::from_secs(30)))
+        self.send_request(methods::STATUS, None, LIFECYCLE_TIMEOUT)
             .await
             .and_then(Self::extract_result)
     }
@@ -915,7 +769,7 @@ impl DaemonClient {
     /// than dress up as a stop that happened.
     pub async fn shutdown(&self) -> Result<bool, LspError> {
         let reached = match self
-            .send_request(methods::SHUTDOWN, None, Some(Duration::from_secs(30)))
+            .send_request(methods::SHUTDOWN, None, LIFECYCLE_TIMEOUT)
             .await
         {
             Ok(_) => true,
@@ -1092,7 +946,7 @@ mod tests {
             Arc::clone(&serving),
             Arc::clone(&bound),
         );
-        let ask = || client.search_content("needle", None, &[]);
+        let ask = || client.workspace_symbols("needle", "rust");
 
         let across = crate::infra::request::scope(
             tokio::time::Instant::now(),
@@ -1105,7 +959,7 @@ mod tests {
         .await;
         assert!(across.0.is_ok(), "{:?}", across.0);
         assert!(
-            matches!(&across.1, Err(LspError::DaemonReplaced(method)) if method == methods::SEARCH_CONTENT),
+            matches!(&across.1, Err(LspError::DaemonReplaced(method)) if method == methods::WORKSPACE_SYMBOLS),
             "{:?}",
             across.1
         );
@@ -1187,8 +1041,8 @@ mod tests {
     fn request_io_errors_distinguish_peer_closure_from_other_failures() {
         for kind in [ErrorKind::ConnectionReset, ErrorKind::BrokenPipe] {
             assert!(matches!(
-                request_io_error(methods::SEARCH_CONTENT, Error::from(kind)),
-                LspError::ConnectionLost(method) if method == methods::SEARCH_CONTENT
+                request_io_error(methods::WORKSPACE_SYMBOLS, Error::from(kind)),
+                LspError::ConnectionLost(method) if method == methods::WORKSPACE_SYMBOLS
             ));
         }
         for kind in [
@@ -1202,7 +1056,7 @@ mod tests {
             ErrorKind::Other,
         ] {
             let error = Error::new(kind, "request I/O failure");
-            let LspError::Io(error) = request_io_error(methods::SEARCH_CONTENT, error) else {
+            let LspError::Io(error) = request_io_error(methods::WORKSPACE_SYMBOLS, error) else {
                 panic!("{kind:?} must remain an I/O error");
             };
             assert_eq!(error.kind(), kind);

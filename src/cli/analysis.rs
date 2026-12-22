@@ -873,8 +873,7 @@ pub(crate) mod tests {
     use async_trait::async_trait;
 
     use crate::models::lsp::{
-        ApplyActionResult, CallHierarchyItem, CodeAction, Definition, HoverInfo, Indexed,
-        PrepareRenameResult, RenameResult,
+        CallHierarchyItem, Definition, HoverInfo, Indexed, PrepareRenameResult, RenameResult,
     };
     use crate::models::symbol::SymbolKind;
 
@@ -1106,19 +1105,12 @@ pub(crate) mod tests {
         ) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError> {
             unreachable!()
         }
-        async fn code_actions(
+        async fn quick_fixes(
             &self,
             _file: &Path,
             _line: u32,
             _column: u32,
-        ) -> Result<Vec<CodeAction>, LspError> {
-            unreachable!()
-        }
-        async fn apply_code_action(
-            &self,
-            _file: &Path,
-            _action: &CodeAction,
-        ) -> Result<ApplyActionResult, LspError> {
+        ) -> Result<Vec<String>, LspError> {
             unreachable!()
         }
     }

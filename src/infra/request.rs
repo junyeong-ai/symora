@@ -1,4 +1,4 @@
-//! The command or MCP tool call the running work answers: when it began, and
+//! The command the running work answers: when it began, and
 //! the facts its queries learned that its whole response states.
 //!
 //! A daemon serves the request's queries one RPC at a time, so each RPC is

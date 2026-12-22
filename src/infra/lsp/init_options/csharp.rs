@@ -41,8 +41,8 @@ pub(super) fn csharp_init_options(root: &Path) -> Value {
                 "**/bin/**/*",
                 "**/obj/**/*"
             ],
-            // Derived from the native-index ignore policy so OmniSharp and the
-            // index agree on which files exist (see init_options/exclude.rs).
+            // Derived from the project's ignore policy so OmniSharp and symora's
+            // walk agree on which files exist (see init_options/exclude.rs).
             "excludeSearchPatterns": lsp_exclude_search_patterns(root)
         },
         "RenameOptions": {

@@ -1,14 +1,13 @@
 //! Writing an edit: the checks a target passes first, an atomic
-//! replacement checked against the content it was planned on, the
-//! project-wide edit lock, and the refresh of what answers about the files.
+//! replacement checked against the content it was planned on, and the
+//! project-wide edit lock.
 
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result};
 
-use crate::app::App;
 use crate::infra::file_lock::FileLock;
 
 use super::stale_revision;
@@ -41,20 +40,6 @@ pub(super) fn validate_file_for_edit(path: &Path, for_write: bool) -> Result<()>
     Ok(())
 }
 
-/// Write `content` to `target` atomically: stage into a dotfile in the
-/// target's directory, fsync, carry the target's permissions over, rename
-/// into place, then best-effort fsync the directory to make the rename
-/// durable. A crash at any point can never leave a truncated source file —
-/// the worst case is an orphaned staging file, which the drop guard removes
-/// on every in-process failure path. Staging next to the target (not in a
-/// temp dir) keeps the rename on one filesystem, where it is atomic.
-///
-/// It replaces whatever the target holds, so it is for host configuration
-/// alone; a source edit goes through [`write_file`].
-pub(crate) fn atomic_write(target: &Path, content: &str) -> Result<()> {
-    write_file(target, content, None)
-}
-
 /// The project's one edit at a time, held from resolving what to edit to the
 /// last write. Standard input is read before it is taken, or a slow writer
 /// keeps every other edit out; a dry run takes none.
@@ -68,9 +53,17 @@ pub(crate) fn lock_edits(root: &Path) -> Result<FileLock> {
     }
 }
 
-/// [`atomic_write`], refused where the target no longer holds `expected`, the
-/// content the edit was planned on.
-pub(crate) fn write_file(target: &Path, content: &str, expected: Option<&str>) -> Result<()> {
+/// Write `content` to `target` atomically: stage into a dotfile in the
+/// target's directory, fsync, carry the target's permissions over, rename
+/// into place, then best-effort fsync the directory to make the rename
+/// durable. A crash at any point can never leave a truncated source file —
+/// the worst case is an orphaned staging file, which the drop guard removes
+/// on every in-process failure path. Staging next to the target (not in a
+/// temp dir) keeps the rename on one filesystem, where it is atomic.
+///
+/// It is refused where the target no longer holds `expected`, the content the
+/// edit was planned on.
+pub(crate) fn write_file(target: &Path, content: &str, expected: &str) -> Result<()> {
     let target = target
         .canonicalize()
         .unwrap_or_else(|_| target.to_path_buf());
@@ -86,14 +79,11 @@ pub(crate) fn write_file(target: &Path, content: &str, expected: Option<&str>) -
         fs::set_permissions(staging.path(), meta.permissions())?;
     }
     staging.as_file().sync_all()?;
-    if let Some(expected) = expected {
-        let current = fs::read_to_string(&target)?;
-        if current != expected {
-            anyhow::bail!(stale_revision(format!(
-                "{} changed while the edit was being prepared",
-                target.display()
-            )));
-        }
+    if fs::read_to_string(&target)? != expected {
+        anyhow::bail!(stale_revision(format!(
+            "{} changed while the edit was being prepared",
+            target.display()
+        )));
     }
     staging
         .persist(&target)
@@ -102,23 +92,6 @@ pub(crate) fn write_file(target: &Path, content: &str, expected: Option<&str>) -
         let _ = dir.sync_all();
     }
     Ok(())
-}
-
-/// Best-effort post-write catch-up for everything that answers about
-/// files, through the same `StoreService`/`LspService` the rest of the
-/// command layer uses — so it honors daemon/direct mode instead of
-/// reaching for the daemon directly. The store re-extracts each file's
-/// rows from the bytes just written (or drops them, if the file no longer
-/// exists), so a search immediately after an edit sees the new content —
-/// a store that was never built stays untouched. The LSP layer is told
-/// the same files changed, so cached workspace answers expire and a live
-/// server's overlay is synced and saved (fresh diagnostics on a warm
-/// daemon). Failures are logged, never fail the edit that already landed.
-pub(crate) async fn refresh_store_files(app: &App, files: &[PathBuf]) {
-    if let Err(e) = app.store.refresh_files(files).await {
-        tracing::warn!("Store refresh failed after edit: {e}");
-    }
-    app.lsp.note_files_edited(files).await;
 }
 
 #[cfg(test)]
@@ -141,12 +114,12 @@ mod tests {
             .path()
             .join(format!(".a.py.symora-edit.{}", std::process::id()));
         fs::write(&foreign, "owned by another operation").unwrap();
-        atomic_write(&target, "current").unwrap();
+        write_file(&target, "current", "original").unwrap();
         assert_eq!(
             fs::read_to_string(&foreign).unwrap(),
             "owned by another operation"
         );
-        let error = write_file(&target, "replacement", Some("original")).unwrap_err();
+        let error = write_file(&target, "replacement", "original").unwrap_err();
         assert_eq!(
             crate::cli::OutputError::from(error).code,
             crate::cli::errors::ErrorCode::Conflict
@@ -164,23 +137,23 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_round_trips_content_including_crlf() {
+    fn a_write_round_trips_content_including_crlf() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("file.rs");
         fs::write(&target, "old").unwrap();
 
         let content = "fn main() {}\r\nfn aux() {}\r\n";
-        atomic_write(&target, content).unwrap();
+        write_file(&target, content, "old").unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), content);
     }
 
     #[test]
-    fn atomic_write_leaves_no_staging_file_behind() {
+    fn a_write_leaves_no_staging_file_behind() {
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("file.rs");
         fs::write(&target, "old").unwrap();
 
-        atomic_write(&target, "new").unwrap();
+        write_file(&target, "new", "old").unwrap();
         let leftovers: Vec<_> = fs::read_dir(dir.path())
             .unwrap()
             .filter_map(|e| e.ok())
@@ -191,7 +164,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_preserves_target_permissions() {
+    fn a_write_preserves_target_permissions() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -199,21 +172,21 @@ mod tests {
         fs::write(&target, "#!/bin/sh\n").unwrap();
         fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
 
-        atomic_write(&target, "#!/bin/sh\necho hi\n").unwrap();
+        write_file(&target, "#!/bin/sh\necho hi\n", "#!/bin/sh\n").unwrap();
         let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
     }
 
     #[cfg(unix)]
     #[test]
-    fn atomic_write_edits_through_a_symlink() {
+    fn a_write_edits_through_a_symlink() {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().join("real.rs");
         let link = dir.path().join("link.rs");
         fs::write(&real, "old").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        atomic_write(&link, "new").unwrap();
+        write_file(&link, "new", "old").unwrap();
         // The link must still be a symlink and the real file must hold the
         // new content — a rename onto the link itself would sever it.
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());

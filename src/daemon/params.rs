@@ -39,48 +39,9 @@ pub(crate) struct WorkspaceSymbolParams {
     pub language: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
-pub(crate) struct ApplyActionParams {
-    pub file: String,
-    pub action: serde_json::Value,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SearchSymbolsParams {
-    pub query: String,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    #[serde(default)]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub language: Option<String>,
-    #[serde(default)]
-    pub within: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct SearchContentParams {
-    pub query: String,
-    #[serde(default)]
-    pub limit: Option<usize>,
-    /// The language domain the search covers; the store answers for
-    /// exactly this set.
-    #[serde(default)]
-    pub languages: Vec<String>,
-}
-
-/// A batch of files symora just wrote — shared by `refresh_files` (store
-/// re-index) and `note_files_edited` (LSP-layer note), so multi-file
-/// operations (rename, actions apply) cost one request, not one per file.
+/// A batch of files symora just wrote, so a rename costs one request, not
+/// one per file.
 #[derive(Debug, Deserialize)]
 pub(crate) struct EditedFilesParams {
     pub files: Vec<String>,
-}
-
-#[derive(Debug, Deserialize)]
-pub(crate) struct IndexBuildParams {
-    #[serde(default)]
-    pub force: bool,
-    #[serde(default)]
-    pub languages: Option<Vec<String>>,
 }

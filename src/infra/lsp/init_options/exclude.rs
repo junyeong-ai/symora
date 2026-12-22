@@ -1,27 +1,27 @@
 //! LSP `exclude`-style globs derived from the project's ignore policy.
 //!
-//! A language server's workspace scan and Symora's native index must agree on
-//! which *directories* they walk (CLAUDE.md invariant 3). When they disagree,
-//! `refs` / `impact` count call sites in directories the index never walked — a
-//! git worktree a host project parks under a dotted dir, a vendored copy — and
-//! inflate the very coverage numbers an agent trusts. So the `exclude` handed
-//! to a server is derived from the [`FileFilter`] policy the index uses, never
-//! a hand-maintained per-language literal that drifts from it.
+//! A language server's workspace scan and symora's own walk must agree on
+//! which *directories* they read. When they disagree, `refs` / `impact` count
+//! call sites in directories no symbol search reads — a git worktree a host
+//! project parks under a dotted dir, a vendored copy — and inflate the very
+//! coverage numbers an agent trusts. So the `exclude` handed to a server is
+//! derived from the [`FileFilter`] policy the walk uses, never a
+//! hand-maintained per-language literal that drifts from it.
 //!
 //! Scope: this projects DIRECTORY exclusions — the high-value divergence, where
 //! a whole vendored or build tree would otherwise be scanned. File-level ignore
-//! rules (`*.generated.ts`, a single gitignored file inside an indexed
+//! rules (`*.generated.ts`, a single gitignored file inside a walked
 //! directory) are honored by [`FileFilter::is_ignored`] but deliberately NOT
 //! projected: most servers cannot express a file-glob exclude faithfully, and a
 //! lossy mapping would mis-scope the scan — the precise failure invariant 4
 //! forbids. The residual divergence is bounded (a server may scan an individual
-//! file the index skips, never a whole tree) and is the conservative trade.
+//! file the walk skips, never a whole tree) and is the conservative trade.
 //!
 //! The projection mirrors the three tiers `FileFilter::is_ignored` applies — the
 //! hidden-directory class, the built-in default directories (only when the
-//! project ships no `.gitignore`, exactly as the index gates them), and the
+//! project ships no `.gitignore`, exactly as the walk gates them), and the
 //! project's own `.gitignore` / `.symora/ignore` directories, found by walking
-//! the tree with the same predicate the index uses (so a directory ignored only
+//! the tree with that same predicate (so a directory ignored only
 //! by a nested `.gitignore` is excluded too).
 //!
 //! A name-only rule (`build/`) — or a built-in default — projects to `**/build`
@@ -29,9 +29,9 @@
 //! predicate, which ignores the name wherever it sits. An anchored rule
 //! (`/build/`, `deep/buried/`) projects to its exact root-relative path
 //! (`build`, `deep/buried`) — NOT `**/build` — so the server excludes the same
-//! single directory the index does, never a same-named directory elsewhere the
-//! index still walks. `FileFilter::dir_name_ignored_anywhere` distinguishes the
-//! two, keeping the exclude and the index in exact agreement (invariant 3).
+//! single directory the walk does, never a same-named directory elsewhere that
+//! is still walked. `FileFilter::dir_name_ignored_anywhere` distinguishes the
+//! two, keeping the exclude and the walk in exact agreement.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -42,7 +42,7 @@ use crate::infra::file_filter::{DEFAULT_IGNORE_PATTERNS, FileFilter};
 /// language server's `exclude` expects. A name-only ignore becomes `**/<name>`
 /// (so a nested or future copy is excluded too); an anchored or negation-carved
 /// rule becomes the directory's exact root-relative path, so the server never
-/// over-excludes a directory the index still walks. Returned sorted for a stable
+/// over-excludes a directory that is still walked. Returned sorted for a stable
 /// `initializationOptions` payload.
 pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
     let filter = FileFilter::new(root);
@@ -50,14 +50,14 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
 
     // Tier 1 — every hidden directory, in one glob. Keeps a server out of
     // `.git`, `.venv`, and any `.<tool>/…` working tree (the dotted dir a host
-    // project parks git worktrees under). Unconditional, mirroring the index's
+    // project parks git worktrees under). Unconditional, mirroring the walk's
     // always-on exclusion of hidden entries (and pyright's own default).
     globs.insert("**/.*".to_string());
 
     // Tier 2 — the built-in default directories, applied ONLY when the project
     // ships no root `.gitignore` (`FileFilter::has_gitignore()` is false), exactly
     // as `FileFilter::is_ignored` gates them: a project with a root `.gitignore`
-    // is trusted to declare its own ignores, so the index walks a tracked
+    // is trusted to declare its own ignores, so a search reads a tracked
     // `vendor/`/`build/` and the server must not exclude it. Emitted statically
     // so a default dir not yet
     // on disk (a `node_modules` created after init) is still excluded. Names
@@ -72,14 +72,14 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
     }
 
     // Tier 3 — the project's own ignores (`.gitignore` / `.symora/ignore`),
-    // found by walking the tree with the SAME predicate the index walks with,
+    // found by walking the tree with the SAME predicate a search walks with,
     // so the two exclude the identical set — including a directory ignored only
     // by a nested `.gitignore`, which a top-level scan would miss. A name-only
     // rule projects to `**/<name>` ONLY when every directory of that name is
     // ignored; if a same-named directory is left un-ignored — by an anchored
     // rule (`/build/`) or a negation (`build/` then `!src/build/`) — the
     // any-depth glob would over-exclude it, so that directory projects to its
-    // exact root-relative path, keeping the exclude and the index in lockstep.
+    // exact root-relative path, keeping the exclude and the walk in lockstep.
     //
     // This is a point-in-time projection of the tree as it exists now; it is
     // re-derived whenever a server (re)starts. The `ignore` crate exposes only a
@@ -111,8 +111,8 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
 /// negation (`build/` then `!src/build/`) projects to the exact path instead of
 /// an over-broad glob. An excluded subtree is recorded whole and never walked
 /// into. Reusing [`FileFilter::is_ignored`] is what keeps the LSP exclude and
-/// the native index in lockstep. Symlinked directories are not followed —
-/// matching the index's own walk and ruling out cycles.
+/// symora's walk in lockstep. Symlinked directories are not followed —
+/// matching that walk and ruling out cycles.
 fn collect_ignored_dirs(
     filter: &FileFilter,
     root: &Path,
@@ -215,7 +215,7 @@ mod tests {
 
     #[test]
     fn applies_default_directories_without_a_gitignore() {
-        // No `.gitignore` → the index's default-pattern fallback fires, so the
+        // No `.gitignore` → the walk's default-pattern fallback fires, so the
         // projection must too.
         let globs = lsp_exclude_globs(TempDir::new().unwrap().path());
         assert!(globs.contains(&"**/node_modules".to_string()));
@@ -235,9 +235,9 @@ mod tests {
 
     #[test]
     fn gitignore_present_suppresses_built_in_defaults() {
-        // The native index applies no built-in defaults once a root `.gitignore`
+        // The walk applies no built-in defaults once a root `.gitignore`
         // exists (FileFilter::is_ignored gates them on `has_gitignore()`), so a
-        // tracked, default-named dir (`vendor/`) stays indexed — and the
+        // tracked, default-named dir (`vendor/`) stays walked — and the
         // projection must NOT exclude it. Only the project's own ignore does.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
@@ -268,7 +268,7 @@ mod tests {
     #[test]
     fn nested_gitignore_directories_are_covered_by_the_walk() {
         // The Tier-3 walk descends `deep/` and finds `buried` even though no
-        // top-level scan would — so the LSP exclude and the index agree on it.
+        // top-level scan would — so the LSP exclude and the walk agree on it.
         // `/deep/buried/` is path-anchored, so the glob is the exact relative
         // path, NOT `**/buried` (which would over-exclude any `buried` dir).
         let temp = TempDir::new().unwrap();
@@ -285,8 +285,8 @@ mod tests {
     fn anchored_root_rule_excludes_only_the_root_dir_not_nested_namesakes() {
         // `/build/` (anchored) ignores ONLY the root `build/`. The projection
         // must be the exact path `build`, never `**/build` — otherwise the
-        // server would exclude a tracked, indexed `src/vendor/build/` the index
-        // still walks, and `refs`/`impact` would disagree across modes (inv. 3).
+        // server would exclude a tracked `src/vendor/build/` a search still
+        // reads, and `refs`/`impact` would leave out what the search finds.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         fs::write(root.join(".gitignore"), "/build/\n").unwrap();
@@ -300,16 +300,16 @@ mod tests {
         );
         assert!(
             !globs.contains(&"**/build".to_string()),
-            "must not over-exclude the indexed nested src/vendor/build"
+            "must not over-exclude the tracked nested src/vendor/build"
         );
     }
 
     #[test]
     fn symora_ignore_directories_are_projected_like_gitignore() {
-        // `.symora/ignore` is the second ignore source the index honors; the
+        // `.symora/ignore` is the second ignore source the walk honors; the
         // projection must cover it too (the walk's `is_ignored` and the
         // anchoring probe both consult it), or the exclude would drift from the
-        // index on a `.symora/ignore`-only rule.
+        // walk on a `.symora/ignore`-only rule.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         fs::create_dir_all(root.join(".symora")).unwrap();
@@ -322,11 +322,11 @@ mod tests {
 
     #[test]
     fn negated_subdirectory_is_not_over_excluded() {
-        // `build/` then `!src/build/`: the index ignores the root `build/` but
+        // `build/` then `!src/build/`: the walk ignores the root `build/` but
         // KEEPS `src/build/` (the negation re-includes it). A name-only
         // `**/build` glob would over-exclude the kept `src/build/`, so the root
-        // `build/` must project to its exact path — the server and index then
-        // agree that `src/build/` is walked (invariant 3).
+        // `build/` must project to its exact path — the server and the walk
+        // then agree that `src/build/` is read.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         fs::write(root.join(".gitignore"), "build/\n!src/build/\n").unwrap();
@@ -347,7 +347,7 @@ mod tests {
     #[test]
     fn unanchored_rule_excludes_the_name_at_any_depth() {
         // `build/` (no leading slash) ignores `build` wherever it sits — the
-        // index ignores a nested one too, so `**/build` is exact, not broad.
+        // walk ignores a nested one too, so `**/build` is exact, not broad.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         fs::write(root.join(".gitignore"), "build/\n").unwrap();

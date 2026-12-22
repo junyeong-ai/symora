@@ -632,9 +632,7 @@ mod tests {
     use async_trait::async_trait;
 
     use crate::error::LspError;
-    use crate::models::lsp::{
-        ApplyActionResult, CodeAction, HoverInfo, Indexed, PrepareRenameResult, RenameResult,
-    };
+    use crate::models::lsp::{HoverInfo, Indexed, PrepareRenameResult, RenameResult};
     use crate::models::symbol::{Language, Location, SymbolKind};
 
     #[test]
@@ -871,19 +869,12 @@ mod tests {
         ) -> Result<crate::models::lsp::Indexed<Vec<CallHierarchyItem>>, LspError> {
             Err(self.failed())
         }
-        async fn code_actions(
+        async fn quick_fixes(
             &self,
             _file: &Path,
             _line: u32,
             _column: u32,
-        ) -> Result<Vec<CodeAction>, LspError> {
-            unreachable!()
-        }
-        async fn apply_code_action(
-            &self,
-            _file: &Path,
-            _action: &CodeAction,
-        ) -> Result<ApplyActionResult, LspError> {
+        ) -> Result<Vec<String>, LspError> {
             unreachable!()
         }
     }
@@ -1180,8 +1171,8 @@ mod tests {
             "/repo/src/a.rs",
             vec![body_symbol("alpha", file, 10, 12, "fn alpha() { 1 }")],
         )]);
-        // The item claims a different symbol at alpha's position — stale
-        // index drift; attaching alpha's body would be plausible-but-wrong.
+        // The item claims a different symbol at alpha's position — the
+        // file moved on; attaching alpha's body would be plausible-but-wrong.
         let mut callees = Some(Section::new(vec![callee_item("other", "src/a.rs", 10)]));
 
         apply_section_bodies(&stub, root, 1000, callees.as_mut(), None).await;

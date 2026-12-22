@@ -1,6 +1,6 @@
 # Symora — Agent Guide
 
-Symora is a code-intelligence backend that AI agents drive through a JSON-emitting CLI (`symora …`) and an MCP server (`symora mcp serve`). Both run one in-process command layer, so a command's behaviour and output are the same on either.
+Symora is a code-intelligence CLI (`symora …`) that AI agents drive from a shell, and every command answers in JSON. It keeps no copy of the source: grammars and language servers read the files as they are.
 
 ## Invariants
 
@@ -19,7 +19,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-Prose needs no build; check a changed example or output claim against the binary. The exceptions are the skill and the MCP playbook, which the binary embeds and tests check: run `cargo test`, and try the workflow the change affects. After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other.
+Prose needs no build; check a changed example or output claim against the binary. The exception is the skill, which the binary embeds and tests check: run `cargo test`, and try the workflow the change affects. After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other.
 
 A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, then:
 
@@ -46,10 +46,11 @@ Write a test so that it can fail, and inject the defect once to see it:
 
 State a behaviour once, in the doc comment of the declaration that implements it. A guide or rule holds only what spans files or what an edit would break without warning. Do not repeat a doc comment, a test or a command inventory there.
 
-`.claude/skills/symora/SKILL.md` (CLI), `src/mcp/instructions.rs` and `src/mcp/tools/catalog.rs` (MCP) tell agents the same things for two surfaces: check a change to one against the others.
+`.claude/skills/symora/SKILL.md` tells an agent what neither a response nor `--help` says; what one of those can say belongs there instead.
 
 ## Anti-goals
 
 - A parallel command where an existing one can be extended.
 - A heuristic tuned from one example.
-- A compatibility shim. A changed index schema is rebuilt, and flags change outright.
+- A compatibility shim. Flags and output change outright.
+- A stored index of the source. It has to be built for every work tree and is out of date after every edit; parsing only the files that spell the query needs neither.

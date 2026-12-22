@@ -2,10 +2,8 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::models::lsp::CodeActionKind;
 use crate::models::symbol::SymbolKind;
 use crate::models::{diagnostic, lsp, symbol};
-use crate::services::store::UnreadPath;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -357,29 +355,6 @@ pub struct ReferencesResponse {
     pub indexing: Option<lsp::IndexingDegradation>,
 }
 
-/// A store search's payload: rows plus the coverage they were read under,
-/// from one store snapshot — the wire form of `store::SearchPage`.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct SearchResponse<T> {
-    pub count: usize,
-    pub items: Vec<T>,
-    /// The files backing `items` that changed since they were indexed. Named
-    /// rather than a flag because a caller that filters the page narrows the
-    /// question to the files its answer kept — a distinction the direct path
-    /// makes, so the wire has to carry it too.
-    #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
-    pub stale_files: Vec<String>,
-    #[serde(default, skip_serializing_if = "<[String]>::is_empty")]
-    pub covered: Vec<String>,
-    pub currency: crate::services::store::TreeCurrency,
-    /// Paths the build behind this page could not read. They qualify
-    /// `covered` — the languages named there are indexed only in part while
-    /// any remain — so they have to cross with them, or the daemon path
-    /// would vouch for a coverage the direct path knows is partial.
-    #[serde(default, skip_serializing_if = "<[UnreadPath]>::is_empty")]
-    pub unread_paths: Vec<UnreadPath>,
-}
-
 #[derive(Debug, Serialize, Deserialize)]
 pub struct DefinitionResponse {
     pub definition: Option<Location>,
@@ -452,49 +427,6 @@ pub struct RenameResponse {
     pub changes: Option<Vec<FileChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CodeActionsResponse {
-    pub count: usize,
-    pub actions: Vec<CodeAction>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodeAction {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_hash: Option<u64>,
-    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
-    pub document_hashes: std::collections::HashMap<String, u64>,
-    pub title: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
-    #[serde(default)]
-    pub is_preferred: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ApplyActionResponse {
-    pub changes: Vec<FileChange>,
-}
-
-impl From<CodeAction> for lsp::CodeAction {
-    fn from(val: CodeAction) -> Self {
-        Self {
-            expected_hash: val.expected_hash,
-            document_hashes: val.document_hashes,
-            title: val.title,
-            kind: CodeActionKind::from(val.kind.as_deref()),
-            is_preferred: val.is_preferred,
-            diagnostics: val.diagnostics,
-            edit: None,
-            data: val.data,
-        }
-    }
 }
 
 // Response builder From impls for dispatch simplification
@@ -620,26 +552,6 @@ impl From<diagnostic::DiagnosticsReport> for DiagnosticsResponse {
     }
 }
 
-impl CodeActionsResponse {
-    pub fn from_actions(actions: Vec<lsp::CodeAction>) -> Self {
-        Self {
-            count: actions.len(),
-            actions: actions
-                .iter()
-                .map(|a| CodeAction {
-                    expected_hash: a.expected_hash,
-                    document_hashes: a.document_hashes.clone(),
-                    title: a.title.clone(),
-                    kind: Some(a.kind.to_string()),
-                    is_preferred: a.is_preferred,
-                    diagnostics: a.diagnostics.clone(),
-                    data: a.data.clone(),
-                })
-                .collect(),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -649,29 +561,6 @@ mod tests {
     /// The computation-time indexing marker must survive the daemon wire
     /// (INV3: daemon and direct answers carry the same disclosure), and a
     /// complete answer must omit the field rather than ship filler.
-    #[test]
-    fn code_action_snapshots_survive_the_daemon_wire() {
-        let action = lsp::CodeAction {
-            expected_hash: Some(42),
-            document_hashes: std::collections::HashMap::from([(
-                "file:///other.rs".to_string(),
-                84,
-            )]),
-            title: "Fix".to_string(),
-            kind: CodeActionKind::QuickFix,
-            is_preferred: false,
-            diagnostics: Vec::new(),
-            edit: None,
-            data: None,
-        };
-        let response = CodeActionsResponse::from_actions(vec![action]);
-        let encoded = serde_json::to_value(response).unwrap();
-        let decoded: CodeActionsResponse = serde_json::from_value(encoded).unwrap();
-        let restored: lsp::CodeAction = decoded.actions.into_iter().next().unwrap().into();
-        assert_eq!(restored.expected_hash, Some(42));
-        assert_eq!(restored.document_hashes["file:///other.rs"], 84);
-    }
-
     /// `served_as` asks about a declaration where any definition the server
     /// names is that declaration, so the daemon must carry every one.
     #[test]

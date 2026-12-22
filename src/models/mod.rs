@@ -7,7 +7,6 @@ pub mod symbol;
 pub use config::SymoraConfig;
 pub use diagnostic::Diagnostic;
 pub use lsp::{
-    ApplyActionResult, CallHierarchyItem, CodeAction, CodeActionKind, FileChangeWithEdits,
-    HoverInfo, Position, Range, RenameResult, TextEdit, WorkspaceEdit,
+    CallHierarchyItem, FileChangeWithEdits, HoverInfo, Position, Range, RenameResult, TextEdit,
 };
 pub use symbol::{Language, Location, Symbol, SymbolKind};

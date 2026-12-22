@@ -1,7 +1,6 @@
 //! The open-file limit of a process that serves until stopped.
 //!
-//! A process that answers until stopped — `daemon serve`, `mcp serve` —
-//! holds every project it serves: a file watch per project, and the pipes and
+//! A process that answers until stopped — `daemon serve` — holds every project it serves: a file watch per project, and the pipes and
 //! sockets of every language server. The soft `RLIMIT_NOFILE` it inherits is
 //! often far below what the hard limit allows (256 is a common macOS
 //! default), and on macOS notify's FSEvents backend refuses more watch roots

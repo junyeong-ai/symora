@@ -1,31 +1,64 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::OnceLock;
 
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Node, Parser, Query, QueryCursor, Tree};
 
-use crate::infra::ast::LineStarts;
-use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
+use crate::infra::ast::{LineStarts, grammar};
+use crate::models::symbol::{Language, Location, PathPattern, Symbol, SymbolKind};
 
-/// A parser and its compiled extraction query for one language, built the
+/// A grammar and its compiled extraction query for one language, built the
 /// first time a file of that language is read and kept for every later one:
 /// query compilation is the dominant cost of a read otherwise, and a process
-/// that reads one language need not compile the others.
+/// that reads one language need not compile the others. A parser is not kept:
+/// it is cheap to make, and one shared by every read would parse one file at a
+/// time.
 struct LanguageEntry {
-    parser: Mutex<Parser>,
+    grammar: tree_sitter::Language,
     query: Query,
     /// The query's `@symbol` capture, the declaration a match reads; a
     /// pattern can capture more to compare in a predicate.
     declaration: u32,
 }
 
-/// Tree-sitter declaration extraction: the index's symbol rows, and the
+/// Tree-sitter declaration extraction: a symbol search's rows, and the
 /// grammar's answer wherever a language server does not read a file. One
 /// registry maps each supported language to its parser and compiled query;
 /// adding a language is one `EXTRACTORS` row.
 pub struct SymbolExtractor {
     languages: HashMap<Language, OnceLock<Option<LanguageEntry>>>,
+}
+
+/// The words of a symbol query, without which a file declares nothing the
+/// query finds: extraction names a declaration, and what holds it, by the text
+/// that writes them, so a file spelling none of a word needs no parse.
+///
+/// A word is a run of letters, digits and underscores, compared without ASCII
+/// case as a query is. What joins the runs is not asked for: a path separator
+/// is symora's own, and a name can be written with other spacing than it is
+/// read with.
+pub struct NameWords(Vec<String>);
+
+impl NameWords {
+    pub fn of(query: &str) -> Self {
+        Self(
+            PathPattern::parse(query)
+                .path
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|word| !word.is_empty())
+                .map(str::to_ascii_lowercase)
+                .collect(),
+        )
+    }
+
+    pub fn are_spelled_in(&self, content: &str) -> bool {
+        if self.0.is_empty() {
+            return true;
+        }
+        let content = content.to_ascii_lowercase();
+        self.0.iter().all(|word| content.contains(word))
+    }
 }
 
 impl Default for SymbolExtractor {
@@ -34,99 +67,33 @@ impl Default for SymbolExtractor {
     }
 }
 
-/// Every language this binary extracts symbols from, with the grammar that
-/// parses it and the query that reads its declarations. One row per language:
-/// adding one is a row, and the digest below is taken from the same place, so
-/// a query cannot change without the indexes it produced being retired.
-const EXTRACTORS: &[(Language, fn() -> tree_sitter::Language, &str)] = &[
-    (
-        Language::Rust,
-        || tree_sitter_rust::LANGUAGE.into(),
-        RUST_QUERY,
-    ),
-    (Language::Go, || tree_sitter_go::LANGUAGE.into(), GO_QUERY),
-    (
-        Language::Python,
-        || tree_sitter_python::LANGUAGE.into(),
-        PYTHON_QUERY,
-    ),
-    (
-        Language::TypeScript,
-        || tree_sitter_typescript::LANGUAGE_TSX.into(),
-        TYPESCRIPT_QUERY,
-    ),
-    (
-        Language::JavaScript,
-        || tree_sitter_javascript::LANGUAGE.into(),
-        JAVASCRIPT_QUERY,
-    ),
-    (
-        Language::Java,
-        || tree_sitter_java::LANGUAGE.into(),
-        JAVA_QUERY,
-    ),
-    (
-        Language::Kotlin,
-        || tree_sitter_kotlin_sg::LANGUAGE.into(),
-        KOTLIN_QUERY,
-    ),
-    (
-        Language::Cpp,
-        || tree_sitter_cpp::LANGUAGE.into(),
-        CPP_QUERY,
-    ),
-    (
-        Language::CSharp,
-        || tree_sitter_c_sharp::LANGUAGE.into(),
-        CSHARP_QUERY,
-    ),
-    (
-        Language::PHP,
-        || tree_sitter_php::LANGUAGE_PHP.into(),
-        PHP_QUERY,
-    ),
-    (
-        Language::Ruby,
-        || tree_sitter_ruby::LANGUAGE.into(),
-        RUBY_QUERY,
-    ),
-    (
-        Language::Bash,
-        || tree_sitter_bash::LANGUAGE.into(),
-        BASH_QUERY,
-    ),
-    (
-        Language::Lua,
-        || tree_sitter_lua::LANGUAGE.into(),
-        LUA_QUERY,
-    ),
-    (
-        Language::Swift,
-        || tree_sitter_swift::LANGUAGE.into(),
-        SWIFT_QUERY,
-    ),
-    (
-        Language::Scala,
-        || tree_sitter_scala::LANGUAGE.into(),
-        SCALA_QUERY,
-    ),
-    (
-        Language::Dart,
-        || tree_sitter_dart::LANGUAGE.into(),
-        DART_QUERY,
-    ),
-    (
-        Language::Terraform,
-        || tree_sitter_hcl::LANGUAGE.into(),
-        TERRAFORM_QUERY,
-    ),
+/// Every language this binary extracts symbols from, with the query that reads
+/// its declarations: adding one is a row.
+const EXTRACTORS: &[(Language, &str)] = &[
+    (Language::Rust, RUST_QUERY),
+    (Language::Go, GO_QUERY),
+    (Language::Python, PYTHON_QUERY),
+    (Language::TypeScript, TYPESCRIPT_QUERY),
+    (Language::JavaScript, JAVASCRIPT_QUERY),
+    (Language::Java, JAVA_QUERY),
+    (Language::Kotlin, KOTLIN_QUERY),
+    (Language::Cpp, CPP_QUERY),
+    (Language::CSharp, CSHARP_QUERY),
+    (Language::PHP, PHP_QUERY),
+    (Language::Ruby, RUBY_QUERY),
+    (Language::Bash, BASH_QUERY),
+    (Language::Lua, LUA_QUERY),
+    (Language::Swift, SWIFT_QUERY),
+    (Language::Scala, SCALA_QUERY),
+    (Language::Dart, DART_QUERY),
+    (Language::Terraform, TERRAFORM_QUERY),
 ];
 
 impl SymbolExtractor {
     pub fn new() -> Self {
         let languages = EXTRACTORS
             .iter()
-            .map(|(language, _, _)| (*language, OnceLock::new()))
+            .map(|(language, _)| (*language, OnceLock::new()))
             .collect();
         Self { languages }
     }
@@ -138,54 +105,18 @@ impl SymbolExtractor {
         self.languages
             .get(&language)?
             .get_or_init(|| {
-                let (_, grammar, query) = EXTRACTORS
+                let (_, query) = EXTRACTORS
                     .iter()
-                    .find(|(registered, _, _)| *registered == language)?;
-                compile(grammar(), query)
+                    .find(|(registered, _)| *registered == language)?;
+                compile(grammar(language)?, query)
             })
             .as_ref()
     }
 
-    /// What this binary's extraction would make of a file, as one value.
-    ///
-    /// The index records it, because rows are only as good as the extractor
-    /// that produced them: a file whose bytes have not changed is skipped by a
-    /// rebuild, so an index built by another extractor would keep serving its
-    /// rows — an answer short by exactly the declaration forms the new one was
-    /// written to reach, with nothing to say so. The extractor is its grammars,
-    /// its queries and the code that reads their matches, which the release
-    /// stands for, so a build made by another release or under another query
-    /// is retired.
-    pub fn extraction_digest() -> u64 {
-        let described = EXTRACTORS
-            .iter()
-            .map(|(language, grammar, query)| {
-                let grammar = grammar();
-                format!(
-                    "{}\u{1}{}\u{1}{}\u{1}{:?}\u{1}{query}",
-                    env!("CARGO_PKG_VERSION"),
-                    language.lsp_id(),
-                    grammar.abi_version(),
-                    grammar.metadata().map(|metadata| (
-                        metadata.major_version,
-                        metadata.minor_version,
-                        metadata.patch_version
-                    )),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\u{2}");
-        crate::infra::hash_content(&described)
-    }
-
-    /// Languages with a compiled-in index extractor.
+    /// Languages with a compiled-in extractor.
     pub fn supported_languages() -> &'static [Language] {
-        static LANGUAGES: std::sync::LazyLock<Vec<Language>> = std::sync::LazyLock::new(|| {
-            EXTRACTORS
-                .iter()
-                .map(|(language, _, _)| *language)
-                .collect()
-        });
+        static LANGUAGES: std::sync::LazyLock<Vec<Language>> =
+            std::sync::LazyLock::new(|| EXTRACTORS.iter().map(|(language, _)| *language).collect());
         &LANGUAGES
     }
 
@@ -195,7 +126,7 @@ impl SymbolExtractor {
 
     /// The process-wide extractor. Grammars and their queries are compiled
     /// into the binary and their compilation is the dominant per-call cost,
-    /// so they are built once rather than per store or per call.
+    /// so they are built once rather than per call.
     pub fn shared() -> &'static Self {
         static SHARED: std::sync::LazyLock<SymbolExtractor> =
             std::sync::LazyLock::new(SymbolExtractor::new);
@@ -570,7 +501,8 @@ impl SymbolExtractor {
     /// what its proved blanks give.
     fn parse(&self, content: &str, language: Language) -> Option<Tree> {
         let entry = self.entry(language)?;
-        let mut parser = entry.parser.lock().ok()?;
+        let mut parser = Parser::new();
+        parser.set_language(&entry.grammar).ok()?;
         let mut tree = parser.parse(content, None)?;
         if language == Language::Cpp {
             let mut blanked: Option<Vec<u8>> = None;
@@ -3369,17 +3301,15 @@ fn compile(ts_language: tree_sitter::Language, query_src: &str) -> Option<Langua
     // The grammar and its query are compiled into the binary, so compilation
     // is deterministic for a given build. A failure means a defective grammar
     // (an incompatible ABI or a query whose node types moved) — that one
-    // language reads nothing, so an unrelated language never loses indexing
-    // over it. The registration- and extraction-completeness tests fail
+    // language reads nothing, so an unrelated language never loses its
+    // declarations over it. The registration- and extraction-completeness tests fail
     // loudly when a language is missing or under-extracted, so a defective
-    // grammar surfaces as a targeted test failure rather than silent index
-    // loss.
-    let mut parser = Parser::new();
-    parser.set_language(&ts_language).ok()?;
+    // grammar surfaces as a targeted test failure rather than as an answer
+    // that holds nothing.
     let query = Query::new(&ts_language, query_src).ok()?;
     let declaration = query.capture_index_for_name("symbol")?;
     Some(LanguageEntry {
-        parser: Mutex::new(parser),
+        grammar: ts_language,
         query,
         declaration,
     })
@@ -3433,9 +3363,7 @@ fn extract_declaration(
 
     // Anchor the symbol at its NAME, not the item start: `refs`/`def` on a
     // leading keyword (`pub`, `fn`, an attribute line) resolve to the wrong
-    // symbol or nothing, and a name-span position also lets the index and the
-    // LSP workspace pass dedup to a single row (both then point at the same
-    // identifier). The declaration node supplies the surrounding range, so a
+    // symbol or nothing. The declaration node supplies the surrounding range, so a
     // body is sliced from the same two fields a document-symbol answer fills.
     let declaration = declaration_node(node, language);
     let statement = (language == Language::Bash)
@@ -4299,7 +4227,7 @@ fn extract_container_path(
     // module never widens it to `Outer/Inner/method`, and a module-level item
     // stays bare. This matches what the LSP workspace surface can report (a
     // method's container is its nearest type; outer types and namespaces are
-    // flattened away there), so a name_path round-trips across the index,
+    // flattened away there), so a name_path round-trips across the grammar,
     // documentSymbol, and workspace surfaces. Modules/namespaces/packages
     // qualify nothing and are skipped on the way up to that nearest type.
     //
@@ -4618,8 +4546,7 @@ fn extract_name_and_kind(
 /// comment or the package's SDK constraint sets it (the latter through the
 /// `.dart_tool/package_config.json` that `pub get` writes), `factory() {}` is
 /// a method named `factory`, which this reads as a constructor. The version is
-/// not read: a file's declarations are read from its own text, which is what
-/// the index keys them by.
+/// not read: a file's declarations are read from its own text.
 fn dart_constructor_name(node: Node, content: &str) -> Option<String> {
     let factory = match node.kind() {
         "constructor_signature" | "constant_constructor_signature"
@@ -4951,8 +4878,7 @@ fn find_name_node(node: Node, language: Language) -> Option<Node> {
     // `<` its type parameters open with (`class C<T>(T x)`), or else the `(`
     // its parameters open with (`class C(int x)`). Its syntax includes the
     // class's name, and that name is the class's place: a position names one
-    // declaration wherever it is the key, as in the index's rows and in the
-    // join of a server's symbols to the grammar's
+    // declaration wherever it is the key, as in the join of a server's symbols to the grammar's
     // ([`SymbolExtractor::complete_from_declarations`]). The analyzer selects
     // the class's name for both, and answers a position where a name ends as
     // it answers the name, so definition, hover, references and rename at the
@@ -6246,12 +6172,7 @@ mod tests {
                     *expected,
                     "{language:?} {name}: {}",
                     extractor
-                        .entry(*language)
-                        .unwrap()
-                        .parser
-                        .lock()
-                        .unwrap()
-                        .parse(source, None)
+                        .parse(source, *language)
                         .unwrap()
                         .root_node()
                         .to_sexp()
@@ -7768,6 +7689,25 @@ region     = "us-central1"
         }
     }
 
+    /// A search parses only the files that spell what it looks for, so a name
+    /// its source does not spell would be missing from every answer.
+    #[test]
+    fn every_extracted_path_is_spelled_in_its_source() {
+        let extractor = SymbolExtractor::new();
+        for fixture in DECLARATION_FIXTURES {
+            for symbol in
+                extractor.extract(Path::new(fixture.path), fixture.source, fixture.language)
+            {
+                assert!(
+                    NameWords::of(symbol.path()).are_spelled_in(fixture.source),
+                    "{} does not spell {}",
+                    fixture.path,
+                    symbol.path()
+                );
+            }
+        }
+    }
+
     /// A language whose extractor no fixture describes is one whose gaps
     /// nothing can find, so registering a grammar and writing its tour are
     /// one step.
@@ -7834,8 +7774,8 @@ region     = "us-central1"
     }
 
     /// A name position is the key of a declaration wherever one is looked up
-    /// by position: the index keeps one row per position, and a server's
-    /// symbol takes the extent of the declaration read at its name. Two
+    /// by position: a server's symbol takes the extent of the declaration
+    /// read at its name. Two
     /// declarations placed at one position leave one of them unanswered.
     #[test]
     fn no_two_declarations_a_fixture_writes_share_a_name_position() {
@@ -7865,7 +7805,7 @@ region     = "us-central1"
     fn every_query_pattern_reads_a_form_its_fixtures_write() {
         let extractor = SymbolExtractor::new();
         let mut unread = Vec::new();
-        for (language, _, query_src) in EXTRACTORS {
+        for (language, query_src) in EXTRACTORS {
             let query = &extractor.entry(*language).unwrap().query;
             let mut matched = vec![false; query.pattern_count()];
             for fixture in DECLARATION_FIXTURES
@@ -7916,33 +7856,18 @@ region     = "us-central1"
     /// `def` written inside `quote` is the same node as one that declares.
     const NO_EXTRACTOR: &[Language] = &[Language::Elixir];
 
-    /// Extraction reads a grammar's declaration nodes, so it can never reach a
-    /// language AST search does not parse. Which of those it does reach is a
-    /// decision, and every grammar in the binary makes it here: a new one
-    /// either extracts declarations or is named above with the reason it
-    /// cannot. Left implicit, a grammar added for `search ast` answers
-    /// `symbols` and `search symbols` with nothing and says only that its
-    /// language server is missing.
+    /// Every grammar in the binary either extracts declarations or is named
+    /// above with the reason it cannot. Left implicit, a grammar added for
+    /// `edit pattern` answers `symbols` and `search symbols` with nothing and
+    /// says only that its language server is missing.
     #[test]
-    fn every_parsed_language_decides_whether_it_extracts() {
-        let extracts = SymbolExtractor::supported_languages();
-        let parsed = crate::infra::ast::node_types::supported_languages();
-
-        for language in extracts {
-            assert!(
-                parsed.contains(language),
-                "{language:?} extracts symbols from a grammar AST search does not parse"
-            );
-            assert!(
-                !NO_EXTRACTOR.contains(language),
-                "{language:?} both extracts declarations and declines to"
-            );
-        }
-        for language in parsed {
-            assert!(
-                extracts.contains(language) || NO_EXTRACTOR.contains(language),
-                "{language:?} parses for AST search but neither extracts declarations nor \
-                 says why it cannot"
+    fn every_grammar_decides_whether_it_extracts() {
+        for language in Language::all() {
+            assert_eq!(
+                crate::infra::ast::grammar(language).is_some(),
+                SymbolExtractor::is_supported(language) != NO_EXTRACTOR.contains(&language),
+                "{language:?} has a grammar exactly when it extracts declarations or says why \
+                 it does not"
             );
         }
     }
@@ -11916,8 +11841,8 @@ void topLevel() {}
 
     /// Swift and Scala give a function-local binding the same node kind as a
     /// stored member, so the queries match members where they are declared.
-    /// Indexing a local would put a name in the index that names nothing a
-    /// caller can reach.
+    /// Extracting a local would answer a search with a name no caller can
+    /// reach.
     #[test]
     fn a_function_local_binding_is_not_a_member() {
         let extractor = SymbolExtractor::new();
@@ -11978,10 +11903,10 @@ type Alias = Foo;
         assert_eq!(kind("Alias"), Some(SymbolKind::Class));
     }
 
-    /// The cross-surface invariant: the tree-sitter index extractor, the LSP
+    /// The cross-surface invariant: the grammar extractor, the LSP
     /// self-type normalizer (`Symbol::normalize_symbol_name`), and the
     /// workspace-symbol path all key an impl method under the SAME container —
-    /// the single `Symbol::self_type_segment` rule the index now calls too — or
+    /// the single `Symbol::self_type_segment` rule — or
     /// a `name_path` copied from one surface fails against another
     /// (`symbols`/`edit`). Pins every self-type shape: nominal, generic,
     /// scoped/unscoped trait, structural (tuple/array/pointer/qualified),
@@ -12067,14 +11992,14 @@ type Alias = Foo;
             assert_eq!(
                 method.container.as_deref(),
                 expected,
-                "index container for {src:?}"
+                "container for {src:?}"
             );
             // The LSP normalizer reduces the same self type; an empty segment is
-            // the transparent (no-container) case the index represents as `None`.
+            // the transparent (no-container) case the extractor represents as `None`.
             let norm = Symbol::normalize_symbol_name(ra_label);
             let lsp_container = (!norm.is_empty()).then_some(norm.as_str());
             assert_eq!(lsp_container, expected, "LSP normalizer for {ra_label:?}");
-            // The stored name_path is the round-trip key the workspace producer
+            // The name_path is the round-trip key the workspace producer
             // rebuilds from the same container segment.
             let expected_path = match expected {
                 Some(c) => format!("{c}/m"),
@@ -12083,7 +12008,7 @@ type Alias = Foo;
             assert_eq!(
                 method.name_path.as_deref(),
                 Some(expected_path.as_str()),
-                "index name_path for {src:?}"
+                "name_path for {src:?}"
             );
         }
     }
@@ -12091,10 +12016,10 @@ type Alias = Foo;
     /// Modules organize but never qualify the addressing path: a method of a
     /// type nested in modules is keyed `Type/method` and a module-level free
     /// function bare — matching rust-analyzer's workspace-symbol container
-    /// (which omits the enclosing module) so the index path round-trips against
+    /// (which omits the enclosing module) so a path round-trips against
     /// `symbols`/`edit`. The module prefix the AST carries is dropped here.
     #[test]
-    fn index_drops_enclosing_module_from_name_path() {
+    fn an_enclosing_module_is_no_part_of_a_name_path() {
         let extractor = SymbolExtractor::new();
         let src = "mod a { mod b { struct Deep; impl Deep { fn m(&self) {} } fn free() {} } }";
         let symbols = extractor.extract(Path::new("a"), src, Language::Rust);
@@ -12151,11 +12076,11 @@ type Alias = Foo;
     /// by its IMMEDIATE container only — `Inner/method`, never
     /// `ns/Outer/Inner/method` — matching what clangd's workspace surface
     /// reports (`ns::Outer::Inner` → reduced to the nearest type `Inner`) so the
-    /// index path round-trips. The namespace drops out and the outer type does
+    /// path round-trips. The namespace drops out and the outer type does
     /// not widen the path; the enclosing type still qualifies the inner type
     /// itself (`Outer/Inner`).
     #[test]
-    fn index_keys_nested_type_member_by_immediate_container() {
+    fn a_nested_types_member_is_keyed_by_its_immediate_container() {
         let extractor = SymbolExtractor::new();
         let src = "namespace ns { class Outer { class Inner { void method(); }; void om(); }; }";
         let symbols = extractor.extract(Path::new("a"), src, Language::Cpp);
@@ -12181,13 +12106,13 @@ type Alias = Foo;
     }
 
     /// A `namespace`/`module` in every grammar must be path-transparent, like a
-    /// Rust `mod` — a class directly inside it stays bare on the index just as it
+    /// Rust `mod` — a class directly inside it stays bare in a search just as it
     /// does on the workspace/documentSymbol surfaces (which never report the
     /// namespace), so a copied path round-trips. Covers the node kinds beyond
     /// Rust/C++/Java: TS/JS `internal_module` (`namespace`/`module`) and C#
     /// `namespace_declaration`.
     #[test]
-    fn index_keeps_namespace_path_transparent_across_languages() {
+    fn a_namespace_is_no_part_of_a_name_path_in_any_language() {
         let extractor = SymbolExtractor::new();
         let path = |symbols: &[Symbol], name: &str| {
             symbols
@@ -12229,11 +12154,10 @@ type Alias = Foo;
     }
 
     /// A symbol's recorded position must land on its NAME identifier, not the
-    /// item's leading keyword — otherwise `refs`/`def` on the indexed position
-    /// resolve to the wrong symbol (or nothing), and the index/LSP workspace
-    /// passes can't dedup to one row.
+    /// item's leading keyword — otherwise `refs`/`def` on that position
+    /// resolve to the wrong symbol (or nothing).
     #[test]
-    fn index_anchors_symbols_at_their_name() {
+    fn a_rust_symbol_is_anchored_at_its_name() {
         let extractor = SymbolExtractor::new();
         let src = "pub fn alpha() {}\nstruct Bravo;\nimpl Bravo { pub fn charlie(&self) {} }\n";
         let syms = extractor.extract(Path::new("a"), src, Language::Rust);
@@ -12450,8 +12374,8 @@ interface Shape {}
     /// declaration encloses (a const's closure, a class's initializer block),
     /// is that body's; one in a body nothing declared encloses (a top-level
     /// callback, a function called where it is written) stands for itself.
-    /// The index keeps reading every one; the member reading leaves the
-    /// body's own out.
+    /// Extraction reads every one; the member reading leaves the body's own
+    /// out.
     #[test]
     fn members_leave_out_what_is_declared_inside_a_body() {
         let extractor = SymbolExtractor::new();

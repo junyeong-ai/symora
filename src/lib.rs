@@ -2,23 +2,21 @@
 //!
 //! Symbol-centric code intelligence for AI coding agents.
 //!
-//! Symora is a CLI-first tool that combines LSP-driven semantic navigation,
-//! tree-sitter AST queries, and a SQLite-backed symbol/content index into
-//! a single, machine-consumable JSON surface. The primary consumer is an
-//! AI agent invoking commands through a shell or the MCP protocol.
+//! Symora combines LSP-driven semantic navigation and tree-sitter grammars
+//! into a single, machine-consumable JSON surface. The primary consumer is
+//! an AI agent invoking commands through a shell.
 //!
 //! ## Crate layout
 //!
 //! - [`app`] — runtime composition (services, output, config)
 //! - [`cli`] — command surface, output contract, analysis helpers
-//! - [`services`] — LSP, AST, project, store
+//! - [`services`] — LSP, AST, configuration, source search
 //! - [`infra`] — file filtering, LSP transport, AST parser pool
-//! - [`mcp`] — Model Context Protocol server (stdio + HTTP)
 //! - [`models`] — domain types shared across layers
 //! - [`error`] — strongly-typed error enums per service
 //!
-//! Layer rule: `cli` and `mcp` depend on `services`, which depend on
-//! `infra` and `models`. `services` and below never import from `cli`.
+//! Layer rule: `cli` depends on `services`, which depend on `infra` and
+//! `models`. `services` and below never import from `cli`.
 //!
 //! ## Output contract
 //!
@@ -35,7 +33,6 @@ pub mod constants;
 pub mod daemon;
 pub mod error;
 pub mod infra;
-pub mod mcp;
 pub mod models;
 pub mod services;
 pub mod utils;

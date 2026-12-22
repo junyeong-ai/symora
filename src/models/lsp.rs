@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -111,16 +110,6 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct WorkspaceEdit {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub changes: Option<HashMap<String, Vec<TextEdit>>>,
-
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_changes: Option<serde_json::Value>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HoverInfo {
     pub content: String,
@@ -145,83 +134,6 @@ pub struct CallHierarchyItem {
     pub location: Location,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub call_site: Option<Location>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CodeAction {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub expected_hash: Option<u64>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub document_hashes: HashMap<String, u64>,
-    pub title: String,
-    pub kind: CodeActionKind,
-    #[serde(default)]
-    pub is_preferred: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub diagnostics: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub edit: Option<WorkspaceEdit>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<serde_json::Value>,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum CodeActionKind {
-    #[serde(rename = "quickfix")]
-    QuickFix,
-    #[serde(rename = "refactor")]
-    Refactor,
-    #[serde(rename = "refactor.extract")]
-    RefactorExtract,
-    #[serde(rename = "refactor.inline")]
-    RefactorInline,
-    #[serde(rename = "refactor.rewrite")]
-    RefactorRewrite,
-    #[serde(rename = "source")]
-    Source,
-    #[serde(rename = "source.organizeImports")]
-    OrganizeImports,
-    #[serde(rename = "source.fixAll")]
-    FixAll,
-    #[serde(other)]
-    #[default]
-    Other,
-}
-
-impl std::fmt::Display for CodeActionKind {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::QuickFix => write!(f, "quickfix"),
-            Self::Refactor => write!(f, "refactor"),
-            Self::RefactorExtract => write!(f, "refactor.extract"),
-            Self::RefactorInline => write!(f, "refactor.inline"),
-            Self::RefactorRewrite => write!(f, "refactor.rewrite"),
-            Self::Source => write!(f, "source"),
-            Self::OrganizeImports => write!(f, "source.organizeImports"),
-            Self::FixAll => write!(f, "source.fixAll"),
-            Self::Other => write!(f, "other"),
-        }
-    }
-}
-
-impl From<Option<&str>> for CodeActionKind {
-    fn from(s: Option<&str>) -> Self {
-        match s {
-            Some(s) if s.starts_with("quickfix") => Self::QuickFix,
-            Some("refactor.extract") => Self::RefactorExtract,
-            Some("refactor.inline") => Self::RefactorInline,
-            Some("refactor.rewrite") => Self::RefactorRewrite,
-            Some(s) if s.starts_with("refactor") => Self::Refactor,
-            Some("source.organizeImports") => Self::OrganizeImports,
-            Some("source.fixAll") => Self::FixAll,
-            Some(s) if s.starts_with("source") => Self::Source,
-            _ => Self::Other,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
-pub struct ApplyActionResult {
-    pub changes: Vec<FileChangeWithEdits>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -388,14 +300,5 @@ mod tests {
         assert_eq!(percent_decode("%GG"), "%GG");
         assert_eq!(percent_decode("a%2"), "a%2");
         assert_eq!(percent_decode("a%"), "a%");
-    }
-
-    #[test]
-    fn test_code_action_kind_display() {
-        assert_eq!(CodeActionKind::QuickFix.to_string(), "quickfix");
-        assert_eq!(
-            CodeActionKind::OrganizeImports.to_string(),
-            "source.organizeImports"
-        );
     }
 }

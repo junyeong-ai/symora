@@ -52,9 +52,9 @@ pub(super) async fn read_file_validated(
 pub(super) fn verify_document_snapshot(
     file: &Path,
     content: &str,
-    expected_hash: Option<u64>,
+    expected_hash: u64,
 ) -> Result<(), LspError> {
-    if expected_hash.is_none_or(|expected| crate::infra::hash_content(content) != expected) {
+    if crate::infra::hash_content(content) != expected_hash {
         return Err(LspError::ServerError {
             code: error_codes::CONTENT_MODIFIED,
             message: format!(
@@ -68,7 +68,7 @@ pub(super) fn verify_document_snapshot(
 
 pub(super) fn verify_workspace_edit_target(
     file: &Path,
-    expected_hash: Option<u64>,
+    expected_hash: u64,
     snapshots: &std::collections::HashMap<PathBuf, String>,
 ) -> Result<(), LspError> {
     let canonical = file.canonicalize()?;
@@ -490,7 +490,7 @@ mod tests {
         let file = dir.path().join("main.go");
         let request_content = "abc()\n";
         std::fs::write(&file, request_content).unwrap();
-        let expected_hash = Some(crate::infra::hash_content(request_content));
+        let expected_hash = crate::infra::hash_content(request_content);
         let mut snapshots =
             std::collections::HashMap::from([(file.to_path_buf(), request_content.to_string())]);
         assert!(verify_workspace_edit_target(&file, expected_hash, &snapshots).is_ok());
@@ -509,7 +509,7 @@ mod tests {
         let alias = dir.path().join("alias.go");
         std::fs::write(&file, "abc()\n").unwrap();
         std::os::unix::fs::symlink(&file, &alias).unwrap();
-        let expected = Some(crate::infra::hash_content("abc()\n"));
+        let expected = crate::infra::hash_content("abc()\n");
         let snapshots = std::collections::HashMap::from([
             (file.clone(), "abc()\n".to_string()),
             (alias, "prefixabc()\n".to_string()),
@@ -529,7 +529,7 @@ mod tests {
         let other = dir.path().join("other.go");
         std::fs::write(&file, "abc()\n").unwrap();
         std::fs::write(&other, "other()\n").unwrap();
-        let expected = Some(crate::infra::hash_content("abc()\n"));
+        let expected = crate::infra::hash_content("abc()\n");
         let snapshots = std::collections::HashMap::from([(other, "other()\n".to_string())]);
         assert!(verify_workspace_edit_target(&file, expected, &snapshots).is_ok());
         std::fs::write(&file, "prefixabc()\n").unwrap();

@@ -1,5 +1,5 @@
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use clap::ValueEnum;
 use serde::Serialize;
@@ -37,11 +37,7 @@ pub struct OutputOptions {
     pub quiet: bool,
 }
 
-/// Sink the formatted JSON line is written to.
-///
-/// Defaults to stdout for the CLI; the MCP adapter swaps in a buffered
-/// sink so it can capture and forward responses without spawning a
-/// subprocess.
+/// Where the formatted JSON line is written: stdout, or a buffer a test reads.
 pub trait OutputSink: Send + Sync {
     fn write_line(&self, line: &str);
 }
@@ -54,11 +50,13 @@ impl OutputSink for StdoutSink {
     }
 }
 
+#[cfg(test)]
 #[derive(Default, Clone)]
 pub struct BufferedSink {
-    lines: Arc<Mutex<Vec<String>>>,
+    lines: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
+#[cfg(test)]
 impl BufferedSink {
     pub fn new() -> Self {
         Self::default()
@@ -69,6 +67,7 @@ impl BufferedSink {
     }
 }
 
+#[cfg(test)]
 impl OutputSink for BufferedSink {
     fn write_line(&self, line: &str) {
         self.lines
@@ -87,13 +86,9 @@ pub struct OutputContext {
     /// Constructors leave it off — `App` is the single application point,
     /// above the daemon/direct mode boundary, so every surface agrees.
     max_response_chars: usize,
-    /// Set once when a handler reports a handled failure via `print_error`.
-    /// Lifted here (above the sink) so the bare CLI and the MCP adapter read
-    /// the SAME failure signal — the one that drives both the process exit
-    /// code and the MCP `isError` flag. The production read path is the
-    /// `errored_flag()` handle (an `Arc::clone`), checked after the owning `App`
-    /// has moved into the command future; the derived `Clone` sharing the same
-    /// `Arc` is a consistency property, not that read path.
+    /// Set once a handler reports a handled failure via `print_error`, which
+    /// decides the process exit code. Clones share it, so a failure reported
+    /// through any of them counts.
     errored: Arc<std::sync::atomic::AtomicBool>,
     /// Whole-config load failures captured once at `App` init (a malformed
     /// `.symora/config.toml` that `App` fell back from to defaults). Surfaced as
@@ -128,6 +123,7 @@ impl OutputContext {
         }
     }
 
+    #[cfg(test)]
     pub fn with_sink(root: PathBuf, options: OutputOptions, sink: Arc<dyn OutputSink>) -> Self {
         Self {
             root,
@@ -144,12 +140,6 @@ impl OutputContext {
     pub fn with_config_errors(mut self, config_errors: Vec<String>) -> Self {
         self.config_errors = config_errors;
         self
-    }
-
-    /// The captured whole-config load failures, so a re-homed context (the MCP
-    /// adapter's `with_output_sink`) keeps disclosing them across the clone.
-    pub(crate) fn config_errors_snapshot(&self) -> Vec<String> {
-        self.config_errors.clone()
     }
 
     pub fn with_max_response_chars(mut self, max_chars: usize) -> Self {
@@ -252,17 +242,9 @@ impl OutputContext {
         // print_success) is not a command failure and leaves this false.
         self.errored
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let response = self.error_response(err);
-        self.emit(&response);
-    }
-
-    /// The response a failure is reported as, with what this layer adds to
-    /// every response, for a surface that reports it without this context's
-    /// sink (the MCP server's tool result).
-    pub(crate) fn error_response(&self, error: OutputError) -> serde_json::Value {
-        let mut response = serde_json::json!({ "error": error });
+        let mut response = serde_json::json!({ "error": err });
         self.inject_config_errors(&mut response);
-        response
+        self.emit(&response);
     }
 
     /// Surface captured whole-config load failures as a top-level
@@ -290,8 +272,7 @@ impl OutputContext {
 /// Lead a response's hints with what each server its workspace-wide queries
 /// were answered by cold means (`infra::request`). The fact belongs to the
 /// command, not a section, so it qualifies the whole response however its
-/// sections were built: `diff-impact`'s rows and an MCP tool's result
-/// alike.
+/// sections were built.
 fn inject_cold_servers(response: &mut serde_json::Value, servers: &[String]) {
     if servers.is_empty() {
         return;
@@ -318,17 +299,9 @@ fn inject_cold_servers(response: &mut serde_json::Value, servers: &[String]) {
 
 impl OutputContext {
     /// True once any handler reported a handled failure via `print_error`.
-    /// The single predicate behind the CLI process exit code and the MCP
-    /// `isError` flag.
+    /// The single predicate behind the process exit code.
     pub fn errored(&self) -> bool {
         self.errored.load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// A shared handle to the failure flag, for a caller that must read it
-    /// after moving the owning context (the MCP capture moves its scoped
-    /// `App` into the command future, then reports `isError` from this).
-    pub(crate) fn errored_flag(&self) -> Arc<std::sync::atomic::AtomicBool> {
-        Arc::clone(&self.errored)
     }
 
     fn emit(&self, value: &serde_json::Value) {
@@ -533,9 +506,8 @@ mod tests {
         assert!(buf.take().is_empty());
     }
 
-    // The failure flag is the single predicate behind the CLI exit code and
-    // the MCP isError flag. It is keyed on the print_error path, never on
-    // output content.
+    // The failure flag is the single predicate behind the exit code. It is
+    // keyed on the print_error path, never on output content.
 
     #[test]
     fn print_error_sets_errored_print_success_does_not() {
@@ -563,17 +535,5 @@ mod tests {
         ctx.print_error(OutputError::not_found("missing".to_string()));
         assert!(ctx.errored());
         assert!(!buf.take().is_empty(), "errors are shown under --quiet");
-    }
-
-    #[test]
-    fn errored_flag_is_shared_across_clones() {
-        // The MCP capture reads the flag after the scoped context is moved;
-        // a clone must observe a failure set on the original (shared Arc).
-        let ctx = OutputContext::new(PathBuf::from("/project"), OutputOptions::default());
-        let flag = ctx.errored_flag();
-        let clone = ctx.clone();
-        ctx.print_error(OutputError::not_found("missing".to_string()));
-        assert!(clone.errored());
-        assert!(flag.load(std::sync::atomic::Ordering::Relaxed));
     }
 }

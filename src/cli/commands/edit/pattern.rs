@@ -3,14 +3,13 @@
 use anyhow::Result;
 
 use crate::app::App;
-use crate::cli::commands::search::{ast_query_error, parse_ast_language};
+use crate::cli::OutputError;
 use crate::cli::response::{EditOutput, LineRange, Section};
-use crate::cli::{ErrorCode, OutputError};
-use crate::infra::ast::supported_languages;
-use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::ast::grammar;
+use crate::infra::ast::pattern::{PatternError, PatternMatch, matches_of};
+use crate::infra::file_filter::has_extension;
 use crate::models::lsp::{Position, Range as LspRange, TextEdit};
 use crate::models::symbol::Language;
-use crate::services::ast_query::AstMatch;
 
 use super::splice::FileDocument;
 use super::target::resolve_file_path;
@@ -30,62 +29,35 @@ pub(super) async fn pattern_edit(
     guard: &EditPreview,
 ) -> Result<()> {
     let dry_run = guard.dry_run;
-    let language = parse_ast_language(lang)?;
+    let language = lang.parse::<Language>().map_err(|_| {
+        OutputError::invalid(format!("Unknown language: {lang}")).with_hint(readable_languages())
+    })?;
 
     let abs_path = resolve_file_path(app, file)?;
     let doc = FileDocument::load(&abs_path, dry_run)?;
-    // The query reads only the files its language's extensions name and none
-    // over the search size limit, so either would answer "no matches" for a
-    // file it never read.
-    if !has_extension(&abs_path, language.extensions()) {
-        let named = Language::from_path(&abs_path);
+    // Another language's grammar still parses the file, into errors a pattern
+    // finds nothing in, which would read as "no matches".
+    let named = Language::from_path(&abs_path);
+    if named != Language::Unknown && !has_extension(&abs_path, language.extensions()) {
         let error = OutputError::invalid(format!(
-            "{file} has no {} extension, so an AST query does not read it",
+            "{file} is {} by its extension, not {}",
+            named.lsp_id(),
             language.lsp_id()
         ));
-        anyhow::bail!(if supported_languages().contains(&named) {
-            error.with_hint(format!(
-                "Its extension names {0}: pass `--lang {0}`",
-                named.lsp_id()
-            ))
-        } else {
-            error.with_hint(
+        anyhow::bail!(match grammar(named) {
+            Some(_) => error.with_hint(format!("Pass `--lang {}`", named.lsp_id())),
+            None => error.with_hint(
                 "Symora has no grammar for this file; edit it with your own editing tool",
-            )
+            ),
         });
     }
-    let search = &app.config().search;
-    let size = std::fs::metadata(&abs_path)?.len();
-    if size > search.max_file_size_bytes() {
-        anyhow::bail!(
-            OutputError::new(
-                ErrorCode::FileTooLarge,
-                format!(
-                    "{file} ({:.1} MB) is over search.max_file_size_mb = {}, so an AST query \
-                     does not read it",
-                    size as f64 / (1024.0 * 1024.0),
-                    search.max_file_size_mb
-                ),
-            )
-            .with_hint("Raise search.max_file_size_mb")
-        );
-    }
-
-    let answer = app
-        .ast
-        .query(
-            pattern,
-            language,
-            &FileFilter::for_paths(app.root(), vec![abs_path.clone()]),
-        )
-        .await
-        .map_err(|e| ast_query_error(language, e))?;
-    // The one file this edit names is the whole search domain, so a path the
-    // query could not read leaves nothing to say "no matches" about.
-    if !answer.unread_paths.is_empty() {
-        anyhow::bail!("Cannot read or parse {file} for AST replacement");
-    }
-    let matches = answer.matches;
+    let matches = matches_of(pattern, &doc.content, language).map_err(|error| match error {
+        PatternError::NoGrammar => {
+            OutputError::unsupported(format!("No grammar for {}", language.lsp_id()))
+                .with_hint(readable_languages())
+        }
+        PatternError::Invalid(said) => OutputError::invalid(said),
+    })?;
 
     let replace_all = index.eq_ignore_ascii_case("all");
     let target_index: Option<usize> = if replace_all {
@@ -177,7 +149,7 @@ pub(super) async fn pattern_edit(
     }
 
     if !dry_run {
-        write_file(&abs_path, &new_content, Some(&doc.content))?;
+        write_file(&abs_path, &new_content, &doc.content)?;
     }
 
     let mut section = Section::with_total(outputs, matches.len());
@@ -208,12 +180,22 @@ pub(super) async fn pattern_edit(
     Ok(())
 }
 
+/// The languages a pattern can be matched in.
+fn readable_languages() -> String {
+    let readable: Vec<&str> = Language::all()
+        .into_iter()
+        .filter(|language| grammar(*language).is_some())
+        .map(|language| language.lsp_id())
+        .collect();
+    format!("Supported languages: {}", readable.join(", "))
+}
+
 /// The indices of two selected matches whose ranges overlap. A query matches a
 /// node and the nodes inside it alike (`f(f(1))` holds two calls), and both
 /// cannot be replaced.
-fn overlapping(selected: &[(usize, &AstMatch)]) -> Option<(usize, usize)> {
-    let start = |m: &AstMatch| (m.start_line, m.start_column);
-    let end = |m: &AstMatch| (m.end_line, m.end_column);
+fn overlapping(selected: &[(usize, &PatternMatch)]) -> Option<(usize, usize)> {
+    let start = |m: &PatternMatch| (m.start_line, m.start_column);
+    let end = |m: &PatternMatch| (m.end_line, m.end_column);
     let mut ordered = selected.to_vec();
     ordered.sort_by_key(|(_, m)| (start(m), end(m)));
     let mut reach: Option<(usize, (u32, u32))> = None;

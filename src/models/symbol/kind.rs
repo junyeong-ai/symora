@@ -143,7 +143,7 @@ impl SymbolKind {
     /// a symbol's addressing path. A method is keyed `Type/method` and a
     /// module-level item bare, matching the LSP workspace-symbol container
     /// (which never reports an enclosing module), so a `name_path` round-trips
-    /// across the index, documentSymbol, and workspace surfaces.
+    /// across the grammar, documentSymbol, and workspace surfaces.
     pub fn is_namespace_like(&self) -> bool {
         matches!(self, Self::Module | Self::Namespace | Self::Package)
     }

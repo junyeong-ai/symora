@@ -1,4 +1,4 @@
-//! Applying LSP-computed workspace edits, for rename and code actions.
+//! Applying LSP-computed workspace edits, for rename.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -78,7 +78,7 @@ pub fn apply_workspace_edits(
     )?;
     let mut results: Vec<AppliedFileChange> = Vec::with_capacity(staged.len());
     for (file, content, new_content, edit_count) in staged {
-        if !dry_run && let Err(error) = write_file(&file, &new_content, Some(&content)) {
+        if !dry_run && let Err(error) = write_file(&file, &new_content, &content) {
             if results.is_empty() {
                 return Err(error);
             }

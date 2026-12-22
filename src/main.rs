@@ -4,11 +4,9 @@ use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 use symora::app::App;
 #[cfg(unix)]
 use symora::cli::commands::daemon::{DaemonArgs, DaemonCommand};
-use symora::cli::commands::mcp::{McpArgs, McpCommand};
 use symora::cli::{Cli, Commands, OutputOptions};
-use symora::infra::lsp::watch::FileWatch;
 
-// jemalloc keeps fragmentation flat under the SQLite batch + LSP fan-out
+// jemalloc keeps fragmentation flat under the LSP fan-out and parsing
 // workload that dominates Symora. The cfg gate matches the optional
 // dependency in Cargo.toml so Windows / msvc builds fall back to the
 // system allocator without losing functionality.
@@ -66,9 +64,7 @@ fn main() {
         // Exiting skips destructors, so the runtime is dropped first, which
         // waits for the work it holds: its tasks are dropped, stopping the
         // language servers this process started, and a handler writing
-        // source files, which it does without yielding, finishes. A read of
-        // stdin there would hold the exit until the client wrote again, so
-        // `mcp serve` reads stdin outside it.
+        // source files, which it does without yielding, finishes.
         Ok(errored) => {
             drop(runtime);
             if errored {
@@ -169,17 +165,10 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<bool> {
         &cli.command,
         Commands::Daemon(DaemonArgs {
             command: DaemonCommand::Serve
-        }) | Commands::Mcp(McpArgs {
-            command: McpCommand::Serve { .. },
         })
     );
     #[cfg(not(unix))]
-    let serves = matches!(
-        &cli.command,
-        Commands::Mcp(McpArgs {
-            command: McpCommand::Serve { .. },
-        })
-    );
+    let serves = false;
 
     // It holds every project it serves; see `fd_limit` for why only such a
     // process raises its open-file limit.
@@ -208,12 +197,6 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<bool> {
         symora::app::Wiring {
             use_daemon,
             deterministic: cli.deterministic,
-            file_watch: match &cli.command {
-                Commands::Mcp(McpArgs {
-                    command: McpCommand::Serve { .. },
-                }) => FileWatch::On,
-                _ => FileWatch::Off,
-            },
         },
     )
     .await
@@ -221,16 +204,7 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<bool> {
 
     // A daemon stops itself when asked, through the teardown that asks its
     // servers to exit; any other command is dropped where it stands.
-    #[cfg(unix)]
-    let stops_itself = matches!(
-        &cli.command,
-        Commands::Daemon(DaemonArgs {
-            command: DaemonCommand::Serve
-        })
-    );
-    #[cfg(not(unix))]
-    let stops_itself = false;
-    let result = if stops_itself {
+    let result = if serves {
         execute_command(cli.command, &app).await
     } else {
         tokio::select! {
@@ -246,21 +220,13 @@ async fn async_main(mut cli: Cli) -> anyhow::Result<bool> {
     if let Err(e) = result {
         app.report_error(e);
     }
-    // One command exits once it has answered, so a build its search's budget
-    // cut off is rolled back rather than finished, and the upkeep after one
-    // that published is left for later: either would hold the exit past the
-    // budget the answer kept to. A process that serves lets the build's work
-    // complete for the searches after it.
-    if !serves {
-        app.abandon_unfinished_work();
-    }
     app.shutdown().await;
 
     // A handler that hit a recoverable failure printed the `{error}` JSON to
     // stdout and returned Ok; surface that as a non-zero exit so a CI / `set
-    // -e` caller gets the same failure signal the MCP `isError` flag carries,
-    // without scraping stdout. Checked above the daemon/direct split so both
-    // modes agree; a shutdown-signal win leaves the flag false and exits 0.
+    // -e` caller sees it without scraping stdout. Checked above the
+    // daemon/direct split so both modes agree; a shutdown-signal win leaves
+    // the flag false and exits 0.
     Ok(app.errored())
 }
 
@@ -292,9 +258,6 @@ fn read_edit_stdin(command: &mut Commands) -> anyhow::Result<Option<String>> {
 }
 
 async fn execute_command(command: Commands, app: &App) -> anyhow::Result<()> {
-    if matches!(&command, Commands::Mcp(_)) {
-        return execute_scoped(command, app).await;
-    }
     #[cfg(unix)]
     if matches!(&command, Commands::Daemon(_)) {
         return execute_scoped(command, app).await;
@@ -344,14 +307,10 @@ async fn execute_scoped(command: Commands, app: &App) -> anyhow::Result<()> {
         // Edit
         Commands::Edit(args) => commands::edit::execute(args, app).await,
         Commands::Rename(args) => commands::rename::execute(args, app).await,
-        Commands::Actions(args) => commands::actions::execute(args, app).await,
 
         // Daemon
         #[cfg(unix)]
         Commands::Daemon(args) => commands::daemon::execute(args, app).await,
-
-        // MCP
-        Commands::Mcp(args) => commands::mcp::execute(args, app).await,
 
         // Lifecycle
         Commands::Setup(args) => commands::setup::execute(args, app).await,

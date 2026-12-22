@@ -130,7 +130,7 @@ pub(super) async fn rename(
             let manager = Arc::clone(&manager);
             async move {
                 let content = read_file_validated(&file, max_file_size).await?;
-                verify_document_snapshot(&file, &content, Some(expected_hash))?;
+                verify_document_snapshot(&file, &content, expected_hash)?;
 
                 client.sync_document(&uri, &content).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await;
@@ -148,7 +148,7 @@ pub(super) async fn rename(
                 let snapshots = client.validate_workspace_edit(&result).await?;
                 verify_workspace_edit_target(
                     &file,
-                    Some(expected_hash),
+                    expected_hash,
                     &snapshots,
                 )?;
                 Ok(indexing.finish(

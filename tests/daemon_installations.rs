@@ -318,9 +318,11 @@ fn zero_idle_timeout_allows_start_and_project_request() {
         "[daemon]\nidle_timeout_mins = 0\n",
     )
     .unwrap();
-    std::fs::write(home.path().join("main.rs"), "fn needle() {}\n").unwrap();
+    write_project(home.path());
     assert_eq!(json_ok(exe, home.path(), "start")["started"], true);
-    let out = search_command(exe, home.path()).output().unwrap();
+    let out = project_command(exe, home.path(), LIST_FILE)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -328,85 +330,11 @@ fn zero_idle_timeout_allows_start_and_project_request() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(value.get("error").is_none(), "{value}");
-    assert_eq!(value["count"], 1, "{value}");
-    assert_eq!(value["items"][0]["file"], "main.rs");
+    assert_listed(&value);
     let status = json_ok(exe, home.path(), "status");
     assert_eq!(status["active_projects"], 1, "{status}");
     assert!(status["projects"][0]["requests"].as_u64().unwrap() > 0);
     assert_eq!(json_ok(exe, home.path(), "stop")["stopped"], true);
-}
-
-/// A project whose index the daemon cannot read is reported with the failure
-/// its own `search index status` gives, never as an index holding nothing,
-/// and the totals the other projects add up to say they leave it out; once it
-/// is unloaded, they no longer do.
-#[test]
-fn status_reports_an_unreadable_index_as_its_failure() {
-    let home = tempfile::tempdir().unwrap();
-    let exe = home.path().join("symora");
-    copy_binary(&exe);
-    let _cleanup = Daemons {
-        home: home.path().to_path_buf(),
-        binaries: vec![exe.clone()],
-    };
-    let built = home.path().join("built");
-    let unreadable = home.path().join("unreadable");
-    for root in [&built, &unreadable] {
-        std::fs::create_dir_all(root).unwrap();
-        std::fs::write(root.join("main.rs"), "fn needle() {}\n").unwrap();
-    }
-    // A directory where the database file belongs: the store exists, and no
-    // one can open it.
-    std::fs::create_dir_all(unreadable.join(".symora/store.db")).unwrap();
-    let run = |root: &Path, args: &[&str]| -> serde_json::Value {
-        let out = project_command(&exe, home.path(), args)
-            .current_dir(root)
-            .output()
-            .unwrap();
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-    let build = run(&built, &["search", "index", "build"]);
-    assert_eq!(build["symbol_count"], 1, "{build}");
-    let failure = run(&unreadable, &["search", "index", "status"]);
-    assert!(failure["error"]["code"].is_string(), "{failure}");
-
-    let store_of = |status: &serde_json::Value, root: &Path| {
-        let root = root.canonicalize().unwrap();
-        status["projects"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| Path::new(row["project"].as_str().unwrap()) == root)
-            .map(|row| row["store"].clone())
-            .unwrap_or_else(|| panic!("{} is not in {status}", root.display()))
-    };
-    let status = json_ok(&exe, home.path(), "status");
-    assert_eq!(
-        store_of(&status, &built),
-        serde_json::json!({"symbols": 1, "files": 1, "content_lines": 1}),
-        "{status}"
-    );
-    assert_eq!(
-        store_of(&status, &unreadable),
-        serde_json::json!({"error": failure["error"]}),
-        "{status}"
-    );
-    assert_eq!(
-        status["store_totals"],
-        serde_json::json!({"incomplete": true, "symbols": 1, "files": 1}),
-        "{status}"
-    );
-
-    let unloaded = run(&unreadable, &["daemon", "restart", "--project"]);
-    assert_eq!(unloaded["restarted"], true, "{unloaded}");
-    let status = json_ok(&exe, home.path(), "status");
-    assert_eq!(status["active_projects"], 1, "{status}");
-    assert_eq!(
-        status["store_totals"],
-        serde_json::json!({"symbols": 1, "files": 1}),
-        "{status}"
-    );
 }
 
 /// A daemon outlives the command that starts it, so it keeps none of that
@@ -712,12 +640,24 @@ fn read_request(stream: &std::os::unix::net::UnixStream) -> symora::daemon::prot
     serde_json::from_str(&line).unwrap()
 }
 
-fn search_command(exe: &Path, home: &Path) -> Command {
-    project_command(
-        exe,
-        home,
-        &["--format", "compact", "search", "content", "needle"],
+/// A project whose one file declares `needle` and whose language server is not
+/// installed, so listing the file asks the daemon and answers from the grammar.
+fn write_project(root: &Path) {
+    std::fs::create_dir_all(root.join(".symora")).unwrap();
+    std::fs::write(root.join("main.rs"), "fn needle() {}\n").unwrap();
+    std::fs::write(
+        root.join(".symora/config.toml"),
+        "[lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer-missing\"\n",
     )
+    .unwrap();
+}
+
+const LIST_FILE: &[&str] = &["--format", "compact", "symbols", "main.rs"];
+
+fn assert_listed(value: &serde_json::Value) {
+    assert!(value.get("error").is_none(), "{value}");
+    assert_eq!(value["count"], 1, "{value}");
+    assert_eq!(value["items"][0]["name"], "needle", "{value}");
 }
 
 #[test]
@@ -735,123 +675,107 @@ fn concurrent_readers_cannot_replace_a_mutation_request_snapshot() {
         return;
     }
 
-    for mode in ["concurrent-rename", "concurrent-resolve"] {
-        let home = tempfile::tempdir().unwrap();
-        let exe = home.path().join("symora");
-        copy_binary(&exe);
-        let _cleanup = Daemons {
-            home: home.path().to_path_buf(),
-            binaries: vec![exe.clone()],
-        };
-        let root = home.path().join("project");
-        std::fs::create_dir(&root).unwrap();
-        let alias = home.path().join("project-alias");
-        std::os::unix::fs::symlink(&root, &alias).unwrap();
-        let source = root.join("main.go");
-        std::fs::write(&source, "package main\nfunc abc() {}\n").unwrap();
-        std::fs::write(
-            root.join("go.mod"),
-            "module example.com/fixture\n\ngo 1.25\n",
-        )
-        .unwrap();
-        std::fs::create_dir(root.join(".symora")).unwrap();
-        let server =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp/code_action_server.py");
-        let config = serde_json::json!({"lsp": {"servers": {"go": {
-            "command": python, "args": [server, alias.join("main.go"), mode]
-        }}}});
-        let config: symora::models::config::SymoraConfig = serde_json::from_value(config).unwrap();
-        std::fs::write(
-            root.join(".symora/config.toml"),
-            toml::to_string(&config).unwrap(),
-        )
-        .unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let exe = home.path().join("symora");
+    copy_binary(&exe);
+    let _cleanup = Daemons {
+        home: home.path().to_path_buf(),
+        binaries: vec![exe.clone()],
+    };
+    let root = home.path().join("project");
+    std::fs::create_dir(&root).unwrap();
+    let alias = home.path().join("project-alias");
+    std::os::unix::fs::symlink(&root, &alias).unwrap();
+    let source = root.join("main.go");
+    std::fs::write(&source, "package main\nfunc abc() {}\n").unwrap();
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/fixture\n\ngo 1.25\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.join(".symora")).unwrap();
+    let server =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp/scripted_server.py");
+    let config = serde_json::json!({"lsp": {"servers": {"go": {
+        "command": python, "args": [server, alias.join("main.go"), "concurrent-rename"]
+    }}}});
+    let config: symora::models::config::SymoraConfig = serde_json::from_value(config).unwrap();
+    std::fs::write(
+        root.join(".symora/config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
 
-        let args: &[&str] = if mode == "concurrent-rename" {
-            &["rename", "main.go:2:6", "renamed", "--format", "compact"]
-        } else {
-            &[
-                "actions",
-                "apply",
-                "main.go:2:6",
-                "Rename first token",
-                "--format",
-                "compact",
-            ]
-        };
-        let mut mutation = project_command(&exe, home.path(), args)
-            .current_dir(&root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + progress::wait();
-        while !root.join("ready").exists() {
-            if mutation.try_wait().unwrap().is_some() || Instant::now() >= deadline {
-                let _ = mutation.kill();
-                let output = mutation.wait_with_output().unwrap();
-                panic!(
-                    "{mode} did not reach its request barrier: {}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let args = ["rename", "main.go:2:6", "renamed", "--accept-unconfirmed"];
+    let mut mutation = project_command(&exe, home.path(), &args)
+        .current_dir(&root)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + progress::wait();
+    while !root.join("ready").exists() {
+        if mutation.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+            let _ = mutation.kill();
+            let output = mutation.wait_with_output().unwrap();
+            panic!(
+                "the rename did not reach its request barrier: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        let restart = project_command(&exe, home.path(), &["daemon", "restart", "--project"])
-            .current_dir(&root)
-            .output()
-            .unwrap();
-        assert!(!restart.status.success());
-        let rejected: serde_json::Value = serde_json::from_slice(&restart.stdout).unwrap();
-        assert_eq!(rejected["error"]["code"], "conflict", "{rejected}");
-        let reader = project_command(
-            &exe,
-            home.path(),
-            &["hover", "main.go:2:6", "--format", "compact"],
-        )
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let restart = project_command(&exe, home.path(), &["daemon", "restart", "--project"])
         .current_dir(&root)
         .output()
         .unwrap();
-        assert!(
-            reader.status.success(),
-            "{mode}: {}{}",
-            String::from_utf8_lossy(&reader.stdout),
-            String::from_utf8_lossy(&reader.stderr)
-        );
-        let reader_payload: serde_json::Value = serde_json::from_slice(&reader.stdout).unwrap();
-        assert!(
-            reader_payload.get("error").is_none(),
-            "{mode}: {reader_payload}"
-        );
-        assert!(
-            root.join("changed").exists(),
-            "{mode} did not sync the external change"
-        );
+    assert!(!restart.status.success());
+    let rejected: serde_json::Value = serde_json::from_slice(&restart.stdout).unwrap();
+    assert_eq!(rejected["error"]["code"], "conflict", "{rejected}");
+    let reader = project_command(
+        &exe,
+        home.path(),
+        &["hover", "main.go:2:6", "--format", "compact"],
+    )
+    .current_dir(&root)
+    .output()
+    .unwrap();
+    assert!(
+        reader.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&reader.stdout),
+        String::from_utf8_lossy(&reader.stderr)
+    );
+    let reader_payload: serde_json::Value = serde_json::from_slice(&reader.stdout).unwrap();
+    assert!(reader_payload.get("error").is_none(), "{reader_payload}");
+    assert!(
+        root.join("changed").exists(),
+        "the external change was not synced"
+    );
 
-        let deadline = Instant::now() + progress::wait();
-        while mutation.try_wait().unwrap().is_none() {
-            if Instant::now() >= deadline {
-                let _ = mutation.kill();
-                let output = mutation.wait_with_output().unwrap();
-                panic!(
-                    "{mode} did not reject its changed request: {}{}",
-                    String::from_utf8_lossy(&output.stdout),
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    let deadline = Instant::now() + progress::wait();
+    while mutation.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = mutation.kill();
+            let output = mutation.wait_with_output().unwrap();
+            panic!(
+                "the rename did not reject its changed request: {}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
-        let output = mutation.wait_with_output().unwrap();
-        let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!output.status.success(), "{mode}: {payload}");
-        assert!(payload.get("error").is_some(), "{mode}: {payload}");
-        assert_eq!(
-            std::fs::read_to_string(&source).unwrap(),
-            "package main\nfunc prefixabc() {}\n",
-            "{mode}: {payload}"
-        );
+        std::thread::sleep(Duration::from_millis(10));
     }
+    let output = mutation.wait_with_output().unwrap();
+    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{payload}");
+    assert_eq!(payload["error"]["code"], "cancelled", "{payload}");
+    assert_eq!(
+        std::fs::read_to_string(&source).unwrap(),
+        "package main\nfunc prefixabc() {}\n",
+        "{payload}"
+    );
 }
 
 #[test]
@@ -866,7 +790,7 @@ fn project_request_starts_daemon_when_listener_disappears_after_ping() {
         home: home.path().to_path_buf(),
         binaries: vec![exe.to_path_buf()],
     };
-    std::fs::write(home.path().join("main.rs"), "fn needle() {}\n").unwrap();
+    write_project(home.path());
     let (socket, identity) = stopped_daemon_socket(exe, home.path());
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -880,7 +804,9 @@ fn project_request_starts_daemon_when_listener_disappears_after_ping() {
         let response = Response::success(request.id, identity);
         writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
     });
-    let out = search_command(exe, home.path()).output().unwrap();
+    let out = project_command(exe, home.path(), LIST_FILE)
+        .output()
+        .unwrap();
     stand_in.join().unwrap();
     assert!(
         out.status.success(),
@@ -889,9 +815,7 @@ fn project_request_starts_daemon_when_listener_disappears_after_ping() {
         String::from_utf8_lossy(&out.stderr)
     );
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(value.get("error").is_none(), "{value}");
-    assert_eq!(value["count"], 1, "{value}");
-    assert_eq!(value["items"][0]["file"], "main.rs");
+    assert_listed(&value);
     assert_eq!(json_ok(exe, home.path(), "status")["running"], true);
 }
 
@@ -924,6 +848,7 @@ fn assert_accepted_project_request_is_not_retried(close: RequestClose) {
         home: home.path().to_path_buf(),
         binaries: vec![exe.to_path_buf()],
     };
+    write_project(home.path());
     let (socket, identity) = stopped_daemon_socket(exe, home.path());
     let listener = UnixListener::bind(&socket).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -950,19 +875,25 @@ fn assert_accepted_project_request_is_not_retried(close: RequestClose) {
             connections += 1;
             if matches!(close, RequestClose::AfterRead) {
                 let request = read_request(&stream);
-                assert_eq!(request.method, methods::SEARCH_CONTENT);
+                assert_eq!(request.method, methods::HOVER);
             }
             drop(stream);
         }
         connections
     });
-    let out = search_command(exe, home.path()).output().unwrap();
+    let out = project_command(
+        exe,
+        home.path(),
+        &["--format", "compact", "hover", "main.rs:1:4"],
+    )
+    .output()
+    .unwrap();
     finished.store(true, Ordering::Release);
     assert_eq!(stand_in.join().unwrap(), 1);
     let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(value["error"]["code"], "lsp_unavailable", "{value}");
     assert_eq!(
-        value["error"]["message"], "Connection closed before 'search_content' was answered",
+        value["error"]["message"], "Connection closed before 'hover' was answered",
         "{value}"
     );
 }
@@ -990,79 +921,67 @@ fn status_without_daemon_does_not_start_one() {
 }
 
 #[test]
-fn edit_notifications_do_not_start_daemon_when_listener_disappears_after_ping() {
+fn an_edit_notification_does_not_start_daemon_when_listener_disappears_after_ping() {
     use std::io::Write;
     use std::os::unix::net::UnixListener;
     use symora::daemon::protocol::{Response, methods};
 
-    for notification in [methods::REFRESH_FILES, methods::NOTE_FILES_EDITED] {
-        let home = tempfile::tempdir().unwrap();
-        let exe = Path::new(env!("CARGO_BIN_EXE_symora"));
-        let _cleanup = Daemons {
-            home: home.path().to_path_buf(),
-            binaries: vec![exe.to_path_buf()],
-        };
-        let file = home.path().join("main.rs");
-        std::fs::write(&file, "fn alpha() {}\n").unwrap();
-        let (socket, identity) = stopped_daemon_socket(exe, home.path());
-        let listener = UnixListener::bind(&socket).unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let stand_in = std::thread::spawn(move || {
-            if notification == methods::NOTE_FILES_EDITED {
-                let (mut stream, request) = accept_request(&listener);
-                assert_eq!(request.method, methods::PING);
-                let response = Response::success(request.id, identity.clone());
-                writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
-                let (mut stream, request) = accept_request(&listener);
-                assert_eq!(request.method, methods::REFRESH_FILES);
-                let response = Response::success(request.id, serde_json::json!({}));
-                writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
-            }
-            let (mut stream, request) = accept_request(&listener);
-            assert_eq!(request.method, methods::PING);
-            // The gated notification must encounter absence on its own
-            // connect, after its liveness check succeeded.
-            drop(listener);
-            std::fs::remove_file(socket).unwrap();
-            let response = Response::success(request.id, identity);
-            writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
-        });
-        let out = Command::new(exe)
-            .args([
-                "--format",
-                "compact",
-                "edit",
-                "pattern",
-                "main.rs",
-                "--pattern",
-                "(function_item) @item",
-                "--lang",
-                "rust",
-                "--text",
-                "fn beta() {}",
-            ])
-            .current_dir(home.path())
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .env_remove("SYMORA_NO_DAEMON")
-            .output()
-            .unwrap();
-        stand_in.join().unwrap();
-        assert!(
-            out.status.success(),
-            "{notification}: {}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert!(value.get("error").is_none(), "{notification}: {value}");
-        assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn beta() {}\n");
-        assert_eq!(
-            json_ok(exe, home.path(), "status")["running"],
-            false,
-            "{notification} started a daemon"
-        );
-    }
+    let home = tempfile::tempdir().unwrap();
+    let exe = Path::new(env!("CARGO_BIN_EXE_symora"));
+    let _cleanup = Daemons {
+        home: home.path().to_path_buf(),
+        binaries: vec![exe.to_path_buf()],
+    };
+    let file = home.path().join("main.rs");
+    std::fs::write(&file, "fn alpha() {}\n").unwrap();
+    let (socket, identity) = stopped_daemon_socket(exe, home.path());
+    let listener = UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stand_in = std::thread::spawn(move || {
+        let (mut stream, request) = accept_request(&listener);
+        assert_eq!(request.method, methods::PING);
+        // The gated notification must encounter absence on its own
+        // connect, after its liveness check succeeded.
+        drop(listener);
+        std::fs::remove_file(socket).unwrap();
+        let response = Response::success(request.id, identity);
+        writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+    });
+    let out = Command::new(exe)
+        .args([
+            "--format",
+            "compact",
+            "edit",
+            "pattern",
+            "main.rs",
+            "--pattern",
+            "(function_item) @item",
+            "--lang",
+            "rust",
+            "--text",
+            "fn beta() {}",
+        ])
+        .current_dir(home.path())
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path())
+        .env_remove("SYMORA_NO_DAEMON")
+        .output()
+        .unwrap();
+    stand_in.join().unwrap();
+    assert!(
+        out.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(value.get("error").is_none(), "{value}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn beta() {}\n");
+    assert_eq!(
+        json_ok(exe, home.path(), "status")["running"],
+        false,
+        "the notification started a daemon"
+    );
 }
 
 /// A home too deep for a Unix socket's path (104 bytes on macOS, 108 on
@@ -1073,17 +992,12 @@ fn a_daemon_socket_path_too_long_to_bind_runs_in_process() {
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("h".repeat(120));
     let project = home.join("project");
-    std::fs::create_dir_all(&project).unwrap();
-    std::fs::write(project.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+    write_project(&project);
 
-    let out = project_command(
-        Path::new(env!("CARGO_BIN_EXE_symora")),
-        &home,
-        &["--format", "compact", "search", "content", "alpha"],
-    )
-    .current_dir(&project)
-    .output()
-    .unwrap();
+    let out = project_command(Path::new(env!("CARGO_BIN_EXE_symora")), &home, LIST_FILE)
+        .current_dir(&project)
+        .output()
+        .unwrap();
     assert!(
         out.status.success(),
         "{}{}",
@@ -1177,8 +1091,7 @@ fn an_environment_naming_its_paths_relatively_runs_in_process() {
     copy_binary(&exe);
     let _serving = ServeProcesses(exe.clone());
     let project = root.path().join("project");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+    write_project(&project);
     let home = root.path().join("home");
     std::fs::create_dir(&home).unwrap();
 
@@ -1206,7 +1119,7 @@ fn an_environment_naming_its_paths_relatively_runs_in_process() {
             (out.status.success(), value)
         };
 
-        let (succeeded, value) = run(&["--format", "compact", "search", "content", "alpha"]);
+        let (succeeded, value) = run(LIST_FILE);
         assert!(succeeded, "{role}: {value}");
         assert_eq!(value["count"], 1, "{role}: {value}");
 
@@ -1238,8 +1151,7 @@ fn an_unwritable_daemon_directory_runs_in_process() {
 
     let home = tempfile::tempdir().unwrap();
     let project = home.path().join("project");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::write(project.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+    write_project(&project);
     std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
     let restore =
         || std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1251,7 +1163,7 @@ fn an_unwritable_daemon_directory_runs_in_process() {
     let out = project_command(
         Path::new(env!("CARGO_BIN_EXE_symora")),
         home.path(),
-        &["--format", "compact", "search", "content", "alpha"],
+        LIST_FILE,
     )
     .current_dir(&project)
     .output()

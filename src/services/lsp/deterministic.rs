@@ -10,7 +10,7 @@ use crate::models::symbol::{Language, Location, Symbol};
 
 use super::LspService;
 
-/// Confines answers to what this binary and the index carry.
+/// Confines answers to what this binary and the tree carry.
 ///
 /// A server and a grammar do not read a file the same way, so which one
 /// answered decides what comes back — and that is a fact about the machine,
@@ -141,20 +141,12 @@ impl LspService for DeterministicLspService {
         declined()
     }
 
-    async fn code_actions(
+    async fn quick_fixes(
         &self,
         _file: &Path,
         _line: u32,
         _column: u32,
-    ) -> Result<Vec<CodeAction>, LspError> {
-        declined()
-    }
-
-    async fn apply_code_action(
-        &self,
-        _file: &Path,
-        _action: &CodeAction,
-    ) -> Result<ApplyActionResult, LspError> {
+    ) -> Result<Vec<String>, LspError> {
         declined()
     }
 
@@ -239,20 +231,6 @@ mod tests {
             "outgoing_calls",
             s.outgoing_calls(f, 1, 1).await.map(|_| ()),
         );
-        declined_by("code_actions", s.code_actions(f, 1, 1).await.map(|_| ()));
-        let action = CodeAction {
-            expected_hash: None,
-            document_hashes: Default::default(),
-            title: "t".to_string(),
-            kind: CodeActionKind::default(),
-            is_preferred: false,
-            diagnostics: Vec::new(),
-            edit: None,
-            data: None,
-        };
-        declined_by(
-            "apply_code_action",
-            s.apply_code_action(f, &action).await.map(|_| ()),
-        );
+        declined_by("quick_fixes", s.quick_fixes(f, 1, 1).await.map(|_| ()));
     }
 }

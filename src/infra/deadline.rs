@@ -31,12 +31,6 @@ pub async fn scope<F: Future>(limit: Duration, future: F) -> F::Output {
     DEADLINE.scope(expires_at(limit), future).await
 }
 
-/// Run work that has no budget, whatever its caller's: it runs to completion,
-/// and a transport that forwards a caller's allowance forwards none for it.
-pub async fn unbounded<F: Future>(future: F) -> F::Output {
-    DEADLINE.scope(None, future).await
-}
-
 pub async fn run<T>(
     limit: Duration,
     future: impl Future<Output = Result<T, LspError>>,

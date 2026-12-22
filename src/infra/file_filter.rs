@@ -1,5 +1,5 @@
-//! The project's file-ignore policy — the single authority for "would the index
-//! walk this path?".
+//! The project's file-ignore policy — the single authority for "does symora read
+//! this path?".
 //!
 //! One predicate, [`FileFilter::is_ignored`], answers that question with full
 //! per-directory `.gitignore` semantics (a nested `.gitignore` constrains only
@@ -11,7 +11,7 @@
 //!
 //! ## What counts as the policy
 //!
-//! Only the project's own, committed ignore sources, so the index is reproducible
+//! Only the project's own, committed ignore sources, so an answer is reproducible
 //! across machines and CI:
 //!
 //! - the per-directory `.gitignore` tree (root and nested), resolved with real
@@ -20,13 +20,13 @@
 //! - a built-in default set ([`DEFAULT_IGNORE_PATTERNS`]: `node_modules`,
 //!   `target`, …) applied ONLY when the project ships no root `.gitignore` — a
 //!   project with one is trusted to declare its own ignores, so a tracked
-//!   `vendor/`/`build/` stays indexed;
+//!   `vendor/`/`build/` is still read;
 //! - hidden entries are excluded by default, independently of gitignore rules.
-//!   Content and AST searches include hidden paths within explicit roots;
+//!   A search includes hidden paths within the paths it names;
 //!   `.git` and `.symora` metadata remain excluded in every scope.
 //!
 //! Machine-local git state — the global `core.excludesFile` and
-//! `.git/info/exclude` — is deliberately NOT consulted: it would make the index
+//! `.git/info/exclude` — is deliberately NOT consulted: it would make an answer
 //! depend on per-user, per-clone configuration that is never committed.
 
 use std::collections::HashMap;
@@ -53,9 +53,8 @@ pub fn has_extension(path: &Path, extensions: &[&str]) -> bool {
 /// What a walk of the tree found, and what it could not see.
 ///
 /// A bare file list cannot distinguish "no such file" from "a directory that
-/// would not open", and every answer built on one — an index that prunes rows
-/// for files it did not rediscover, a scan that publishes its match count as
-/// exact — is wrong in the second case. Pairing the two makes the difference
+/// would not open", and an answer built on one, which publishes its match count
+/// as exact, is wrong in the second case. Pairing the two makes the difference
 /// impossible to drop by accident.
 #[derive(Default)]
 pub struct Discovery {
@@ -98,7 +97,6 @@ pub struct FileFilter {
 struct Policy {
     root: PathBuf,
     explicit_paths: Option<Vec<PathBuf>>,
-    include_hidden: bool,
     /// `.symora/ignore`, rooted at the project root (a root-anchored source).
     symora_ignore: Option<Gitignore>,
     /// Whether the built-in [`DEFAULT_IGNORE_PATTERNS`] apply — true exactly when
@@ -126,18 +124,15 @@ impl FileFilter {
     /// Build the ignore policy for `root` — a point-in-time snapshot of the
     /// tree's ignore-source files (see the type doc); rebuild after they change.
     pub fn new(root: impl AsRef<Path>) -> Self {
-        Self::scoped(root.as_ref(), None, false)
+        Self::scoped(root.as_ref(), None)
     }
 
+    /// The policy confined to `paths`, hidden ones among them included.
     pub fn for_paths(root: &Path, paths: Vec<PathBuf>) -> Self {
-        Self::scoped(root, Some(paths), true)
+        Self::scoped(root, Some(paths))
     }
 
-    pub fn for_visible_paths(root: &Path, paths: Vec<PathBuf>) -> Self {
-        Self::scoped(root, Some(paths), false)
-    }
-
-    fn scoped(root: &Path, explicit_paths: Option<Vec<PathBuf>>, include_hidden: bool) -> Self {
+    fn scoped(root: &Path, explicit_paths: Option<Vec<PathBuf>>) -> Self {
         let root = root.to_path_buf();
         let symora_ignore = load_symora_ignore(&root);
         let apply_defaults = !root.join(".gitignore").is_file();
@@ -145,7 +140,6 @@ impl FileFilter {
             inner: Arc::new(Policy {
                 root,
                 explicit_paths,
-                include_hidden,
                 symora_ignore,
                 apply_defaults,
                 gitignore_cache: Mutex::new(HashMap::new()),
@@ -244,7 +238,7 @@ impl FileFilter {
     /// Whether the built-in defaults are suppressed because the project declares
     /// its own ignores — i.e. a root `.gitignore` is present. The LSP-exclude
     /// projection gates its default-directory tier on this exactly as
-    /// [`Self::is_ignored`] does, so the server and the index agree on whether a
+    /// [`Self::is_ignored`] does, so the server and the walk agree on whether a
     /// tracked `vendor/`/`build/` is walked.
     pub(crate) fn has_gitignore(&self) -> bool {
         !self.inner.apply_defaults
@@ -259,8 +253,8 @@ impl FileFilter {
     /// The LSP-exclude projection uses this to know whether `**/<name>` matches
     /// the same set [`Self::is_ignored`] does (`true` → the glob is exact;
     /// `false` → the ignore is local and must project to an exact path, or the
-    /// server would over-exclude a same-named directory the index still walks —
-    /// invariant 3). Only root-anchored sources are consulted, so a `src/` rule
+    /// server would over-exclude a same-named directory that is still
+    /// walked). Only root-anchored sources are consulted, so a `src/` rule
     /// living in a nested `pkg/.gitignore` never makes `src` look ignored
     /// everywhere.
     pub(crate) fn dir_name_ignored_anywhere(&self, name: &str) -> bool {
@@ -281,7 +275,7 @@ impl Policy {
         if rel
             .components()
             .any(|component| matches!(component.as_os_str().to_str(), Some(".git" | ".symora")))
-            || (!self.include_hidden && rel.components().any(is_hidden_component))
+            || (self.explicit_paths.is_none() && rel.components().any(is_hidden_component))
         {
             return true;
         }
@@ -562,7 +556,7 @@ mod tests {
     fn nested_gitignore_binds_only_its_own_subtree() {
         // The regression that started this: an unanchored `src/` in a NESTED
         // .gitignore must ignore only that package's src/, never every src/ in
-        // the repo. fd/git scope it to the nested dir; the index must too.
+        // the repo. fd/git scope it to the nested dir; the policy must too.
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
@@ -611,7 +605,7 @@ mod tests {
     #[test]
     fn ignored_parent_cannot_be_reincluded_from_within() {
         // git rule: once a directory is excluded, a `!` negation in a
-        // `.gitignore` *inside* it has no effect — and the index never even
+        // `.gitignore` *inside* it has no effect — and the walk never even
         // descends to read that nested file. The single-path query MUST agree
         // with the walk: both treat `foo/bar.rs` as excluded.
         let temp = TempDir::new().unwrap();
@@ -745,13 +739,13 @@ mod tests {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         touch(&root.join(".git/config"));
-        touch(&root.join(".symora/store.db"));
+        touch(&root.join(".symora/edit.lock"));
         touch(&root.join("src/.hidden/x.rs"));
         touch(&root.join("src/main.rs"));
 
         let filter = FileFilter::new(root);
         assert!(filter.is_ignored(&root.join(".git/config")));
-        assert!(filter.is_ignored(&root.join(".symora/store.db")));
+        assert!(filter.is_ignored(&root.join(".symora/edit.lock")));
         assert!(filter.is_ignored(&root.join("src/.hidden/x.rs")));
         assert!(!filter.is_ignored(&root.join("src/main.rs")));
     }

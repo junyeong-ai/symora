@@ -6,15 +6,15 @@ use serde_json::Value;
 
 use crate::daemon::DaemonClient;
 use crate::daemon::wire::{
-    ApplyActionResponse, CallsResponse, CodeActionsResponse, DefinitionResponse,
-    DiagnosticsResponse, HoverResponse, ImplementationsResponse, PrepareRenameResponse,
-    ReferencesResponse, RenameResponse, SymbolsResponse, TypeDefinitionsResponse,
+    CallsResponse, DefinitionResponse, DiagnosticsResponse, HoverResponse, ImplementationsResponse,
+    PrepareRenameResponse, ReferencesResponse, RenameResponse, SymbolsResponse,
+    TypeDefinitionsResponse,
 };
 use crate::error::LspError;
 use crate::models::diagnostic::{Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticsReport};
 use crate::models::lsp::{
-    ApplyActionResult, CallHierarchyItem, CodeAction, Definition, FindSymbolsOptions, HoverInfo,
-    Indexed, Position, PrepareRenameResult, Range, RenameResult,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, Position,
+    PrepareRenameResult, Range, RenameResult,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 use crate::services::lsp::LspService;
@@ -281,34 +281,13 @@ impl LspService for DaemonLspService {
         ))
     }
 
-    async fn code_actions(
+    async fn quick_fixes(
         &self,
         file: &Path,
         line: u32,
         column: u32,
-    ) -> Result<Vec<CodeAction>, LspError> {
-        let result = self.client.code_actions(file, line, column).await?;
-
-        let response: CodeActionsResponse = parse(result)?;
-
-        Ok(response.actions.into_iter().map(Into::into).collect())
-    }
-
-    async fn apply_code_action(
-        &self,
-        file: &Path,
-        action: &CodeAction,
-    ) -> Result<ApplyActionResult, LspError> {
-        let action_json = serde_json::to_value(action)
-            .map_err(|e| LspError::Protocol(format!("Failed to serialize action: {}", e)))?;
-
-        let result = self.client.apply_code_action(file, &action_json).await?;
-
-        let response: ApplyActionResponse = parse(result)?;
-
-        Ok(ApplyActionResult {
-            changes: response.changes.into_iter().map(Into::into).collect(),
-        })
+    ) -> Result<Vec<String>, LspError> {
+        parse(self.client.quick_fixes(file, line, column).await?)
     }
 
     /// Forward the post-edit note to the daemon, where the caches and

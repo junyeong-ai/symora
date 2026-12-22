@@ -4,19 +4,17 @@ use std::fs::OpenOptions;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-/// Everything symora writes into `.symora` rebuilds from source — the index
-/// and its locks — while the configuration and ignore rules a project keeps
-/// there are its own to commit.
+/// Everything symora writes into `.symora` is a lock, while the configuration
+/// and ignore rules a project keeps there are its own to commit.
 const GITIGNORE: &str = "\
-# Written by symora: the index and locks here rebuild from source.
+# Written by symora: the locks here belong to no commit.
 *
 !config.toml
 !ignore
 ";
 
 /// The project's `.symora`, created with the `.gitignore` that keeps the
-/// state symora writes there out of the project's history, so committing the
-/// whole tree never takes the index with it. A `.gitignore` already there is
+/// state symora writes there out of the project's history. A `.gitignore` already there is
 /// the project's own and stays as it is.
 pub(crate) fn create(project_root: &Path) -> io::Result<PathBuf> {
     let dir = project_root.join(".symora");
@@ -46,11 +44,11 @@ mod tests {
             GITIGNORE
         );
 
-        std::fs::write(dir.join(".gitignore"), "store.db\n").unwrap();
+        std::fs::write(dir.join(".gitignore"), "edit.lock\n").unwrap();
         create(root.path()).unwrap();
         assert_eq!(
             std::fs::read_to_string(dir.join(".gitignore")).unwrap(),
-            "store.db\n"
+            "edit.lock\n"
         );
     }
 }

@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use super::exclude::lsp_exclude_subtree_globs;
 
 pub(super) fn ruby_init_options(root: &Path) -> Value {
-    // Policy-derived dependency/build dirs (so ruby-lsp's index and Symora's
+    // Policy-derived dependency/build dirs (so ruby-lsp's index and symora's walk
     // agree) ∪ Rails dirs holding generated/compiled assets — server-specific,
     // not an ignore-policy concern.
     let mut excluded = lsp_exclude_subtree_globs(root);

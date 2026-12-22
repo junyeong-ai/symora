@@ -46,10 +46,6 @@ pub mod defaults {
     /// walks. Stops a single hot spot (e.g., a logger) from exploding the graph.
     pub const CALL_GRAPH_MAX_NEIGHBORS_PER_NODE: usize = 100;
 
-    /// Concurrent file fan-out for `Store::index` (SQLite write contention
-    /// + open file descriptors trade off here).
-    pub const STORE_INDEX_CONCURRENCY: usize = 16;
-
     /// Reference counts `symbols --refs` and `diff-impact` keep in flight.
     /// Enough to overlap round-trips on a file of methods without queueing a
     /// file's worth of work inside a server that answers one at a time.
@@ -67,9 +63,6 @@ pub mod defaults {
     /// How long a language server has to exit once sent `exit` before it is
     /// killed with its group.
     pub const LSP_EXIT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-    /// MCP HTTP transport default port.
-    pub const MCP_HTTP_DEFAULT_PORT: u16 = 7700;
 }
 
 /// Environment variables Symora reads from the process environment.
