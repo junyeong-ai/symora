@@ -46,7 +46,7 @@ pub enum CoverageReason {
     /// ([`crate::cli::python_members`]). No retry clears it; building the
     /// tree's own environment does.
     MemberShadowed,
-    /// The Python server was handed no interpreter and picked its own, and
+    /// The Python server is configured with no interpreter that exists, and
     /// nothing symora can read shows it resolving the workspace member
     /// holding the declaration to this tree, so the answer's cross-file part
     /// is not established. The same remedy as [`Self::MemberShadowed`].

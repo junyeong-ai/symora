@@ -45,7 +45,7 @@ An absent marker is false.
 | `indexing: timed_out` | Retry once the server is warm. |
 | `callers_status: references_derived` | Read off references, so a use as a value counts as a call. |
 | `degraded_column` | Check the position in the source before editing there. |
-| `member_shadowed`, `member_unresolved` | The Python environment resolves this package outside this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
+| `member_shadowed`, `member_unresolved` | The Python environment does not resolve this package to this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
 
 Zero references does not mean unused. Look for registration, reflection, serialization and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
 

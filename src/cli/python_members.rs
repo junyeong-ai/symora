@@ -28,14 +28,15 @@
 //!   which ty then binds every import of it to, wherever that
 //!   site-packages lies. `installed_from` is the editable source, or the
 //!   site-packages directory holding the copy.
-//! - `member_unresolved`: the server is configured with none, so the
-//!   server picks its own, which symora cannot see. Nothing then proves the
-//!   member resolves to this tree, so every member is unresolved. What symora
-//!   can see is stated beside it: whether `$VIRTUAL_ENV`, which lies outside
-//!   the project or it would have been handed over, shadows the member by
-//!   the same reading, and so whether any interpreter symora can see installs
-//!   the members at all. That is evidence about the server's choice, not a
-//!   reading of it.
+//! - `member_unresolved`: the server is configured with one that does not
+//!   exist, as in a checkout whose environment was never built, and goes
+//!   without; or with none, and picks its own, which symora cannot see.
+//!   Nothing then proves the member resolves to this tree, so every member is
+//!   unresolved. Where the server picks, what symora can see is stated beside
+//!   it: whether `$VIRTUAL_ENV`, which lies outside the project or it would
+//!   have been handed over, shadows the member by the same reading, and so
+//!   whether any interpreter symora can see installs the members at all. That
+//!   is evidence about the server's choice, not a reading of it.
 //!
 //! Limits, each a member read as resolving here when it may not: an
 //! environment's installs are read only as [`installs`] reads them, so one
@@ -110,6 +111,11 @@ impl Interpreter {
             Self::Settings(_) | Self::ServerDefault => None,
             Self::ProjectConfiguration(path) | Self::ProjectEnvironment(path) => Some(path.clone()),
         }
+    }
+
+    /// Whether the server is configured with an interpreter that is not there.
+    fn is_missing(&self, root: &Path) -> bool {
+        self.path(root).is_some_and(|path| !path.exists())
     }
 }
 
@@ -227,6 +233,10 @@ impl PythonMembers {
         };
         let (mut virtual_env, mut virtual_env_installs) = (None, 0);
         let gaps = match (interpreter.path(&root), &interpreter) {
+            (Some(_), _) if interpreter.is_missing(&root) => members
+                .iter()
+                .map(|member| gap(member, CoverageReason::MemberUnresolved, None))
+                .collect(),
             (Some(selected), _) => {
                 let installs = installs(&selected, &names);
                 members
@@ -368,24 +378,26 @@ impl PythonMembers {
                 installed(gap),
             ),
             (_, false) => format!(
-                "{member}, the workspace member this declaration is in, resolves wherever the \
-                 Python server's own choice of interpreter puts it: symora hands the server \
-                 none, and {}, so references and calls reaching this declaration from other \
-                 files are not established, and retrying does not establish them",
+                "{member}, the workspace member this declaration is in, is not known to resolve \
+                 to this tree: {}{}, so references and calls reaching this declaration from \
+                 other files are not established, and retrying does not establish them",
+                self.unproven(),
                 match (&gap.installed_from, &self.virtual_env) {
+                    _ if self.interpreter.is_missing(&self.root) => String::new(),
                     (Some(_), Some(venv)) => format!(
-                        "$VIRTUAL_ENV ({}), outside this project, installs it {}",
+                        ", and $VIRTUAL_ENV ({}), outside this project, installs it {}",
                         environment_of(venv).display(),
                         installed(gap)
                     ),
-                    _ => "no interpreter symora can see installs it from this tree".to_string(),
+                    _ =>
+                        ", and no interpreter symora can see installs it from this tree".to_string(),
                 }
             ),
             (_, true) => format!(
-                "{member} resolves wherever the Python server's own choice of interpreter puts \
-                 it, symora handing the server none, and here that is another checkout's copy, \
-                 which holds this declaration: this answer is about that copy rather than this \
-                 tree's own declaration, and retrying does not change that"
+                "{member} is not known to resolve to this tree: {}, and this declaration is in \
+                 another checkout's copy of it: this answer is about that copy rather than this \
+                 tree's own declaration, and retrying does not change that",
+                self.unproven(),
             ),
         };
         Some(Qualifier {
@@ -419,13 +431,14 @@ impl PythonMembers {
                 }
             ),
             _ => format!(
-                "the Python server is configured with no interpreter, so it picks its own, and {}: \
-                 cross-file answers about the declarations of {members} (references, callers, \
+                "Cross-file answers about the declarations of {members} (references, callers, \
                  callees, implementations, impact, rename) are not established, and retrying \
-                 does not establish them",
+                 does not establish them: {}{}",
+                self.unproven(),
                 match &self.virtual_env {
+                    _ if self.interpreter.is_missing(&self.root) => String::new(),
                     Some(venv) => format!(
-                        "$VIRTUAL_ENV ({}) lies outside this project, so it is not handed to the \
+                        ", and $VIRTUAL_ENV ({}) lies outside this project, so it is not handed to the \
                          server; it installs {} of them other than editable from this tree{}",
                         environment_of(venv).display(),
                         gaps.iter()
@@ -436,11 +449,24 @@ impl PythonMembers {
                             _ => "",
                         }
                     ),
-                    None => "no interpreter symora can see installs them at all".to_string(),
+                    None => ", and no interpreter symora can see installs them at all".to_string(),
                 }
             ),
         };
         Some(format!("{fact}. {}", self.remedy()))
+    }
+
+    /// Why nothing proves where an unresolved member resolves.
+    fn unproven(&self) -> String {
+        match self.interpreter.is_missing(&self.root) {
+            true => format!(
+                "the environment the Python server is configured with ({}) does not exist",
+                self.interpreter_named()
+            ),
+            false => {
+                "the Python server is configured with no interpreter and picks its own".to_string()
+            }
+        }
     }
 
     fn interpreter_named(&self) -> String {
@@ -465,19 +491,23 @@ impl PythonMembers {
     /// than synced, which would rewrite that environment's own installs.
     fn remedy(&self) -> String {
         let restart = "then restart the project's server with `symora daemon restart --project`";
+        let own = self.root.join(".venv");
         match &self.interpreter {
             Interpreter::Settings(_) => format!(
                 "Point lsp.servers.python.settings.ty.configuration.environment.python at this \
                  tree's own environment (`uv sync` at the project root builds .venv) or remove \
                  it, {restart}."
             ),
-            Interpreter::ProjectConfiguration(_) => format!(
+            Interpreter::ProjectConfiguration(path) if !path.starts_with(&own) => format!(
                 "Install the members from here into the environment `environment.python` of the \
                  project's ty configuration names, or remove that setting and build this tree's \
                  own (`uv sync` at the project root), {restart}."
             ),
-            Interpreter::ProjectEnvironment(interpreter) => {
-                let venv = environment_of(interpreter);
+            Interpreter::ProjectConfiguration(path) | Interpreter::ProjectEnvironment(path) => {
+                let venv = match path.starts_with(&own) {
+                    true => own,
+                    false => environment_of(path),
+                };
                 let link = std::fs::symlink_metadata(&venv)
                     .is_ok_and(|meta| meta.file_type().is_symlink())
                     .then(|| venv.canonicalize().ok())
@@ -492,7 +522,7 @@ impl PythonMembers {
                         target.display()
                     ),
                     None => format!(
-                        "Rebuild this tree's environment so it installs the members from here \
+                        "Build this tree's environment so it installs the members from here \
                          (`uv sync` at the project root), {restart}."
                     ),
                 }
@@ -879,6 +909,33 @@ mod tests {
             hint.contains("installs 1 of them other than editable from this tree"),
             "{hint}"
         );
+    }
+
+    /// A project whose ty configuration names its environment, in a checkout
+    /// that never built it, leaves every member unresolved; the same
+    /// configuration over a built one is judged by what that installs.
+    #[test]
+    fn a_configured_environment_that_does_not_exist_resolves_no_member() {
+        let tree = tempfile::tempdir().unwrap();
+        workspace(tree.path(), &[("packages/core", "core")]);
+        std::fs::write(
+            tree.path().join("ty.toml"),
+            "[environment]\npython = \".venv\"\n",
+        )
+        .unwrap();
+
+        let unbuilt = read(tree.path(), None);
+        assert_eq!(unbuilt.gaps().len(), 1);
+        assert_eq!(unbuilt.gaps()[0].reason, CoverageReason::MemberUnresolved);
+        let hint = summary(&unbuilt).unwrap();
+        assert!(hint.contains("does not exist"), "{hint}");
+        assert!(hint.contains("(`uv sync` at the project root)"), "{hint}");
+
+        environment(
+            &tree.path().join(".venv"),
+            &[("core", &tree.path().join("packages/core"))],
+        );
+        assert!(read(tree.path(), None).gaps().is_empty());
     }
 
     /// The tree's environment installing every member from the tree is the

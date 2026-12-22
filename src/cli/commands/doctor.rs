@@ -74,8 +74,8 @@ struct LanguageStatus {
     /// The root's uv workspace members whose cross-file answers that
     /// interpreter does not establish here: installed from outside the
     /// project or as a site-packages copy (`member_shadowed`), or every
-    /// member where symora hands the
-    /// server no interpreter (`member_unresolved`). Omitted where none is.
+    /// member where the server is configured with no interpreter that exists
+    /// (`member_unresolved`). Omitted where none is.
     #[serde(skip_serializing_if = "Option::is_none")]
     member_gaps: Option<Section<MemberGapOutput>>,
 }
