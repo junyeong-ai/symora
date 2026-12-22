@@ -856,7 +856,8 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
 }
 
 /// ty searches for references in the files the project type-checks. One that
-/// checks its sources alone still has its tests' uses counted.
+/// checks its sources alone still has its tests' uses counted, and so have the
+/// files only an ignore file other than `.gitignore` leaves out.
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
@@ -871,14 +872,25 @@ fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
         ),
         ("src/m.py", "def target():\n    return 1\n"),
         ("tests/test_m.py", "from m import target\n\ntarget()\n"),
+        (".ignore", "generated.py\n"),
+        ("src/generated.py", "from m import target\n"),
     ]);
     let session = Session::new(
         "a_project_that_narrows_what_ty_checks_is_searched_whole",
         repo.path(),
     );
     let refs = session.ask(&["refs", "src/m.py:1"]);
-    assert_eq!(refs["count"], 2, "{refs}");
-    assert_eq!(refs["items"][0]["file"], "tests/test_m.py", "{refs}");
+    let files: Vec<&str> = refs["items"]
+        .as_array()
+        .expect("references")
+        .iter()
+        .map(|item| item["file"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        files,
+        ["src/generated.py", "tests/test_m.py", "tests/test_m.py"],
+        "{refs}"
+    );
 }
 
 /// tsc serves a workspace whose root `tsconfig.json` references its packages:

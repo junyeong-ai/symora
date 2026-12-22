@@ -12,11 +12,18 @@ pub(super) fn python_settings(root: &Path) -> Value {
     // A project narrows `src` to what it type-checks, often leaving its tests
     // out, and ty searches for references there alone, with nothing in the
     // answer to say so. These lists follow the project's own, a later pattern
-    // winning, so they undo it and admit the files symora's walk reads.
+    // winning, so they undo it and admit the files symora's walk reads. ty's
+    // own reading of ignore files is off, as it honours some that walk does
+    // not (`.ignore`, `.git/info/exclude`, the user's global one); a file the
+    // project ignores by itself rather than by directory is then read.
     let exclude: Vec<String> = std::iter::once("!**".to_string())
         .chain(lsp_exclude_globs(root))
         .collect();
-    let mut configuration = json!({ "src": { "include": ["**"], "exclude": exclude } });
+    let mut configuration = json!({ "src": {
+        "include": ["**"],
+        "exclude": exclude,
+        "respect-ignore-files": false,
+    } });
     // Left to itself ty takes `$VIRTUAL_ENV` before the project's `.venv`, and
     // a daemon's is whichever project started it. A value given here overrides
     // the project's own ty configuration, so one that names an environment is
