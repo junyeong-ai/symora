@@ -45,6 +45,8 @@ pub struct HoverOutput {
     pub message: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexing: Option<IndexingDegradation>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
 }
 
 /// The message for a position the server named nothing at. Where its
@@ -93,6 +95,7 @@ impl HoverOutput {
                 indexing,
             )),
             indexing,
+            hints: Vec::new(),
         }
     }
 }

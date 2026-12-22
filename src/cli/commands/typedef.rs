@@ -2,9 +2,9 @@ use anyhow::Result;
 use clap::Args;
 
 use crate::app::App;
-use crate::cli::LocationArg;
 use crate::cli::response::disclosure::{Cap, with_cap};
 use crate::cli::response::{LocationOutput, Section};
+use crate::cli::{LocationArg, missing_column_hint};
 
 #[derive(Args, Debug)]
 pub struct TypedefArgs {
@@ -26,6 +26,7 @@ pub async fn execute(args: TypedefArgs, app: &App) -> Result<()> {
     let ctx = &app.output;
     let limit = args.limit.unwrap_or(app.config().lsp.typedef_limit);
     let loc = args.loc.parse()?.resolve(None)?;
+    let missing_column = missing_column_hint(&loc);
 
     match app
         .lsp
@@ -41,7 +42,9 @@ pub async fn execute(args: TypedefArgs, app: &App) -> Result<()> {
                 .map(|location| LocationOutput::from_location(location, ctx.root()))
                 .collect();
             ctx.print_success(with_cap(
-                Section::with_total(items, total).with_indexing(result.indexing),
+                Section::with_total(items, total)
+                    .with_hints(missing_column.filter(|_| total == 0).into_iter().collect())
+                    .with_indexing(result.indexing),
                 Cap::Option("--limit"),
             ));
         }

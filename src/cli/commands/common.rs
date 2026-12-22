@@ -15,7 +15,7 @@ use crate::cli::utils::{
 };
 use crate::cli::{
     ErrorCode, FileSymbols, LocationArg, OutputError, ParsedLocation, SymbolBackend,
-    declared_at_line,
+    declared_at_line, missing_column_hint,
 };
 use crate::error::LspError;
 use crate::models::lsp::{FindSymbolsOptions, Indexed};
@@ -374,7 +374,8 @@ fn unresolved_by(error: LspError) -> Result<Unresolved, LspError> {
 }
 
 /// Execute a command that returns `Option<T>` from an LSP call.
-/// Used by def and hover.
+/// Used by def and hover, which read the position exactly: one given without
+/// a column says so where nothing was found ([`missing_column_hint`]).
 pub async fn execute_optional<T, O, F, Fut, M, N>(
     app: &App,
     loc: LocationArg,
@@ -386,17 +387,18 @@ where
     F: FnOnce(PathBuf, u32, u32) -> Fut,
     Fut: Future<Output = Result<Indexed<Option<T>>, LspError>>,
     M: FnOnce(T, &crate::cli::output::OutputContext) -> O,
-    N: FnOnce(Option<crate::models::lsp::IndexingDegradation>) -> O,
+    N: FnOnce(Option<crate::models::lsp::IndexingDegradation>, Option<String>) -> O,
     O: Serialize + crate::cli::response::DisclosesIndexing,
 {
     let ctx = &app.output;
     let loc = loc.parse()?.resolve(None)?;
+    let missing_column = missing_column_hint(&loc);
 
     match lsp_call(loc.file, loc.line, loc.column).await {
         Ok(answer) => {
             let output = match answer.data {
                 Some(result) => on_found(result, ctx),
-                None => on_not_found(answer.indexing),
+                None => on_not_found(answer.indexing, missing_column),
             };
             ctx.print_success(output.with_indexing(answer.indexing));
         }

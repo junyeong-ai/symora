@@ -16,6 +16,19 @@ impl LocationArg {
     }
 }
 
+/// What an empty answer about an exact position says where the input gave no
+/// column (`def`, `hover`, `typedef`): what was read is the line's first
+/// character.
+pub fn missing_column_hint(position: &ParsedLocation) -> Option<String> {
+    (!position.column_explicit).then(|| {
+        format!(
+            "Line {} was read at its first column, which is rarely on a name: give the column \
+             the name starts at, as file:line:column",
+            position.line
+        )
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct ParsedLocation {
     pub file: PathBuf,

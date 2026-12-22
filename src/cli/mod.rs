@@ -22,7 +22,7 @@ pub use file_symbols::{
     declared_at_line, declared_in, names_one, read_by_grammar,
 };
 pub use input_error::{CliInputError, resolve_project_file};
-pub use location::{LocationArg, ParsedLocation};
+pub use location::{LocationArg, ParsedLocation, missing_column_hint};
 pub use output::{OutputContext, OutputFormat, OutputOptions};
 
 use clap::{Parser, Subcommand};

@@ -46,7 +46,10 @@ pub async fn execute(args: DefArgs, app: &App) -> Result<()> {
                     .collect(),
             }
         },
-        DefinitionOutput::not_found,
+        |indexing, hint| DefinitionOutput {
+            hints: hint.into_iter().collect(),
+            ..DefinitionOutput::not_found(indexing)
+        },
     )
     .await
 }

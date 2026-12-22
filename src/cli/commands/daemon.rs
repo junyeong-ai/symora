@@ -71,9 +71,9 @@ pub enum DaemonCommand {
     /// Stop the running daemon
     Stop,
 
-    /// Restart the daemon in the background
+    /// Restart the daemon, ending every project's servers
     Restart {
-        /// Unload only this project; start its servers on the next request
+        /// Restart this project's servers alone, on its next request
         #[arg(long)]
         project: bool,
     },

@@ -269,6 +269,13 @@ fn ty_resolves_across_package_boundaries() {
         def["definition"]["file"], geometry_rel,
         "Circle definition must resolve across the package boundary: {def}"
     );
+    // Without a column it is the line's first character that is read, and an
+    // answer that found nothing there says so.
+    for command in ["def", "hover", "typedef"] {
+        let read = run_in_fixture(&[command.into(), format!("{report_rel}:{import_line}")]);
+        let hint = read["hints"][0].as_str().unwrap_or_default();
+        assert!(hint.contains("first column"), "{command}: {read}");
+    }
 
     // The first answer of a server just started is read from the whole
     // workspace, and says so: refs on `area` include the call site in app.

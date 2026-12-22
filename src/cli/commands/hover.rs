@@ -22,8 +22,12 @@ pub async fn execute(args: HoverArgs, app: &App) -> Result<()> {
             range: info.range.map(|r| LocationOutput::span_of(&r, ctx.root())),
             message: None,
             indexing: None,
+            hints: Vec::new(),
         },
-        HoverOutput::not_found,
+        |indexing, hint| HoverOutput {
+            hints: hint.into_iter().collect(),
+            ..HoverOutput::not_found(indexing)
+        },
     )
     .await
 }

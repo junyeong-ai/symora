@@ -462,6 +462,7 @@ fn hover_output_full() {
         range: Some(sample_location(12, 4)),
         message: None,
         indexing: None,
+        hints: Vec::new(),
     };
     assert_json_snapshot!(out);
 }
