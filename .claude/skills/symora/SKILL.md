@@ -1,7 +1,7 @@
 ---
 name: symora
 metadata:
-  version: 0.42.0
+  version: 0.43.0
 description: Finds declarations, references and callers, measures what a change reaches, and edits or renames code by declaration, through the symora CLI. Use when locating code, tracing who uses it, reviewing a diff, or editing or renaming a known declaration.
 allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora map *), Bash(symora def *), Bash(symora refs *), Bash(symora typedef *), Bash(symora implementations *), Bash(symora callers *), Bash(symora callees *), Bash(symora hover *), Bash(symora context *), Bash(symora impact *), Bash(symora diff-impact *), Bash(symora diagnostics *), Bash(symora edit *), Bash(symora rename *), Bash(symora doctor *), Bash(symora daemon restart --project*)
 ---
