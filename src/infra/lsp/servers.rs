@@ -64,11 +64,6 @@ pub struct ServerConfig {
     pub env: BTreeMap<String, String>,
     pub install: InstallInstructions,
     pub version_arg: &'static str,
-    /// Binary to run for the `doctor` version report when the stdio
-    /// server entrypoint itself has no usable version flag (pyright's
-    /// `pyright-langserver` rejects `--version`; the `pyright` CLI
-    /// reports it). `None` = probe `command`.
-    pub version_command: Option<&'static str>,
     pub tier: ServerTier,
     pub source: ServerSource,
 }
@@ -132,17 +127,14 @@ impl ServerConfig {
 
     /// Version string for `doctor` reports.
     ///
-    /// Runs the version probe (`version_command` when the stdio server
-    /// binary has no usable `--version`, e.g. pyright-langserver probes
-    /// the `pyright` CLI instead) with a hard timeout — an LSP stdio
-    /// entrypoint handed an unknown flag can block on stdin, and a
+    /// Runs `command` with its version flag under a hard timeout — an LSP
+    /// stdio entrypoint handed an unknown flag can block on stdin, and a
     /// diagnostic must never hang the report. The timeout is the server's
     /// start budget ([`Self::init_timeout`]), the one its handshake gets: a
     /// machine loaded enough to need that long to start the server needs
     /// it to start the probe too.
     pub fn probe_version(&self, root: &Path) -> Option<String> {
-        let probe = self.version_command.unwrap_or(self.command.as_str());
-        let path = resolve_command(probe, root).ok()?;
+        let path = resolve_command(&self.command, root).ok()?;
         let launch = ServerLaunch {
             command: path,
             args: vec![self.version_arg.to_string()],
@@ -176,7 +168,6 @@ impl ServerConfig {
                 |name| name.to_string_lossy().into_owned(),
             );
             self.command = command.clone();
-            self.version_command = None;
         }
         if let Some(args) = &o.args {
             self.args = args.clone();
@@ -368,7 +359,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "rustup component add rust-analyzer",
                 linux: "rustup component add rust-analyzer",
@@ -395,7 +385,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             ],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install llvm",
                 linux: "apt install clangd",
@@ -414,7 +403,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install zls",
                 linux: "Download from https://github.com/zigtools/zls/releases",
@@ -433,7 +421,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install jdtls",
                 linux: "Download from https://download.eclipse.org/jdtls/snapshots/",
@@ -452,7 +439,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--help",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install JetBrains/utils/kotlin-lsp",
                 linux: "Download from https://github.com/JetBrains/kotlin-lsp/releases",
@@ -471,7 +457,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install metals",
                 linux: "cs install metals",
@@ -490,7 +475,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install clojure-lsp/brew/clojure-lsp-native",
                 linux: "Download from https://github.com/clojure-lsp/clojure-lsp/releases",
@@ -509,7 +493,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "dotnet tool install -g csharp-ls",
                 linux: "dotnet tool install -g csharp-ls",
@@ -531,7 +514,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             ],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "dotnet tool install -g fsautocomplete",
                 linux: "dotnet tool install -g fsautocomplete",
@@ -545,18 +527,17 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
     configs.insert(
         Language::TypeScript,
         ServerConfig {
-            display_name: "typescript-language-server".to_string(),
-            command: "typescript-language-server".to_string(),
-            args: vec!["--stdio".to_string()],
+            display_name: "tsc".to_string(),
+            command: "tsc".to_string(),
+            args: vec!["--lsp".to_string(), "--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
-                macos: "npm install -g typescript typescript-language-server",
-                linux: "npm install -g typescript typescript-language-server",
-                windows: "npm install -g typescript typescript-language-server",
+                macos: "npm install -g typescript@latest",
+                linux: "npm install -g typescript@latest",
+                windows: "npm install -g typescript@latest",
             },
-            tier: ServerTier::Slow,
+            tier: ServerTier::Fast,
             source: ServerSource::Builtin,
         },
     );
@@ -564,18 +545,17 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
     configs.insert(
         Language::JavaScript,
         ServerConfig {
-            display_name: "typescript-language-server".to_string(),
-            command: "typescript-language-server".to_string(),
-            args: vec!["--stdio".to_string()],
+            display_name: "tsc".to_string(),
+            command: "tsc".to_string(),
+            args: vec!["--lsp".to_string(), "--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
-                macos: "npm install -g typescript typescript-language-server",
-                linux: "npm install -g typescript typescript-language-server",
-                windows: "npm install -g typescript typescript-language-server",
+                macos: "npm install -g typescript@latest",
+                linux: "npm install -g typescript@latest",
+                windows: "npm install -g typescript@latest",
             },
-            tier: ServerTier::Slow,
+            tier: ServerTier::Fast,
             source: ServerSource::Builtin,
         },
     );
@@ -588,7 +568,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g @vue/language-server",
                 linux: "npm install -g @vue/language-server",
@@ -602,18 +581,17 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
     configs.insert(
         Language::Python,
         ServerConfig {
-            display_name: "pyright".to_string(),
-            command: "pyright-langserver".to_string(),
-            args: vec!["--stdio".to_string()],
+            display_name: "ty".to_string(),
+            command: "ty".to_string(),
+            args: vec!["server".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: Some("pyright"),
             install: InstallInstructions {
-                macos: "npm install -g pyright",
-                linux: "npm install -g pyright",
-                windows: "npm install -g pyright",
+                macos: "uv tool install ty",
+                linux: "uv tool install ty",
+                windows: "uv tool install ty",
             },
-            tier: ServerTier::Slow,
+            tier: ServerTier::Fast,
             source: ServerSource::Builtin,
         },
     );
@@ -626,7 +604,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "gem install ruby-lsp",
                 linux: "gem install ruby-lsp",
@@ -645,7 +622,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g intelephense",
                 linux: "npm install -g intelephense",
@@ -664,7 +640,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g perlnavigator-server",
                 linux: "npm install -g perlnavigator-server",
@@ -683,7 +658,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install lua-language-server",
                 linux: "Download from https://github.com/LuaLS/lua-language-server/releases",
@@ -702,7 +676,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["start".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g bash-language-server",
                 linux: "npm install -g bash-language-server",
@@ -721,7 +694,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["-NoLogo".to_string(), "-NoProfile".to_string(), "-Command".to_string(), "Import-Module PowerShellEditorServices; Start-EditorServices -HostName symora -HostProfileId symora -HostVersion 1.0.0 -BundledModulesPath $env:PSES_BUNDLE_PATH -Stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "Install-Module -Name PowerShellEditorServices -Scope CurrentUser",
                 linux: "Install-Module -Name PowerShellEditorServices -Scope CurrentUser",
@@ -740,7 +712,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--lsp".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "ghcup install hls",
                 linux: "ghcup install hls",
@@ -759,7 +730,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install elixir-ls",
                 linux: "Download from https://github.com/elixir-lsp/elixir-ls/releases",
@@ -778,7 +748,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install erlang_ls",
                 linux: "Download from https://github.com/erlang-ls/erlang_ls/releases",
@@ -797,7 +766,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g @elm-tooling/elm-language-server",
                 linux: "npm install -g @elm-tooling/elm-language-server",
@@ -816,7 +784,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "opam install ocaml-lsp-server",
                 linux: "opam install ocaml-lsp-server",
@@ -835,7 +802,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["serve".to_string()],
             env: BTreeMap::new(),
             version_arg: "version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "go install golang.org/x/tools/gopls@latest",
                 linux: "go install golang.org/x/tools/gopls@latest",
@@ -854,7 +820,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "Included with Xcode",
                 linux: "Download from https://swift.org/download/",
@@ -873,7 +838,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["language-server".to_string(), "--protocol=lsp".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install dart",
                 linux: "apt install dart",
@@ -892,7 +856,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["serve".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install hashicorp/tap/terraform-ls",
                 linux: "Download from https://releases.hashicorp.com/terraform-ls/",
@@ -911,7 +874,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g yaml-language-server",
                 linux: "npm install -g yaml-language-server",
@@ -930,7 +892,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["lsp".to_string(), "stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install taplo",
                 linux: "cargo install taplo-cli --locked",
@@ -949,7 +910,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "nix profile install nixpkgs#nil",
                 linux: "nix profile install nixpkgs#nil",
@@ -968,7 +928,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["language-server".to_string()],
             env: BTreeMap::new(),
             version_arg: "version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install styrainc/packages/regal",
                 linux: "Download from https://github.com/StyraInc/regal/releases",
@@ -991,7 +950,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             ],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "R -e 'install.packages(\"languageserver\")'",
                 linux: "R -e 'install.packages(\"languageserver\")'",
@@ -1015,7 +973,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             ],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "julia -e 'using Pkg; Pkg.add(\"LanguageServer\")'",
                 linux: "julia -e 'using Pkg; Pkg.add(\"LanguageServer\")'",
@@ -1034,7 +991,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "pip install fortls",
                 linux: "pip install fortls",
@@ -1053,7 +1009,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g vscode-langservers-extracted",
                 linux: "npm install -g vscode-langservers-extracted",
@@ -1072,7 +1027,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g vscode-langservers-extracted",
                 linux: "npm install -g vscode-langservers-extracted",
@@ -1091,7 +1045,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g vscode-langservers-extracted",
                 linux: "npm install -g vscode-langservers-extracted",
@@ -1110,7 +1063,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g vscode-langservers-extracted",
                 linux: "npm install -g vscode-langservers-extracted",
@@ -1133,7 +1085,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             ],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g sql-language-server",
                 linux: "npm install -g sql-language-server",
@@ -1152,7 +1103,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["--stdio".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g @mdx-js/language-server",
                 linux: "npm install -g @mdx-js/language-server",
@@ -1171,7 +1121,6 @@ pub fn defaults() -> HashMap<Language, ServerConfig> {
             args: vec!["server".to_string()],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "brew install marksman",
                 linux: "Download from https://github.com/artempyanykh/marksman/releases",
@@ -1324,9 +1273,9 @@ mod tests {
         assert_eq!(found, bin);
     }
 
-    /// The pyright regression, generalized: a server whose binary exists
-    /// but whose `--version` exits non-zero must still count as
-    /// installed — installation is resolvability, never an exit code.
+    /// A server whose binary exists but whose `--version` exits non-zero
+    /// counts as installed: installation is resolvability, never an exit
+    /// code.
     #[test]
     fn installed_does_not_depend_on_version_exit_code() {
         let dir = tempfile::tempdir().unwrap();
@@ -1337,7 +1286,6 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "none",
                 linux: "none",
@@ -1364,7 +1312,6 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g fake-ls",
                 linux: "npm install -g fake-ls",
@@ -1395,7 +1342,6 @@ mod tests {
             args: vec![],
             env: BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "npm install -g fake-ls",
                 linux: "npm install -g fake-ls",
@@ -1434,7 +1380,7 @@ mod tests {
         overrides.insert(
             "typescript".to_string(),
             ServerOverride {
-                command: Some("/custom/typescript-language-server".to_string()),
+                command: Some("/custom/tsc".to_string()),
                 args: None,
                 tier: None,
                 env: None,
@@ -1443,14 +1389,14 @@ mod tests {
         );
         let merged = merged(&overrides);
         let ts = &merged[&Language::TypeScript];
-        assert_eq!(ts.command, "/custom/typescript-language-server");
-        assert_eq!(ts.args, vec!["--stdio".to_string()]);
+        assert_eq!(ts.command, "/custom/tsc");
+        assert_eq!(ts.args, defaults()[&Language::TypeScript].args);
         assert_eq!(ts.tier, defaults()[&Language::TypeScript].tier);
         assert_eq!(ts.source, ServerSource::Config);
     }
 
     #[test]
-    fn merged_command_override_names_and_probes_the_program_it_spawns() {
+    fn merged_command_override_names_the_program_it_spawns() {
         let mut overrides = std::collections::BTreeMap::new();
         overrides.insert(
             "python".to_string(),
@@ -1469,7 +1415,6 @@ mod tests {
         let merged = merged(&overrides);
         let python = &merged[&Language::Python];
         assert_eq!(python.display_name, "basedpyright-langserver");
-        assert_eq!(python.version_command, None);
         let typescript = &merged[&Language::TypeScript];
         assert_eq!(
             typescript.display_name,

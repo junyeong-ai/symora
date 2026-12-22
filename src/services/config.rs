@@ -631,16 +631,13 @@ mod tests {
         let config = resolve_str(
             r#"
 [lsp.servers.typescript]
-command = "/custom/typescript-language-server"
+command = "/custom/tsc"
 args = ["--stdio"]
 tier = "slow"
 "#,
         );
         let o = &config.lsp.servers["typescript"];
-        assert_eq!(
-            o.command.as_deref(),
-            Some("/custom/typescript-language-server")
-        );
+        assert_eq!(o.command.as_deref(), Some("/custom/tsc"));
         assert_eq!(o.args, Some(vec!["--stdio".to_string()]));
         assert_eq!(o.tier, Some(ServerTier::Slow));
         assert!(config.lsp.server_override_errors.is_empty());
@@ -651,12 +648,10 @@ tier = "slow"
         let config = resolve_str(
             r#"[lsp.servers.python.initialization_options]
 client = "headless"
-[lsp.servers.python.settings.python]
-pythonPath = "/workspace/.venv/bin/python"
-[lsp.servers.python.settings.python.analysis]
-extraPaths = ["packages/core/src"]
-autoSearchPaths = false
-exclude = []
+[lsp.servers.python.settings.ty]
+showSyntaxErrors = false
+[lsp.servers.python.settings.ty.configuration.environment]
+extra-paths = ["packages/core/src"]
 "#,
         );
         assert!(config.lsp.server_override_errors.is_empty());
@@ -666,17 +661,9 @@ exclude = []
             "headless"
         );
         let settings = server.settings.as_ref().unwrap();
+        assert_eq!(settings["ty"]["showSyntaxErrors"], false);
         assert_eq!(
-            settings["python"]["pythonPath"],
-            "/workspace/.venv/bin/python"
-        );
-        assert_eq!(settings["python"]["analysis"]["autoSearchPaths"], false);
-        assert_eq!(
-            settings["python"]["analysis"]["exclude"],
-            serde_json::json!([])
-        );
-        assert_eq!(
-            settings["python"]["analysis"]["extraPaths"],
+            settings["ty"]["configuration"]["environment"]["extra-paths"],
             serde_json::json!(["packages/core/src"])
         );
     }
@@ -731,7 +718,7 @@ env = { NODE_OPTIONS = "--max-old-space-size=2048" }
             (r#"A = "x\u0000y""#, "A", "environment value"),
         ] {
             let config = resolve_str(&format!(
-                "[lsp.servers.python]\ncommand = \"/custom/pyright\"\nenv = {{ {entry} }}\n[lsp]\ntimeout_secs = 99\n"
+                "[lsp.servers.python]\ncommand = \"/custom/ty\"\nenv = {{ {entry} }}\n[lsp]\ntimeout_secs = 99\n"
             ));
             assert!(config.lsp.servers.is_empty(), "{entry}");
             assert_eq!(config.lsp.timeout_secs, 99);
@@ -762,8 +749,9 @@ env = { NODE_OPTIONS = "--max-old-space-size=2048" }
     fn project_server_env_replaces_global_stanza() {
         for project_env in ["", "env = {}", r#"env = { LOCAL = "project" }"#] {
             let global = toml::from_str(
-                "[lsp.servers.python]\ncommand = \"/global/pyright\"\nenv = { GLOBAL = \"global\" }\n"
-            ).unwrap();
+                "[lsp.servers.python]\ncommand = \"/global/ty\"\nenv = { GLOBAL = \"global\" }\n",
+            )
+            .unwrap();
             let project =
                 toml::from_str(&format!("[lsp.servers.python]\n{project_env}\n")).unwrap();
             let config = resolve_config(merge_raw_config(global, project), Vec::new());

@@ -350,7 +350,7 @@ mod tests {
         // Statically declared (capability table)…
         let static_gap = LspError::FeatureNotSupported {
             language: Language::Python,
-            server: "pyright".to_string(),
+            server: "some-ls".to_string(),
             feature: "implementations".to_string(),
             suggestion: "use references".to_string(),
         };
@@ -394,7 +394,7 @@ mod tests {
     fn test_feature_not_supported_has_language() {
         let err = LspError::FeatureNotSupported {
             language: Language::Python,
-            server: "pyright".to_string(),
+            server: "some-ls".to_string(),
             feature: "callHierarchy".to_string(),
             suggestion: "Use find references".to_string(),
         };

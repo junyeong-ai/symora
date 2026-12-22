@@ -36,8 +36,7 @@ const AMBIGUOUS_CANDIDATE_DISPLAY_LIMIT: usize = 5;
 /// hitting siblings, a class and its constructors, or same-named parents
 /// sharing a child path — is an under-specified target the agent fixes by
 /// re-addressing. Each candidate is listed at the position its source gives
-/// it (its name, or tsserver's start of an overload), a `file:line:col`
-/// target that addresses it alone.
+/// it, a `file:line:col` target that addresses it alone.
 fn ambiguous_symbol_path(pattern: &str, candidates: &[&Symbol], file: &str) -> anyhow::Error {
     let mut listing = candidates
         .iter()
@@ -352,8 +351,8 @@ mod tests {
     }
 
     /// A declaration whose parameters or members begin on its own line is
-    /// what the line declares, whether the answer nests them (pyright lists
-    /// `def process_order(self, cart):` with `cart` under it) or lists them
+    /// what the line declares, whether the answer nests them (`def
+    /// process_order(self, cart):` with `cart` under it) or lists them
     /// beside it inside its range (a one-line struct's field). A statement
     /// declaring several names gives each the same range, so it does not.
     #[test]

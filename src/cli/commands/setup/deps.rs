@@ -124,7 +124,7 @@ pub fn run_deps(
                     &server_configs[&Language::TypeScript],
                     root,
                 ));
-                items.push(install_pyright(&server_configs[&Language::Python], root));
+                items.push(install_ty(&server_configs[&Language::Python], root));
                 items.push(install_gopls(&server_configs[&Language::Go], root));
             }
             Slot::Jvm => {
@@ -300,24 +300,19 @@ fn install_typescript_lsp(config: &ServerConfig, root: &Path) -> DepResult {
         return r;
     }
     if !have("npm") {
-        return manual("typescript-language-server", "install Node.js + npm");
+        return manual("tsc", "install Node.js + npm");
     }
-    run_install_server(
-        config,
-        root,
-        "npm",
-        &["install", "-g", "typescript", "typescript-language-server"],
-    )
+    run_install_server(config, root, "npm", &["install", "-g", "typescript@latest"])
 }
 
-fn install_pyright(config: &ServerConfig, root: &Path) -> DepResult {
+fn install_ty(config: &ServerConfig, root: &Path) -> DepResult {
     if let Some(r) = check_server(config, root) {
         return r;
     }
-    if !have("npm") {
-        return manual("pyright", "install Node.js + npm");
+    if !have("uv") {
+        return manual("ty", "install uv first — see https://docs.astral.sh/uv");
     }
-    run_install_server(config, root, "npm", &["install", "-g", "pyright"])
+    run_install_server(config, root, "uv", &["tool", "install", "ty"])
 }
 
 fn install_gopls(config: &ServerConfig, root: &Path) -> DepResult {
@@ -482,7 +477,6 @@ mod tests {
             args: vec![],
             env: std::collections::BTreeMap::new(),
             version_arg: "--version",
-            version_command: None,
             install: InstallInstructions {
                 macos: "none",
                 linux: "none",

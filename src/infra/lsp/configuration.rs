@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use crate::config::LspRuntimeConfig;
 use crate::models::symbol::Language;
 
-use super::init_options::init_options;
+use super::init_options;
 
 pub const CONFIGURATION_METHOD: &str = "workspace/didChangeConfiguration";
 
@@ -16,8 +16,8 @@ pub struct ServerConfiguration {
 
 impl ServerConfiguration {
     pub fn resolve(language: Language, root: &Path, config: &LspRuntimeConfig) -> Self {
-        let mut initialization_options = init_options(language, root);
-        let mut settings = initialization_options.clone().unwrap_or_else(|| json!({}));
+        let mut initialization_options = init_options::init_options(language, root);
+        let mut settings = init_options::settings(language, root).unwrap_or_else(|| json!({}));
         if let Some(overrides) = config.servers.get(language.lsp_id()) {
             if let Some(options) = &overrides.initialization_options {
                 merge(
@@ -56,6 +56,8 @@ fn merge(base: &mut Value, overlay: Value) {
 mod tests {
     use super::*;
 
+    /// The two channels carry a server's defaults apart, and what the user
+    /// sets on one stays there: an object is merged, any other value replaced.
     #[test]
     fn independent_lsp_channels_preserve_defaults_and_explicit_values() {
         let root = tempfile::tempdir().unwrap();
@@ -64,16 +66,12 @@ mod tests {
             "python".into(),
             crate::models::config::ServerOverride {
                 initialization_options: Some(
-                    json!({"python": {"analysis": {"logLevel": "Trace"}}})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
+                    json!({"logLevel": "trace"}).as_object().unwrap().clone(),
                 ),
                 settings: Some(
-                    json!({"python": {"analysis": {
-                        "autoSearchPaths": false,
-                        "extraPaths": ["packages/core/src"],
-                        "exclude": []
+                    json!({"ty": {"configuration": {
+                        "environment": {"extra-paths": ["packages/core/src"]},
+                        "src": {"exclude": []}
                     }}})
                     .as_object()
                     .unwrap()
@@ -83,31 +81,19 @@ mod tests {
             },
         );
         let resolved = ServerConfiguration::resolve(Language::Python, root.path(), &config);
-        let options = resolved.initialization_options.unwrap();
-        assert_eq!(options["python"]["analysis"]["logLevel"], "Trace");
-        assert_eq!(options["python"]["analysis"]["autoSearchPaths"], true);
         assert_eq!(
-            resolved.settings["python"]["analysis"]["logLevel"],
-            "Information"
+            resolved.initialization_options,
+            Some(json!({"logLevel": "trace"}))
         );
+        let configuration = &resolved.settings["ty"]["configuration"];
         assert_eq!(
-            resolved.settings["python"]["analysis"]["autoSearchPaths"],
-            false
-        );
-        assert_eq!(
-            resolved.settings["python"]["analysis"]["exclude"],
-            json!([])
-        );
-        assert_eq!(
-            resolved.settings["python"]["analysis"]["extraPaths"],
+            configuration["environment"]["extra-paths"],
             json!(["packages/core/src"])
         );
-        assert_eq!(
-            resolved.settings["python"]["analysis"]["useLibraryCodeForTypes"],
-            true
-        );
+        assert_eq!(configuration["src"]["exclude"], json!([]));
+        assert_eq!(configuration["src"]["include"], json!(["**"]));
         let rust = ServerConfiguration::resolve(Language::Rust, root.path(), &config);
-        assert!(rust.settings.get("python").is_none());
+        assert!(rust.settings.get("ty").is_none());
     }
 
     #[test]

@@ -773,17 +773,17 @@ mod tests {
     #[test]
     fn a_string_glob_matches_the_absolute_path() {
         let registry = registry(serde_json::json!({
-            "watchers": [{ "globPattern": "**/pyrightconfig.json" }]
+            "watchers": [{ "globPattern": "**/ty.toml" }]
         }));
         assert_eq!(
             selected(
                 &registry,
                 &[
-                    change("/w/sub/pyrightconfig.json", FileChangeType::Changed),
-                    change("/w/sub/pyrightconfig.json.bak", FileChangeType::Changed),
+                    change("/w/sub/ty.toml", FileChangeType::Changed),
+                    change("/w/sub/ty.toml.bak", FileChangeType::Changed),
                 ]
             ),
-            ["file:///w/sub/pyrightconfig.json:Changed"]
+            ["file:///w/sub/ty.toml:Changed"]
         );
     }
 

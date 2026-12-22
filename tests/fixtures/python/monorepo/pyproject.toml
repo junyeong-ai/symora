@@ -10,3 +10,6 @@ members = ["packages/*"]
 [tool.uv.sources]
 fixture-core = { workspace = true }
 fixture-app = { workspace = true }
+
+[dependency-groups]
+dev = ["ty==1.5.0"]

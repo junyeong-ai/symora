@@ -74,7 +74,7 @@ jobs:
         run: cargo hack check --rust-version --all-targets --locked
 
   lang-fixtures:
-    name: Real language servers (pyright, rust-analyzer)
+    name: Real language servers (ty, tsc, rust-analyzer)
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -99,15 +99,17 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
-      - name: Install pyright
-        working-directory: tests/fixtures/python/monorepo
+      - name: Install tsc
+        working-directory: tests/fixtures/typescript
         run: |
           npm ci --ignore-scripts
           echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
 
-      - name: Build fixture venv
-        run: uv sync --frozen
+      - name: Build the fixture venv, which holds ty
         working-directory: tests/fixtures/python/monorepo
+        run: |
+          uv sync --frozen
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Run real-server tests
         run: cargo nextest run --test lang_fixtures --test parity --run-ignored ignored-only

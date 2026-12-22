@@ -92,7 +92,7 @@ pub struct Definition {
     pub is_self: bool,
     /// Every definition the server named, in its order, `location` among
     /// them. A server names each declaration of a symbol declared more than
-    /// once: pyright each `@overload` stub of a function and each accessor
+    /// once: ty each `@overload` stub of a function and each accessor
     /// of a property.
     pub candidates: Vec<crate::models::symbol::Location>,
 }

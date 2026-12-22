@@ -246,7 +246,7 @@ impl SymbolExtractor {
     ///
     /// A server's range can leave out syntax that is part of the declaration:
     /// clangd a `template` header, an attribute on its own line and a class's
-    /// closing `;`, tsserver the `const` and `;` of a `const f = () => {}`,
+    /// closing `;`, tsc the `const` and `;` of a `const f = () => {}`,
     /// rust-analyzer a field's `,`. Every surface that splices, slices or
     /// attributes lines by a symbol's range reads it from the answer, so the
     /// answer carries the whole declaration whichever server gave it. The two
@@ -257,6 +257,9 @@ impl SymbolExtractor {
     /// kinds are compared with the grammar's; a symbol with no grammar reading
     /// there keeps the server's range, and so does each end of one the grammar
     /// read there only by recovering from a syntax error ([`read_as_written`]).
+    /// A name in a statement that assigns to something else as well keeps its
+    /// own extent whatever the server gives it ([`assigns_beyond_its_names`]):
+    /// ty gives `LIMIT` the whole of `LIMIT = obj.attr = 5`.
     /// A symbol a server nests in another is a declaration other than its
     /// holder's, so it never takes the extent its holder was joined to: the
     /// analyzer places a Dart class's unnamed primary constructor at the
@@ -274,9 +277,17 @@ impl SymbolExtractor {
         content: &str,
         language: Language,
     ) {
-        /// The declaration an extent was read from, by its place in the
-        /// grammar's reading, the extent, and the declaration's kind.
-        type Extent = (usize, Option<(u32, u32)>, Option<(u32, u32)>, SymbolKind);
+        /// A declaration by its place in the grammar's reading, and the
+        /// extent and kind read for it.
+        #[derive(Clone, Copy)]
+        struct Extent {
+            declaration: usize,
+            start: Option<(u32, u32)>,
+            end: Option<(u32, u32)>,
+            kind: SymbolKind,
+            /// Whether the extent is the name's alone, whatever the server's.
+            own_name: bool,
+        }
         struct Extents {
             by_start: HashMap<(u32, u32), Extent>,
             by_end: HashMap<(u32, u32), Extent>,
@@ -287,7 +298,7 @@ impl SymbolExtractor {
         fn widen(symbols: &mut [Symbol], extents: &Extents, holder: Option<usize>) {
             for symbol in symbols {
                 let location = &symbol.location;
-                let own = |extent: &&Extent| Some(extent.0) != holder;
+                let own = |extent: &&Extent| Some(extent.declaration) != holder;
                 let named = extents
                     .by_start
                     .get(&(location.line, location.column))
@@ -296,13 +307,20 @@ impl SymbolExtractor {
                         let end = (location.name_end_line?, location.name_end_column?);
                         extents.by_end.get(&end).filter(own)
                     });
-                if let Some(&(_, start, end, kind)) = named {
+                if let Some(&Extent {
+                    start,
+                    end,
+                    kind,
+                    own_name,
+                    ..
+                }) = named
+                {
                     if extents.reads_namespaces && symbol.kind == SymbolKind::Namespace {
                         symbol.kind = kind;
                     }
                     let location = &mut symbol.location;
                     if let Some(start) = start
-                        && start < location.effective_start()
+                        && (own_name || start < location.effective_start())
                     {
                         location.range_start_line = Some(start.0);
                         location.range_start_column = Some(start.1);
@@ -312,13 +330,13 @@ impl SymbolExtractor {
                         location.end_column.unwrap_or(location.column),
                     );
                     if let Some(end) = end
-                        && end > ends
+                        && (own_name || end > ends)
                     {
                         location.end_line = Some(end.0);
                         location.end_column = Some(end.1);
                     }
                 }
-                let holder = named.map(|&(declaration, ..)| declaration).or(holder);
+                let holder = named.map(|extent| extent.declaration).or(holder);
                 widen(&mut symbol.children, extents, holder);
             }
         }
@@ -339,12 +357,17 @@ impl SymbolExtractor {
             else {
                 continue;
             };
-            let extent = (
+            let extent = Extent {
                 declaration,
-                written.start.then(|| location.effective_start()),
-                written.end.then_some((end_line, end_column)),
-                declared.kind,
-            );
+                start: written.start.then(|| location.effective_start()),
+                end: written.end.then_some((end_line, end_column)),
+                kind: declared.kind,
+                own_name: assigns_beyond_its_names(
+                    node,
+                    language,
+                    statement_of(node, content, language),
+                ),
+            };
             extents
                 .by_start
                 .insert((location.line, location.column), extent);
@@ -2419,7 +2442,7 @@ fn set_aside_class_kind(node: Node, content: &str) -> Option<SymbolKind> {
 /// or none for a shell script's, whose variables are the shell's. A namespace
 /// holds one variable per name, so only the first assignment to it declares
 /// it and the rest rebind it (`HAS_JSON = True` under `try:`, `HAS_JSON =
-/// False` under `except`), as pyright lists one.
+/// False` under `except`), as ty lists one.
 fn binding_scope(assignment: Node) -> Option<usize> {
     std::iter::successors(assignment.parent(), Node::parent)
         .find(|scope| matches!(scope.kind(), "class_definition" | "module"))
@@ -3365,16 +3388,7 @@ fn extract_declaration(
     // leading keyword (`pub`, `fn`, an attribute line) resolve to the wrong
     // symbol or nothing. The declaration node supplies the surrounding range, so a
     // body is sliced from the same two fields a document-symbol answer fills.
-    let declaration = declaration_node(node, language);
-    let statement = (language == Language::Bash)
-        .then(|| shell_line(node, content))
-        .flatten()
-        .unwrap_or_else(|| {
-            (
-                declaration_start(declaration, content, language),
-                declaration_end(declaration, language),
-            )
-        });
+    let statement = statement_of(node, content, language);
     let own_name = assigns_beyond_its_names(node, language, statement);
 
     named
@@ -3415,6 +3429,25 @@ fn extract_declaration(
             symbol
         })
         .collect()
+}
+
+/// The first and last node of the statement the declaration `node` is
+/// written as.
+fn statement_of<'tree>(
+    node: Node<'tree>,
+    content: &str,
+    language: Language,
+) -> (Node<'tree>, Node<'tree>) {
+    (language == Language::Bash)
+        .then(|| shell_line(node, content))
+        .flatten()
+        .unwrap_or_else(|| {
+            let declaration = declaration_node(node, language);
+            (
+                declaration_start(declaration, content, language),
+                declaration_end(declaration, language),
+            )
+        })
 }
 
 /// Whether the declaration itself is visible outside its file, `None` where
@@ -11311,8 +11344,8 @@ region     = "us-central1"
 
     /// A server's symbol takes the signature written at its own place, however
     /// the server marks its name and whether or not a query reads a
-    /// declaration there: tsserver marks an overload by its whole range, clangd
-    /// a destructor by its `~`, and pyright lists an assignment under an `if`.
+    /// declaration there: one may mark an overload by its whole range, clangd
+    /// marks a destructor by its `~`, and ty lists an assignment under an `if`.
     /// clangd leaves a member declaration's `;` out of its range, and an `=`
     /// that ends an operator's name opens no value. A declaration the whole
     /// file reads only by recovering from an unknown macro is read alone,
@@ -11537,6 +11570,37 @@ region     = "us-central1"
                 "{name}"
             );
         }
+    }
+
+    /// A server's range over a statement that assigns to more than the names
+    /// it declares is cut to the name, so that a whole-line edit of the name
+    /// is refused instead of taking the other assignment with it.
+    #[test]
+    fn a_name_assigned_along_with_something_else_keeps_its_own_extent() {
+        let path = Path::new("m.py");
+        let content = "LIMIT = obj.attr = 5\nplain = also = 6\n";
+        let served = |name: &str, line, column, end| {
+            Symbol::new(
+                name.to_string(),
+                SymbolKind::Variable,
+                Location::full(path.to_path_buf(), line, column, line, 1, line, end),
+            )
+        };
+        let mut symbols = vec![served("LIMIT", 1, 1, 21), served("also", 2, 9, 17)];
+        SymbolExtractor::new().complete_from_declarations(
+            &mut symbols,
+            path,
+            content,
+            Language::Python,
+        );
+        let extents: Vec<_> = symbols
+            .iter()
+            .map(|symbol| {
+                let location = &symbol.location;
+                (location.effective_start(), location.end_column.unwrap())
+            })
+            .collect();
+        assert_eq!(extents, [((1, 1), 6), ((2, 1), 17)]);
     }
 
     #[test]
@@ -12046,7 +12110,7 @@ type Alias = Foo;
     /// A statement that holds declarations without declaring anything keys
     /// none of them, even where an identifier heads it: a definition under
     /// `if TYPE_CHECKING:`, in a loop, a `with`, an `except` or a `case` body
-    /// is keyed by the class or function around it, as pyright keys it.
+    /// is keyed by the class or function around it, as ty keys it.
     #[test]
     fn a_python_statement_that_holds_a_declaration_does_not_key_it() {
         let extractor = SymbolExtractor::new();

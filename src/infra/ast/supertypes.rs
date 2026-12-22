@@ -2,9 +2,9 @@
 //! declares, as the syntax tree reads them.
 //!
 //! Only languages whose server was checked to leave the uses made through a
-//! supertype out of an implementation's are read: Python (pyright 1.1.414)
+//! supertype out of an implementation's are read: Python (ty 1.5.0)
 //! and Rust (rust-analyzer) out of references and call hierarchy, C++
-//! (clangd) out of call hierarchy alone. tsserver counts those through a
+//! (clangd) out of call hierarchy alone. tsc counts those through a
 //! supertype the declaration names, so its languages are not read; nor is any
 //! whose server was not checked.
 

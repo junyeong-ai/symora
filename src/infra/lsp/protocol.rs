@@ -192,8 +192,8 @@ pub struct InitializeParams {
     pub root_uri: Option<String>,
     /// Always populated alongside `root_uri`: clients that advertise
     /// `workspace.workspaceFolders` and then send `null` here push
-    /// multi-root-aware servers (pyright) onto a nonexistent
-    /// "<default workspace root>", disabling workspace-wide analysis.
+    /// a multi-root-aware server onto a nonexistent workspace root, which
+    /// disables its workspace-wide analysis.
     pub workspace_folders: Option<Vec<WorkspaceFolder>>,
     pub capabilities: ClientCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]

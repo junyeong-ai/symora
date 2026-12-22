@@ -2,8 +2,7 @@
 //!
 //! Each language's options live in its own submodule so adding or tweaking
 //! one server is a single-file change. The dispatcher below maps a
-//! `Language` to its payload — `None` means "send no initializationOptions"
-//! (e.g., clangd configures itself via command-line args).
+//! `Language` to its payload — `None` means "send no initializationOptions".
 
 use std::path::Path;
 
@@ -25,23 +24,19 @@ mod ruby;
 mod rust;
 mod scala;
 mod small;
-mod typescript;
 
 pub use discovery::{
-    Install, InstallKind, installs, normalized_distribution_name, venv_python, virtual_env_python,
+    Install, InstallKind, installs, interpreter_of, normalized_distribution_name, ty_environment,
+    venv_python, virtual_env_python,
 };
 
 pub fn init_options(language: Language, root_path: &Path) -> Option<Value> {
     match language {
         Language::Kotlin => Some(kotlin::kotlin_init_options(root_path)),
-        Language::TypeScript | Language::JavaScript => Some(typescript::typescript_init_options()),
-        Language::Python => Some(python::python_init_options(root_path)),
         Language::Rust => Some(rust::rust_init_options()),
         Language::Java => Some(java::java_init_options(root_path)),
         Language::Go => Some(go::go_init_options(root_path)),
         Language::CSharp => Some(csharp::csharp_init_options(root_path)),
-        // clangd doesn't use initializationOptions — configured via command-line args.
-        Language::Cpp => None,
         Language::Ruby => Some(ruby::ruby_init_options(root_path)),
         Language::PHP => Some(php::php_init_options(root_path)),
         Language::Lua => Some(lua::lua_init_options()),
@@ -65,6 +60,15 @@ pub fn init_options(language: Language, root_path: &Path) -> Option<Value> {
     }
 }
 
+/// What the server is answered when it asks for its configuration: its
+/// `initializationOptions`, for a server that reads one payload either way.
+pub fn settings(language: Language, root_path: &Path) -> Option<Value> {
+    match language {
+        Language::Python => Some(python::python_settings(root_path)),
+        _ => init_options(language, root_path),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,12 +81,6 @@ mod tests {
         assert!(opts.get("indexing").is_some());
         assert_eq!(opts["diagnostics"]["level"], 4);
         assert_eq!(opts["indexing"]["enabled"], true);
-    }
-
-    #[test]
-    fn typescript_options_advertise_host_info() {
-        let opts = typescript::typescript_init_options();
-        assert_eq!(opts["hostInfo"], "symora");
     }
 
     #[test]
@@ -162,9 +160,6 @@ mod tests {
         let root = PathBuf::from("/test");
         let supported = [
             Language::Kotlin,
-            Language::TypeScript,
-            Language::JavaScript,
-            Language::Python,
             Language::Rust,
             Language::Java,
             Language::Go,
@@ -196,7 +191,5 @@ mod tests {
             );
         }
         assert!(init_options(Language::Unknown, &root).is_none());
-        // clangd is configured via CLI, not initializationOptions.
-        assert!(init_options(Language::Cpp, &root).is_none());
     }
 }

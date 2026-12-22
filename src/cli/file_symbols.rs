@@ -59,9 +59,9 @@ impl FileSymbols {
     /// if that symbol names it ([`names_one`]): clangd reads the qualifier
     /// where the grammar places `Widget::set` as class `Widget`, and its own
     /// `set` as the member. Otherwise the grammar's position serves if a
-    /// definition the server names there is the same declaration — pyright
-    /// names every `@overload` stub of a function at each of them, and its
-    /// outline holds the implementation alone — and nothing does where each
+    /// definition the server names there is the same declaration — an outline
+    /// may hold an overloaded function by its implementation alone — and
+    /// nothing does where each
     /// is another: the analyzer reads the `(` where the grammar places a
     /// Dart enum's primary constructor as the enum.
     pub async fn served_as<'a>(
@@ -247,10 +247,10 @@ pub async fn declared_at(
 /// lacks, keeping that tree ([`FileSymbols::served`]).
 ///
 /// A line addresses the declaration on it, else the innermost one enclosing
-/// it ([`line_addressed_symbol`]). pyright outlines a property once and an
-/// overloaded function by its implementation alone, so on the lines of the
-/// property's other accessor or of an `@overload` stub its tree addresses
-/// the enclosing class. Where the tree declares nothing on the line, the
+/// it ([`line_addressed_symbol`]). A server may outline a property once and
+/// an overloaded function by its implementation alone, so on the lines of
+/// the property's other accessor or of an overload its tree addresses the
+/// enclosing class. Where the tree declares nothing on the line, the
 /// grammar's declaration answers if the tree addresses none, or one that
 /// holds it and does not name it ([`names_one`]).
 pub async fn declared_at_line(
@@ -302,9 +302,8 @@ fn lacks_line_declaration(tree: &[Symbol], declarations: &[Symbol], line: u32) -
 /// the keyword of an operator or a conversion operator
 /// (`Widget::operator==`, `Widget::operator bool`), where the grammar's
 /// name runs from the qualifier to the end. A server can also select more
-/// than a name: typescript-language-server selects a later overload or a
-/// merged namespace over the whole declaration, members included, and
-/// sourcekit-lsp selects a Swift tuple pattern `(a, b)` as one symbol, which
+/// than a name: a whole declaration, members included, and sourcekit-lsp
+/// selects a Swift tuple pattern `(a, b)` as one symbol, which
 /// names neither `a` nor `b`. A name that ends where another begins shares
 /// no character with it: the analyzer's name of a Dart type, and the
 /// primary constructor the grammar places at the `(` or `<` after it.
@@ -449,8 +448,8 @@ mod tests {
     }
 
     /// A server's name over several declarations' names names the one that
-    /// holds the others, as typescript-language-server's merged namespace
-    /// does its members, and none of declarations that hold none: a Swift
+    /// holds the others, as one over a whole namespace does its members, and
+    /// none of declarations that hold none: a Swift
     /// tuple pattern `(ta, tb)` that sourcekit-lsp selects whole.
     #[test]
     fn a_servers_name_over_several_declarations_names_the_one_holding_the_others() {
@@ -471,7 +470,7 @@ mod tests {
         assert!(!names_one(&whole, &member, &declarations));
     }
 
-    /// pyright outlines a property by its setter alone. The getter's lines,
+    /// A tree that outlines a property by its setter alone. The getter's lines,
     /// its name's and its body's, address the getter, which the tree holds
     /// nowhere, rather than the class enclosing it there; the setter's and
     /// the class's own lines stay the tree's, and so does a line the grammar

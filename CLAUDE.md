@@ -24,12 +24,13 @@ Prose needs no build; check a changed example or output claim against the binary
 A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, then:
 
 ```bash
-(cd tests/fixtures/python/monorepo && npm ci --ignore-scripts && uv sync --frozen)
-PATH="$PWD/tests/fixtures/python/monorepo/node_modules/.bin:$PATH" \
+(cd tests/fixtures/python/monorepo && uv sync --frozen)
+(cd tests/fixtures/typescript && npm ci --ignore-scripts)
+PATH="$PWD/tests/fixtures/python/monorepo/.venv/bin:$PWD/tests/fixtures/typescript/node_modules/.bin:$PATH" \
   cargo test --test lang_fixtures --test parity -- --include-ignored
 ```
 
-Put `node`'s own directory on `PATH` ahead of a version manager's shim: the tests hide the shim's global configuration, so it cannot start `node` and pyright never answers.
+Put `node`'s own directory on `PATH` ahead of a version manager's shim: the tests hide the shim's global configuration, so it cannot start `node` and tsc never answers.
 
 Write a test so that it can fail, and inject the defect once to see it:
 

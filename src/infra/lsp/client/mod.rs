@@ -29,7 +29,7 @@ mod process;
 
 use capabilities::{client_capabilities, offers_pull_diagnostics};
 use diagnostic_pull::{DIAGNOSTIC_METHOD, PullProviders};
-use indexing::IndexingStatus;
+use indexing::{IndexingStatus, reads_the_workspace_to_answer};
 use process::ServerProcess;
 
 pub use diagnostic_pull::DiagnosticPull;
@@ -243,10 +243,6 @@ struct PendingRequestGuard {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     intake: Intake,
     timeout: Duration,
-    /// Whether the server is told when the request is abandoned
-    /// ([`LspClient::cancels`]); otherwise its answer, when it comes, finds
-    /// no one waiting and is dropped.
-    cancel: bool,
 }
 
 impl Drop for PendingRequestGuard {
@@ -257,7 +253,7 @@ impl Drop for PendingRequestGuard {
             .expect("pending requests lock poisoned")
             .remove(&RequestId::Number(self.id))
             .is_some();
-        if abandoned && self.cancel {
+        if abandoned {
             send_cancellation(
                 &self.runtime,
                 Arc::clone(&self.stdin),
@@ -381,31 +377,13 @@ pub struct LspClient {
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
-    /// What the server calls itself: the `serverInfo.name` of its
-    /// initialize result or, from one that sends none, the product its
-    /// startup log names ([`announced_product`]).
-    server_name: std::sync::Mutex<Option<String>>,
-    /// When the server process was spawned, once it has been.
-    started_at: std::sync::Mutex<Option<tokio::time::Instant>>,
     /// Kept only for a language whose server is offered pull diagnostics.
     pull_providers: std::sync::Mutex<PullProviders>,
     /// The settings snapshot used for this session's configuration replies.
     settings: RwLock<Option<serde_json::Value>>,
 }
 
-/// The product a "<product> language server <version> starting" log line
-/// names. pyright sends no `serverInfo`; this line, which it logs before it
-/// answers initialize ("Pyright language server 1.1.414 starting"), is the
-/// one place it names itself.
-fn announced_product(message: &str) -> Option<&str> {
-    let (product, version) = message
-        .strip_suffix(" starting")?
-        .split_once(" language server ")?;
-    let single_word = |part: &str| !part.is_empty() && !part.contains(char::is_whitespace);
-    (single_word(product) && single_word(version)).then_some(product)
-}
-
-/// Walk a dotted configuration section path ("python.analysis") through
+/// Walk a dotted configuration section path ("ty.configuration") through
 /// the settings payload.
 fn lookup_section(settings: &Value, section: &str) -> Option<Value> {
     let mut node = settings;
@@ -454,8 +432,6 @@ impl LspClient {
             file_watching,
             watched_files: std::sync::Mutex::new(WatchRegistry::default()),
             watched_backlog: Arc::default(),
-            server_name: std::sync::Mutex::new(None),
-            started_at: std::sync::Mutex::new(None),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
         })
@@ -494,8 +470,6 @@ impl LspClient {
                 .stderr(Stdio::piped()),
         )
         .map_err(|e| LspError::ServerStart(format!("{}: {}", launch.command.display(), e)))?;
-        *self.started_at.lock().expect("start time lock poisoned") =
-            Some(tokio::time::Instant::now());
 
         let (stdin, stdout, stderr) = child.take_stdio();
         let stdin =
@@ -643,8 +617,8 @@ impl LspClient {
                 .declare(&result.capabilities);
         }
 
-        if let Some(info) = &result.server_info {
-            *self.server_name.lock().expect("server name lock poisoned") = Some(info.name.clone());
+        if reads_the_workspace_to_answer(&result) {
+            self.apply_indexing_event(IndexingEvent::ServerQuiescent);
         }
 
         // Store capabilities
@@ -784,7 +758,6 @@ impl LspClient {
             stdin: Arc::clone(&self.stdin),
             intake: self.intake.clone(),
             timeout: self.config.request_timeout().min(CANCELLATION_TIMEOUT),
-            cancel: self.cancels(method),
         };
 
         // Build and send request
@@ -815,38 +788,6 @@ impl LspClient {
             },
             Err(_) => Err(LspError::RequestCancelled),
         }
-    }
-
-    /// Whether an abandoned `method` request is cancelled. Every one is,
-    /// except a find-references to pyright (1.1.414) or its fork
-    /// basedpyright (1.40.2). Each cancels its previous find-references
-    /// when the next arrives, through a source that a find-references
-    /// cancelled before the server took it up leaves without a token to
-    /// cancel; from then on every find-references fails with "this._token.
-    /// cancel is not a function" until the process is replaced. pyright
-    /// does not stop a find-references it is already running when told to,
-    /// so the cancellation buys nothing there; left alone, the abandoned one
-    /// runs to its end and its answer is dropped.
-    fn cancels(&self, method: &str) -> bool {
-        method != "textDocument/references" || self.pyright_name().is_none()
-    }
-
-    /// The name the server gives itself, where it is pyright or its fork
-    /// basedpyright.
-    pub(super) fn pyright_name(&self) -> Option<String> {
-        self.server_name
-            .lock()
-            .expect("server name lock poisoned")
-            .as_deref()
-            .filter(|name| {
-                name.eq_ignore_ascii_case("pyright") || name.eq_ignore_ascii_case("basedpyright")
-            })
-            .map(str::to_string)
-    }
-
-    /// When the server process was spawned, once it has been.
-    pub(super) fn started_at(&self) -> Option<tokio::time::Instant> {
-        *self.started_at.lock().expect("start time lock poisoned")
     }
 
     pub async fn cancel_request(&self, id: u64) {
@@ -1035,14 +976,6 @@ impl LspClient {
                     "experimental/serverStatus" => self.observe_server_status(&params),
                     "window/logMessage" | "window/showMessage" => {
                         if let Some(msg) = params.get("message").and_then(|m| m.as_str()) {
-                            if !self.initialized()
-                                && let Some(product) = announced_product(msg)
-                            {
-                                self.server_name
-                                    .lock()
-                                    .expect("server name lock poisoned")
-                                    .get_or_insert_with(|| product.to_string());
-                            }
                             let msg_type = params.get("type").and_then(|t| t.as_u64());
                             // A server told to stop logs its own teardown,
                             // which no answer depends on; how it ended is
@@ -1474,12 +1407,6 @@ impl LspClient {
                 msg.contains("failed to find any projects")
                     || msg.contains("failed to discover workspace")
             }
-            Language::TypeScript | Language::JavaScript => {
-                msg.contains("loading typescript") || msg.contains("semantic check completed")
-            }
-            Language::Python => {
-                msg.contains("background analysis") || msg.contains("indexing complete")
-            }
             Language::Java => msg.contains("build artifact") || msg.contains("compilation unit"),
             Language::Kotlin => {
                 msg.contains("resolving dependencies") || msg.contains("build scripts")
@@ -1499,9 +1426,7 @@ impl LspClient {
             "window/showMessageRequest" => Ok(serde_json::Value::Null),
             // Refresh requests only mean "please re-pull when convenient";
             // null is the truthful acknowledgement. Rejecting them with
-            // METHOD_NOT_FOUND crashes vscode-languageserver-based servers
-            // (pyright exits 1 on the error response) — verified by
-            // byte-replay against pyright 1.1.410.
+            // METHOD_NOT_FOUND can end a vscode-languageserver-based server.
             "workspace/semanticTokens/refresh"
             | "workspace/codeLens/refresh"
             | "workspace/inlayHint/refresh"
@@ -1775,9 +1700,9 @@ mod tests {
     #[tokio::test]
     async fn configuration_reaches_initialization_notifications_and_section_pulls() {
         let root = tempfile::tempdir().unwrap();
-        let settings = serde_json::json!({"python": {"analysis": {
-            "extraPaths": ["packages/core/src"], "autoSearchPaths": false
-        }}});
+        let settings = serde_json::json!({"ty": {"configuration": {"environment": {
+            "extra-paths": ["packages/core/src"]
+        }}}});
         let mut config = crate::config::LspRuntimeConfig::default();
         config.servers.insert(
             "python".into(),
@@ -1809,15 +1734,18 @@ mod tests {
         };
         client.start(&launch, || {}).await.unwrap();
         let observed: Value = client.request("test/configuration", None).await.unwrap();
-        assert_eq!(observed["initialization_options"]["client"], "configured");
-        assert!(observed["initialization_options"].get("python").is_some());
-        assert_eq!(observed["notification"], observed["pull"][0]);
         assert_eq!(
-            observed["pull"][0]["python"]["analysis"]["extraPaths"],
-            settings["python"]["analysis"]["extraPaths"]
+            observed["initialization_options"],
+            serde_json::json!({"client": "configured"})
         );
-        assert_eq!(observed["pull"][1]["autoSearchPaths"], false);
-        assert_eq!(observed["pull"][1]["useLibraryCodeForTypes"], true);
+        assert_eq!(observed["notification"], observed["pull"][0]);
+        let configured = &observed["pull"][0]["ty"]["configuration"];
+        assert_eq!(
+            configured["environment"],
+            settings["ty"]["configuration"]["environment"]
+        );
+        assert_eq!(configured["src"]["include"], serde_json::json!(["**"]));
+        assert_eq!(&observed["pull"][1], configured);
         assert_eq!(observed["pull"][2], serde_json::json!({}));
         client.shutdown().await.unwrap();
     }

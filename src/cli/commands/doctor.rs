@@ -113,6 +113,7 @@ fn member_gaps(members: &PythonMembers) -> Option<Section<MemberGapOutput>> {
 #[serde(tag = "source", rename_all = "snake_case")]
 enum PythonInterpreter {
     Settings { python_path: serde_json::Value },
+    ProjectConfiguration { python_path: String },
     ProjectEnvironment { python_path: String },
     ServerDefault,
 }
@@ -120,6 +121,9 @@ enum PythonInterpreter {
 fn python_interpreter(root: &Path, config: &LspRuntimeConfig) -> PythonInterpreter {
     match Interpreter::selected(root, config) {
         Interpreter::Settings(python_path) => PythonInterpreter::Settings { python_path },
+        Interpreter::ProjectConfiguration(path) => PythonInterpreter::ProjectConfiguration {
+            python_path: path.to_string_lossy().into_owned(),
+        },
         Interpreter::ProjectEnvironment(path) => PythonInterpreter::ProjectEnvironment {
             python_path: path.to_string_lossy().into_owned(),
         },
@@ -224,12 +228,16 @@ pub async fn execute(args: DoctorArgs, app: &App) -> Result<()> {
             let install = if serves {
                 None
             } else if s.installed {
+                let outdated = match overridden {
+                    true => String::new(),
+                    false => format!(", or a release too old to serve: {}", s.install_instruction),
+                };
                 Some(format!(
                     "`{}` resolves but does not serve this workspace — run it directly to \
-                     see why (a version-manager shim that cannot dispatch, or a missing \
-                     toolchain the server needs). A repaired project setting applies from \
-                     the next request; a change to the daemon's inherited environment \
-                     requires a full `symora daemon restart`",
+                     see why (a version-manager shim that cannot dispatch, a missing \
+                     toolchain the server needs{outdated}). A repaired project setting \
+                     applies from the next request; a change to the daemon's inherited \
+                     environment requires a full `symora daemon restart`",
                     s.command
                 ))
             } else if overridden {
@@ -392,10 +400,12 @@ mod tests {
             "python".into(),
             crate::models::config::ServerOverride {
                 settings: Some(
-                    serde_json::json!({"python": {"pythonPath": "/explicit/python"}})
-                        .as_object()
-                        .unwrap()
-                        .clone(),
+                    serde_json::json!({"ty": {"configuration": {"environment": {
+                        "python": "/explicit/python"
+                    }}}})
+                    .as_object()
+                    .unwrap()
+                    .clone(),
                 ),
                 ..Default::default()
             },

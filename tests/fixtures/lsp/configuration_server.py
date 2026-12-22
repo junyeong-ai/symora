@@ -50,7 +50,7 @@ while True:
         result = {"capabilities": {"hoverProvider": True}}
     elif method == "initialized":
         send({"jsonrpc": "2.0", "id": "configuration", "method": "workspace/configuration",
-              "params": {"items": [{}, {"section": "python.analysis"}, {"section": "missing"}]}})
+              "params": {"items": [{}, {"section": "ty.configuration"}, {"section": "missing"}]}})
         continue
     elif method == "workspace/didChangeConfiguration":
         observed["notification"] = message["params"]["settings"]

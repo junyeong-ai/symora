@@ -7,7 +7,9 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::cli::LocationArg;
-use crate::cli::analysis::{DerivedCallers, callers_from_references, constructions_of};
+use crate::cli::analysis::{
+    DerivedCallers, callers_from_references, constructions_of, join_callers,
+};
 use crate::cli::declarations_of;
 use crate::cli::python_members::{Qualifier, qualifier};
 use crate::cli::response::disclosure::{Cap, OutsideCallables, with_cap};
@@ -40,8 +42,9 @@ pub struct CallersArgs {
 
 /// Callers output. `callers_status` is present only when callers were
 /// derived from plain references — because they were asked for
-/// (`--from-references`), because the language server lacks call hierarchy, or because a constructor's constructions, which its server
-/// reports as references to its type, joined the server's list — those are
+/// (`--from-references`), because the language server lacks call hierarchy,
+/// or because a constructor's constructions, which its server reports as
+/// references to its type alone, joined the server's list — those are
 /// reference-based callers, a broader approximation rather than verified
 /// call edges, and an agent should read them as such — and `not_callable`
 /// where the server lacks call hierarchy and the symbol is no function,
@@ -157,24 +160,26 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
             }
             None => None,
         };
+        // Where the server names the callers these constructions give, it
+        // reports constructions as calls itself, and its list stands alone.
+        let mut reported = false;
         match found {
             Some(found) => {
-                outside = outside.and(found.outside);
-                for caller in found.callers {
-                    if !callers
-                        .iter()
-                        .any(|named| named.location == caller.location)
-                    {
-                        callers.push(caller);
-                        derived = true;
-                    }
+                let named = !callers.is_empty() && !found.callers.is_empty();
+                let joined = join_callers(&mut callers, found.callers);
+                derived |= joined;
+                reported = named && !joined;
+                if !reported {
+                    outside = outside.and(found.outside);
                 }
             }
             // A construction whose file no reader could read names no
             // caller anyone can stand behind.
             None => constructions.sites = None,
         }
-        hints.push(constructions.hint(&symbol.name));
+        if !reported {
+            hints.push(constructions.hint(&symbol.name));
+        }
     }
     if let Some(symbol) = &anchor.symbol {
         let supertypes = Supertypes::new(app.lsp.as_ref(), ctx.root());

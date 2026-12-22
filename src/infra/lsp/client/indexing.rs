@@ -1,37 +1,21 @@
 //! Workspace readiness: the states a server's structured status moves a
 //! client through, and how a query is qualified by what happened while it ran.
 //!
-//! pyright reports none, so its answers stay unconfirmed, and a cold one can
-//! be far short. These facts hold for pyright 1.1.414's language server.
-//! - It enumerates the workspace's files in timer slices of up to 200 ms
-//!   after its settings are applied (`scheduleReanalysis`, service.ts).
-//!   Until a slice completes the list and hands it to the program whole
-//!   (`setTrackedFiles`), references, call hierarchies and workspace symbols
-//!   walk the open documents alone (`getSourceFileInfoList`, filtered to
-//!   user code).
-//! - It holds a file's requests only until its settings are applied
-//!   (`getWorkspaceForFile` awaits `isInitialized`, workspaceFactory.ts),
-//!   which happens as the enumeration starts, so a request queued behind the
-//!   configuration exchange runs before its first slice.
-//! - Nothing typed marks the end. The one message sent at that moment is
-//!   the log line "Found N source files". `workspace/diagnostic/refresh`
-//!   also follows applied settings and file invalidations. Offered pull
-//!   diagnostics, it runs no analysis passes (`shouldRunAnalysis`,
-//!   languageServerBase.ts), so it publishes nothing then either.
-//!   On publishes, a publish stamped with a document version proves the
-//!   enumeration done but not the list fresh, so pull stays
-//!   (`offers_pull_diagnostics`).
-//!
-//! What a client does know is when it started the server. A pyright started
-//! after a request began is cold for it, which the request's response says
-//! ([`LspClient::note_workspace_answer`]).
+//! A server confirms its workspace in one of two ways. rust-analyzer says
+//! when it has loaded it (`experimental/serverStatus`). ty has nothing to
+//! load: it holds every request until its settings are applied
+//! (`should_defer_message`, ty_server session.rs) and lists the project's
+//! files to the end before it searches them (`Project::files`, ty_project
+//! lib.rs), so its first answer is read from the whole workspace
+//! ([`reads_the_workspace_to_answer`]). Any other server's answers stay
+//! unconfirmed.
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::models::lsp::{Indexed, IndexingDegradation};
 
-use super::{LspClient, bump_content_generation};
+use super::{InitializeResult, LspClient, bump_content_generation};
 
 /// Workspace readiness reported by a healthy server's structured status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,8 +26,8 @@ pub enum IndexingState {
     Unconfirmed,
 }
 
-/// The events that may move [`IndexingState`]. Only a server's own workspace
-/// status confirms it: a rename applies unasked once the marker is gone, so
+/// The events that may move [`IndexingState`]. Nothing confirms it but what
+/// the module doc names: a rename applies unasked once the marker is gone, so
 /// one cleared on a log line, a publish or finished progress leaves the code
 /// half renamed where the edit set was short. Every state change goes
 /// through `IndexingState::on_event` — there is no other write path — so
@@ -52,12 +36,22 @@ pub enum IndexingState {
 pub enum IndexingEvent {
     /// A quiet wait ended without a workspace status.
     WaitUnconfirmed,
-    /// An explicit workspace status confirms quiescence.
+    /// The server answers from the whole workspace.
     ServerQuiescent,
     /// The server reports work in progress.
     ServerBusy,
     /// The server cannot confirm a healthy workspace.
     ServerUnconfirmed,
+}
+
+/// Whether a server that announced itself with `result` answers from the whole
+/// workspace from its first request on (see the module doc). Known by name:
+/// no capability states it.
+pub(super) fn reads_the_workspace_to_answer(result: &InitializeResult) -> bool {
+    result
+        .server_info
+        .as_ref()
+        .is_some_and(|server| server.name == "ty")
 }
 
 impl IndexingState {
@@ -194,24 +188,6 @@ impl LspClient {
     /// remains signal-driven; elapsed time does not confirm indexing.
     pub fn note_document_changed(&self) {
         bump_content_generation();
-    }
-
-    /// Note, for the running request's response, that this server answered
-    /// one of its workspace-wide queries cold. That holds where the server
-    /// is pyright, which reports no readiness (see the module doc), and was
-    /// started after the request began. The note confirms nothing and marks
-    /// no answer short: it is when the server started, which the request's
-    /// response states with what that has been measured to cost.
-    pub fn note_workspace_answer(&self) {
-        let Some(name) = self.pyright_name() else {
-            return;
-        };
-        if let (Some(started_at), Some(request)) =
-            (self.started_at(), crate::infra::request::started())
-            && started_at >= request
-        {
-            crate::infra::request::note_cold_server(&name);
-        }
     }
 
     pub async fn await_indexing_signal(&self) -> Option<IndexingDegradation> {

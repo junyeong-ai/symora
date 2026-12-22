@@ -179,8 +179,8 @@ pub fn enclosing_callable(symbols: &[Symbol], line: u32, column: Option<u32>) ->
 
 /// The symbol that holds the one whose name begins at a position: its parent
 /// where the answer nests it — a server may list a member under its type
-/// with a range inside a sibling's, as pyright does an attribute assigned in
-/// `__init__` — and, for one listed at the top as a flat answer lists every
+/// with a range inside a sibling's, as an attribute assigned in a
+/// constructor — and, for one listed at the top as a flat answer lists every
 /// symbol, the innermost other symbol whose range covers it.
 pub fn holder_of(symbols: &[Symbol], line: u32, column: u32) -> Option<&Symbol> {
     fn parent_of<'a>(
@@ -1091,8 +1091,8 @@ mod tests {
         assert!(holder_of(&flat, 1, 5).is_none());
     }
 
-    /// pyright lists an attribute assigned in `__init__` under its class,
-    /// with a range inside `__init__`'s: the tree says what holds it.
+    /// An attribute assigned in `__init__` may be listed under its class, with
+    /// a range inside `__init__`'s: the tree says what holds it.
     #[test]
     fn a_member_listed_under_its_type_is_held_by_it_wherever_its_range_lies() {
         let attribute = Symbol::new(

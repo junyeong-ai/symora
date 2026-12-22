@@ -784,10 +784,8 @@ pub(crate) mod tests {
     /// meets a closed pipe. `stall` is `watch` reading nothing after it
     /// registers until the test resumes it ([`FakeServer::resume`]), as a
     /// server busy with one long request reads nothing. `record` writes
-    /// down everything it is sent, as do `pyright`, which names itself as
-    /// pyright does, in its startup log, and `basedpyright`, which names
-    /// itself as basedpyright does, in `serverInfo`. Any of them holds its
-    /// answer while the test holds the start ([`FakeServer::hold`]).
+    /// down everything it is sent. Any of them holds its answer while the test
+    /// holds the start ([`FakeServer::hold`]).
     #[cfg(unix)]
     pub(crate) mod server_lifetime {
         use super::*;
@@ -820,20 +818,15 @@ if [ "$2" = env ]; then
 fi
 case "$2" in
   reject) body='{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no workspace"}}' ;;
-  serve|watch|stall|exits|deaf|env|record|pyright) body='{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}' ;;
-  basedpyright) body='{"jsonrpc":"2.0","id":1,"result":{"capabilities":{},"serverInfo":{"name":"basedpyright","version":"1.40.2"}}}' ;;
+  serve|watch|stall|exits|deaf|env|record) body='{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}' ;;
   hang) exec sleep 600 ;;
 esac
 IFS= read -r _
 [ "$3" = 0 ] || sleep "$3"
 while [ -e "${1%/*}/hold" ]; do sleep 0.05; done
 [ "$2" = deaf ] && exec 0<&-
-if [ "$2" = pyright ]; then
-  log='{"jsonrpc":"2.0","method":"window/logMessage","params":{"type":3,"message":"Pyright language server 1.1.414 starting"}}'
-  printf 'Content-Length: %s\r\n\r\n%s' "${#log}" "$log"
-fi
 printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
-case "$2" in record|pyright|basedpyright) exec cat 3>&1 >"$4" ;; esac
+[ "$2" = record ] && exec cat 3>&1 >"$4"
 if [ "$2" = watch ] || [ "$2" = stall ]; then
   body='{"jsonrpc":"2.0","id":"w1","method":"client/registerCapability","params":{"registrations":[{"id":"go-files","method":"workspace/didChangeWatchedFiles","registerOptions":{"watchers":[{"globPattern":"**/*.go"}]}}]}}'
   printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
@@ -1469,8 +1462,7 @@ exec sleep 600
         }
 
         /// A frame whose caller stops waiting while the server reads
-        /// nothing — busy with one long request, as pyright is with a
-        /// find-references over a cold workspace — is still written whole,
+        /// nothing — busy with one long request — is still written whole,
         /// and the server is still the pooled one once it reads again, and
         /// hears every change made meanwhile. Closing its input when the
         /// caller's budget ran out took it for an exited server and replaced
@@ -1576,40 +1568,31 @@ exec sleep 600
             fake.assert_all_gone().await;
         }
 
-        /// An abandoned find-references is left to finish on a server of
-        /// the pyright family, whichever way it names itself, and cancelled
-        /// on any other; every other abandoned request is cancelled on all.
+        /// Every abandoned request is cancelled at the server, in the order it
+        /// was abandoned.
         #[tokio::test]
-        async fn find_references_is_left_to_finish_only_on_a_pyright_family_server() {
+        async fn an_abandoned_request_is_cancelled_at_the_server() {
             // Ids: initialize 1, find-references 2, hover 3.
-            for (behavior, cancelled) in [
-                ("pyright", vec![3]),
-                ("basedpyright", vec![3]),
-                ("record", vec![2, 3]),
-            ] {
-                let fake = FakeServer::new();
-                let manager = fake.manager_watching(behavior, 0, FileWatch::Off);
-                let client = bounded(manager.get_client(Language::Go)).await.unwrap();
-                for method in ["textDocument/references", "textDocument/hover"] {
-                    let sent = format!("\"method\":\"{method}\"");
-                    let request = client.request::<serde_json::Value>(method, None);
-                    tokio::pin!(request);
-                    bounded(async {
-                        tokio::select! {
-                            _ = &mut request => panic!("{method} answered"),
-                            () = fake.until_received(&sent) => {}
-                        }
-                    })
-                    .await;
-                }
-                // Abandoned in turn on one runtime thread, the two are told in
-                // turn: the hover's cancellation follows any the other had.
-                bounded(fake.until_received("\"params\":{\"id\":3}")).await;
-                assert_eq!(fake.cancelled_ids(), cancelled, "{behavior}");
-
-                drop((client, manager));
-                fake.assert_all_gone().await;
+            let fake = FakeServer::new();
+            let manager = fake.manager_watching("record", 0, FileWatch::Off);
+            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            for method in ["textDocument/references", "textDocument/hover"] {
+                let sent = format!("\"method\":\"{method}\"");
+                let request = client.request::<serde_json::Value>(method, None);
+                tokio::pin!(request);
+                bounded(async {
+                    tokio::select! {
+                        _ = &mut request => panic!("{method} answered"),
+                        () = fake.until_received(&sent) => {}
+                    }
+                })
+                .await;
             }
+            bounded(fake.until_received("\"params\":{\"id\":3}")).await;
+            assert_eq!(fake.cancelled_ids(), [2, 3]);
+
+            drop((client, manager));
+            fake.assert_all_gone().await;
         }
 
         #[tokio::test]

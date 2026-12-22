@@ -250,7 +250,7 @@ fn a_member_installed_from_another_checkout_is_disclosed_and_guarded() {
     // No server is asked: the guard refuses before any reference lookup.
     write(
         &root.join(".symora/config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright-langserver\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     );
     let interpreter = root.join(".venv/bin/python");
     write(&interpreter, "");
@@ -979,7 +979,7 @@ fn a_symbol_edit_without_code_is_refused() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
     let edit = |operation: &str, flag: &str, code: &str| {
@@ -1043,7 +1043,7 @@ fn a_path_the_grammar_answer_prints_addresses_its_member() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
 
@@ -1496,9 +1496,9 @@ fn a_whole_line_edit_takes_all_the_syntax_of_a_declaration() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n\
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n\
          [lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer\"\n\
-         [lsp.servers.typescript]\ncommand = \"/nonexistent/tsserver\"\n\
+         [lsp.servers.typescript]\ncommand = \"/nonexistent/tsc\"\n\
          [lsp.servers.cpp]\ncommand = \"/nonexistent/clangd\"\n\
          [lsp.servers.go]\ncommand = \"/nonexistent/gopls\"\n",
     )
@@ -1553,7 +1553,7 @@ fn a_delete_names_every_line_it_takes() {
     std::fs::create_dir(dir.path().join(".symora")).unwrap();
     std::fs::write(
         dir.path().join(".symora/config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
     let delete = ["edit", "delete", "m.py", "--symbol", "gone"];
@@ -1678,7 +1678,7 @@ fn a_body_read_changed_and_passed_back_keeps_its_decorator() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
 
@@ -2073,96 +2073,6 @@ fn reference_served_repo(files: &[(&str, &str, &str)]) -> Option<tempfile::TempD
     )
     .unwrap();
     Some(dir)
-}
-
-/// A workspace-wide answer from a pyright started during the command leads
-/// its hints with that fact, since pyright reports no readiness: in process,
-/// where every run starts it, and through a daemon for the first command
-/// after a start but not the next one it serves warm. A server that does not
-/// name itself pyright adds nothing. pyright's answers keep their
-/// `unconfirmed` marker throughout.
-#[cfg(unix)]
-#[test]
-fn an_answer_from_a_pyright_started_during_the_command_says_so() {
-    if Command::new("python3").arg("--version").output().is_err() {
-        eprintln!("skipped: the reference fixture requires python3");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    std::fs::write(root.join("a.py"), "def target():\n    return 1\n").unwrap();
-    std::fs::write(root.join("b.py"), "from a import target\ntarget()\n").unwrap();
-    std::fs::create_dir(root.join(".symora")).unwrap();
-    let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/lsp/reference_server.py");
-    let configure = |modes: &[&str]| {
-        let mut args = vec![
-            serde_json::json!(server),
-            serde_json::json!(root.join(".symora/log")),
-        ];
-        args.extend(modes.iter().map(|mode| serde_json::json!(mode)));
-        let config = serde_json::json!({"lsp": {"servers": {"python": {
-            "command": "python3", "args": args
-        }}}});
-        std::fs::write(
-            root.join(".symora/config.toml"),
-            toml::to_string(&config).unwrap(),
-        )
-        .unwrap();
-    };
-    let cold = |page: &serde_json::Value| {
-        assert_eq!(page["count"], 2, "{page}");
-        page["hints"]
-            .as_array()
-            .and_then(|hints| hints.first())
-            .and_then(serde_json::Value::as_str)
-            .is_some_and(|hint| hint.starts_with("Pyright was started during this command"))
-    };
-    let refs = ["refs", "a.py:1:5"];
-
-    let unconfirmed = |page: &serde_json::Value| page["indexing"] == "unconfirmed";
-
-    configure(&["pyright"]);
-    let in_process = json_ok(root, &refs);
-    assert!(
-        cold(&in_process) && unconfirmed(&in_process),
-        "{in_process}"
-    );
-
-    // A private copy of the binary under a home of its own, so no daemon
-    // another run left behind answers.
-    let home = tempfile::tempdir().unwrap();
-    let exe = home.path().join("symora");
-    assert!(
-        Command::new("cp")
-            .arg(common::SYMORA)
-            .arg(&exe)
-            .status()
-            .unwrap()
-            .success()
-    );
-    let through_daemon = |args: &[&str]| {
-        let output = Command::new(&exe)
-            .args(args)
-            .args(["--format", "compact"])
-            .current_dir(root)
-            .env("HOME", home.path())
-            .env("XDG_CONFIG_HOME", home.path())
-            .env_remove("SYMORA_NO_DAEMON")
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{args:?}: {output:?}");
-        common::parse_response(&output.stdout).unwrap()
-    };
-    let first = through_daemon(&refs);
-    let second = through_daemon(&refs);
-    through_daemon(&["daemon", "stop"]);
-    assert!(cold(&first) && unconfirmed(&first), "{first}");
-    assert!(!cold(&second) && unconfirmed(&second), "{second}");
-
-    configure(&["not-pyright"]);
-    let other = json_ok(root, &refs);
-    assert!(!cold(&other), "{other}");
 }
 
 /// `diff-impact` run in process, so the fake its configuration names is
@@ -2705,7 +2615,7 @@ fn a_symbols_response_past_its_size_target_cuts_members_before_declarations() {
 }
 
 /// `--call-hierarchy` asks the server's call hierarchy for every changed
-/// symbol instead, the class's included: this fake, as pyright does, names
+/// symbol instead, the class's included: this fake, as ty does, names
 /// the calls alone, so the function passed as a value from `keep` is no
 /// caller here, and the class's construction in `make` is one.
 #[cfg(unix)]
@@ -3419,7 +3329,7 @@ fn which_lines_changed_does_not_depend_on_the_users_diff_algorithm() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -4437,7 +4347,7 @@ fn a_heading_line_changed_modifies_the_declaration_it_headed() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n\
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n\
          [lsp.servers.rust]\ncommand = \"/nonexistent/rust-analyzer\"\n\
          [lsp.servers.cpp]\ncommand = \"/nonexistent/clangd\"\n",
     )
@@ -4650,7 +4560,7 @@ fn removed_lines_belong_to_what_held_them_in_the_base() {
     std::fs::create_dir_all(&config_dir).unwrap();
     std::fs::write(
         config_dir.join("config.toml"),
-        "[lsp.servers.python]\ncommand = \"/nonexistent/pyright\"\n",
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
     )
     .unwrap();
     let base = "class Service:\n    def start(self, a, b):\n        total = a + b\n        \
@@ -6920,18 +6830,19 @@ fn a_server_symbol_over_two_declarations_answers_for_neither() {
     assert_eq!(answer["items"][0]["refs"], 1, "{answer}");
 }
 
-/// A Python project served by a scripted server that answers as pyright
-/// does for `o.py`: a class `O` whose method `f` has two `@overload` stubs
-/// before its implementation, which its tree lists alone, and a call to it.
+/// A Python project served by a scripted server that outlines an overloaded
+/// method once: in `o.py`, a class `O` whose method `f` has two `@overload`
+/// stubs before its implementation, which its tree lists alone, and a call to
+/// it.
 /// Its definition at any of the method's declarations names all three.
 #[cfg(unix)]
-fn pyright_shaped_project() -> Option<tempfile::TempDir> {
+fn single_outline_project() -> Option<tempfile::TempDir> {
     if !Command::new("python3")
         .arg("--version")
         .output()
         .is_ok_and(|output| output.status.success())
     {
-        eprintln!("pyright-shaped protocol fixture requires python3");
+        eprintln!("single-outline protocol fixture requires python3");
         return None;
     }
     let root = tempfile::tempdir().unwrap();
@@ -6949,7 +6860,7 @@ fn pyright_shaped_project() -> Option<tempfile::TempDir> {
         .join("tests/fixtures/lsp/scripted_server.py");
     let config = serde_json::json!({"lsp": {"servers": {"python": {
         "command": "python3",
-        "args": [server, dir.canonicalize().unwrap().join("o.py"), "pyright-outline"]
+        "args": [server, dir.canonicalize().unwrap().join("o.py"), "single-outline"]
     }}}});
     std::fs::write(
         dir.join(".symora/config.toml"),
@@ -6965,7 +6876,7 @@ fn pyright_shaped_project() -> Option<tempfile::TempDir> {
 #[cfg(unix)]
 #[test]
 fn a_declaration_among_the_definitions_a_server_names_is_asked_at_its_name() {
-    let Some(root) = pyright_shaped_project() else {
+    let Some(root) = single_outline_project() else {
         return;
     };
     let dir = root.path();
@@ -6996,7 +6907,7 @@ fn a_declaration_among_the_definitions_a_server_names_is_asked_at_its_name() {
 #[cfg(unix)]
 #[test]
 fn a_line_only_the_grammar_declares_a_name_on_addresses_that_declaration() {
-    let Some(root) = pyright_shaped_project() else {
+    let Some(root) = single_outline_project() else {
         return;
     };
     let dir = root.path();

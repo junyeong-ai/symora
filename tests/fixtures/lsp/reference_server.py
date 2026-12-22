@@ -11,17 +11,16 @@ declaration's own name, inside a function or method, which is the caller.
 
 Every message's method, and the name of the file it asks about, is appended
 to the file named by the first argument. `no-call-hierarchy` among the
-arguments after it leaves the call hierarchy provider out,
+arguments after it leaves the call hierarchy provider out and answers a
+request for it with JSON-RPC MethodNotFound,
 `unanswered-references` leaves every references request without a reply,
 `method-not-found` answers every other request it does not serve with
 JSON-RPC MethodNotFound, as a server that lacks the feature does, and
 `held-symbols` creates the file named by the first argument with `.held`
 appended on a document-symbol request and answers it once the test creates
 the one with `.release` appended, or after 30 seconds, so that a test can act
-while one is in flight and choose when it is answered. `pyright` names the
-server as pyright does, in a log line sent before it answers initialize, and,
-like pyright, reports no workspace status. `error-on-shutdown` logs an error
-before it answers shutdown, as a server whose teardown fails does.
+while one is in flight and choose when it is answered. `error-on-shutdown` logs an
+error before it answers shutdown, as a server whose teardown fails does.
 `failed-references` and `failed-incoming-calls` answer those requests with
 an internal error.
 """
@@ -151,9 +150,6 @@ while True:
     result = None
     if method == "initialize":
         root = path_of(params["rootUri"])
-        if "pyright" in modes:
-            send({"jsonrpc": "2.0", "method": "window/logMessage",
-                  "params": {"type": 3, "message": "Pyright language server 1.1.414 starting"}})
         result = {"capabilities": {
             "textDocumentSync": 1,
             "documentSymbolProvider": True,
@@ -161,9 +157,8 @@ while True:
             "callHierarchyProvider": "no-call-hierarchy" not in modes,
         }}
     elif method == "initialized":
-        if "pyright" not in modes:
-            send({"jsonrpc": "2.0", "method": "experimental/serverStatus",
-                  "params": {"health": "ok", "quiescent": True}})
+        send({"jsonrpc": "2.0", "method": "experimental/serverStatus",
+              "params": {"health": "ok", "quiescent": True}})
         continue
     elif method == "textDocument/documentSymbol":
         if "held-symbols" in modes:
@@ -184,6 +179,10 @@ while True:
         name = name_at(path_of(params["textDocument"]["uri"]), params["position"])
         result = [{"uri": path.as_uri(), "range": span(line, start, end)}
                   for path, line, start, end, _ in occurrences(name)] if name else []
+    elif method == "textDocument/prepareCallHierarchy" and "no-call-hierarchy" in modes:
+        send({"jsonrpc": "2.0", "id": message["id"],
+              "error": {"code": -32601, "message": f"Unhandled method {method}"}})
+        continue
     elif method == "textDocument/prepareCallHierarchy":
         path = path_of(params["textDocument"]["uri"])
         name = name_at(path, params["position"])

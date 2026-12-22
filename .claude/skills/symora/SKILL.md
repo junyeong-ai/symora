@@ -14,7 +14,7 @@ Every response is JSON that states its own limits: read its `hints` and `next_co
 
 - **Source edits.** Run `edit` and `rename` with `--dry-run` first and check `target_symbol`, `lines` and `preview`. Apply with `--expect-preview <preview_id>` to bind the write to the reviewed change; on conflict, preview again. `rename` checks every file before writing any, but a write that fails partway leaves earlier files modified: inspect the files the error names before retrying.
 - **`replace-body` replaces the whole definition**, signature, decorators and doc comment included. Read it with `--body` first; a body marked `body_omitted` is not replacement text.
-- **Renaming under `indexing: unconfirmed`** (every server but rust-analyzer). Compare each file's `edit_count` in the dry run with `refs` for the target, which leaves out the declaration itself. Apply with `--accept-unconfirmed` only if they agree, then check that the old name is gone.
+- **Renaming under `indexing: unconfirmed`** (every server but rust-analyzer and ty). Compare each file's `edit_count` in the dry run with `refs` for the target, which leaves out the declaration itself. Apply with `--accept-unconfirmed` only if they agree, then check that the old name is gone.
 - **Zero references does not mean unused.** Before deleting, look for registration, reflection, serialization, external callers, and uses through an interface or base class, which a hint names for Python, Rust and C++ alone. `edit delete --expect-no-references` refuses under `unconfirmed`: check `refs` yourself, then delete without it.
 - **`member_shadowed` or `member_unresolved`** (Python uv workspaces): the server resolves this package to another checkout or to an unknown place. References, callers and edit sets are short, a dry run and `refs` agree and prove nothing, and retrying does not help. Build this tree's own environment as the hint says, then run `symora daemon restart --project`. Never `uv sync` through a `.venv` linked to another checkout: it changes that checkout's environment.
 - **`symora daemon restart` without `--project`** drops every other project's sessions. Ask the user first.
@@ -52,13 +52,11 @@ An absent marker is false.
 |---|---|
 | `truncated` | Fewer shown than counted; the count is exact. |
 | `incomplete`, `coverage_gaps`, `refs_status: indexing_degraded` | The count is a lower bound. |
-| `indexing: unconfirmed` | The server cannot confirm it read the workspace. Only rust-analyzer can, so retrying does not clear it elsewhere. |
+| `indexing: unconfirmed` | The server cannot confirm it read the workspace. Only rust-analyzer and ty can, so retrying does not clear it elsewhere. |
 | `indexing: timed_out` | Retry once the server is warm. |
 | `callers_status: references_derived` | Read off references, so a use as a value counts as a call. |
 | `degraded_column` | Check the position in the source before editing there. |
 | `config_errors` | Settings were ignored, so the answer rests on defaults. Fix them first. |
-
-A pyright started during the command answers from its open files alone and can be far short. The first hint says so once; an immediate re-run can still be short and says nothing, so wait before re-running.
 
 ## After an edit
 

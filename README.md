@@ -183,7 +183,7 @@ flowchart LR
 | **내장 문법 포함**: 서버 없이도 심볼 검색, `symbols`, `edit` 가능 | C/C++ · C# · Dart · Go · Java · JavaScript · Kotlin · Lua · PHP · Python · Ruby · Rust · Scala · Shell · Swift · Terraform · TypeScript |
 | **language server로 지원** | Clojure · CSS/SCSS · Elixir · Elm · Erlang · F# · Fortran · Haskell · HTML · JSON · Julia · Markdown/MDX · Nix · OCaml · Perl · PowerShell · R · Rego · SQL · TOML · Vue · YAML · Zig |
 
-서버별 설치 여부와 설치 명령은 `symora doctor`가 보여 줍니다.
+서버별 설치 여부와 설치 명령은 `symora doctor`가 보여 줍니다. Python은 [ty](https://docs.astral.sh/ty/)가, TypeScript와 JavaScript는 TypeScript 7 이상이 담당합니다.
 
 ---
 
@@ -195,7 +195,7 @@ flowchart LR
 | --- | --- | --- |
 | `truncated` | 일부만 출력했습니다. `count`는 정확합니다 | `hints`가 알려 주는 옵션으로 나머지를 봅니다 |
 | `incomplete` · `coverage_gaps` | 읽지 못한 곳이 있어 `count`는 하한입니다 | `hints`의 원인을 먼저 해결합니다 |
-| `indexing: "unconfirmed"` | 서버가 프로젝트를 다 읽었는지 알 수 없어 `count`는 하한입니다. rust-analyzer가 아닌 서버에는 늘 붙습니다 | 다시 실행해도 사라지지 않습니다. 0건을 "없음"으로 읽지 않습니다 |
+| `indexing: "unconfirmed"` | 서버가 프로젝트를 다 읽었는지 알 수 없어 `count`는 하한입니다. rust-analyzer와 ty가 아닌 서버에는 늘 붙습니다 | 다시 실행해도 사라지지 않습니다. 0건을 "없음"으로 읽지 않습니다 |
 | `indexing: "timed_out"` | 서버가 준비되기 전에 기다리는 시간이 끝났습니다 | 잠시 뒤 다시 실행합니다 |
 | `callers_status: "references_derived"` | 호출자를 참조에서 읽었습니다 | 함수를 값으로 쓴 곳도 호출로 셉니다 |
 
@@ -287,11 +287,11 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 ```toml
 [lsp.servers.typescript]
 command = "/path/to/typescript-language-server"
-args = ["--stdio"]                                     # 생략하면 기본값
+args = ["--stdio"]                                     # 생략하면 기본 서버의 인자를 씁니다
 env = { NODE_OPTIONS = "--max-old-space-size=2048" }   # 서버에 더할 환경 변수
 
-[lsp.servers.python.settings.python]
-pythonPath = "/path/to/project/.venv/bin/python"
+[lsp.servers.python.settings.ty.configuration.environment]
+extra-paths = ["packages/core/src"]
 ```
 
 - 섹션 이름은 `symora doctor`가 출력하는 `language` 값입니다.

@@ -492,15 +492,16 @@ impl Symbol {
     /// `operator` keyword followed by one, qualified or not (clangd:
     /// `operator<`, `Money::operator()`) — as would a method of another
     /// language named `operator` whose server writes an empty parameter list
-    /// after it. A label that is an
-    /// anonymous marker as a whole (tsserver: `<function>`) names nothing.
+    /// after it. A label that marks a declaration as anonymous names nothing:
+    /// a marker as a whole (tsc: `<function>`), or the call a function is
+    /// passed to (tsc: `it("adds") callback`).
     fn declared_name(label: &str) -> String {
         let label = label.trim();
         let is_marker = label
             .strip_prefix('<')
             .and_then(|rest| rest.strip_suffix('>'))
             .is_some_and(|word| !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic()));
-        if is_marker {
+        if is_marker || label.ends_with(") callback") {
             return String::new();
         }
         let label = label
@@ -932,6 +933,8 @@ mod tests {
             ),
             ("operator(int)", "operator"),
             ("<function>", ""),
+            ("it(\"adds\") callback", ""),
+            ("app.use() callback", ""),
             ("<unknown>", ""),
         ] {
             assert_eq!(Symbol::normalize_symbol_name(label), name, "{label}");

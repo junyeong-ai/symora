@@ -88,7 +88,7 @@ fn settings_apply_from_the_next_request_and_a_restart_spares_other_sessions() {
             serde_json::from_value(serde_json::json!({
                 "lsp": {"servers": {"python": {
                     "command": python, "args": [server],
-                    "settings": {"python": {"analysis": {"marker": marker}}}
+                    "settings": {"ty": {"configuration": {"marker": marker}}}
                 }}}
             }))
             .unwrap();

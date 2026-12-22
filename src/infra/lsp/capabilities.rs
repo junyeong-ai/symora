@@ -74,18 +74,11 @@ pub fn get_support_level(language: Language, feature: LspFeature) -> SupportLeve
         // Go (gopls) - excellent support
         (Language::Go, _) => Full,
 
-        // TypeScript/JavaScript (tsserver) - limited by slow initialization
-        (Language::TypeScript | Language::JavaScript, FindSymbol | GotoDefinition) => Full,
-        (Language::TypeScript | Language::JavaScript, FindReferences) => Partial,
-        (Language::TypeScript | Language::JavaScript, Hover | Rename) => Partial,
-        (Language::TypeScript | Language::JavaScript, FindImplementations) => Partial,
-        (Language::TypeScript | Language::JavaScript, GotoTypeDefinition) => Partial,
-        (Language::TypeScript | Language::JavaScript, _) => Partial,
+        // TypeScript/JavaScript (tsc) - excellent support
+        (Language::TypeScript | Language::JavaScript, _) => Full,
 
-        // Python (pyright) - slow on large projects
-        (Language::Python, FindImplementations) => None,
-        (Language::Python, IncomingCalls | OutgoingCalls) => None,
-        (Language::Python, _) => Partial,
+        // Python (ty) - excellent support
+        (Language::Python, _) => Full,
 
         // Java (jdtls) - excellent support
         (Language::Java, _) => Full,
@@ -125,11 +118,6 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
         }
         (Language::PHP, FindImplementations) => "Try: symora refs <location>".into(),
 
-        // Python alternatives
-        (Language::Python, FindImplementations | IncomingCalls | OutgoingCalls) => {
-            "Try: symora refs <location> or rg -nwF \"<symbol>\"".into()
-        }
-
         // Kotlin alternatives
         (Language::Kotlin, FindSymbol) => {
             "Only class-level symbols. Try: symora --deterministic symbols <file>".into()
@@ -139,11 +127,6 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
         }
         (Language::Kotlin, FindImplementations | IncomingCalls | OutgoingCalls) => {
             "Try: symora refs <location>".into()
-        }
-
-        // TypeScript/JavaScript alternatives
-        (Language::TypeScript | Language::JavaScript, FindReferences) => {
-            "May return incomplete results. Try: rg -nwF \"<symbol>\"".into()
         }
 
         // C/C++ alternatives
@@ -186,14 +169,6 @@ mod tests {
         assert_eq!(
             get_support_level(Language::Rust, LspFeature::FindImplementations),
             SupportLevel::Full
-        );
-    }
-
-    #[test]
-    fn test_python_no_impl_support() {
-        assert_eq!(
-            get_support_level(Language::Python, LspFeature::FindImplementations),
-            SupportLevel::None
         );
     }
 

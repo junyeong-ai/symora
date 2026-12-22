@@ -38,8 +38,22 @@ updates:
       actions:
         patterns: ["*"]
 
-  # The pyright the real-server fixture tests run; npm is how the job gets it.
+  # The servers the real-server tests run: tsc through npm, ty through uv.
   - package-ecosystem: npm
+    directory: /tests/fixtures/typescript
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Seoul
+    cooldown:
+      default-days: 1
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+
+  - package-ecosystem: uv
     directory: /tests/fixtures/python/monorepo
     schedule:
       interval: weekly

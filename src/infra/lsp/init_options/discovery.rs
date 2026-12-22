@@ -69,52 +69,33 @@ pub fn venv_python(root: &Path) -> Option<PathBuf> {
         .find(|interpreter| is_executable_interpreter(interpreter))
 }
 
-/// The directories the venv's `.pth` files put on the import path that hold
-/// the project's own code: inside the project root and outside the venv, as
-/// an editable install of one of its packages names them. Read as Python's
-/// `site` reads them, a line naming a directory relative to the
-/// site-packages directory; a comment, an `import` line or a missing path
-/// names none.
-pub fn editable_source_roots(root: &Path, interpreter: &Path) -> Vec<PathBuf> {
-    let (Ok(root), Some(Ok(venv))) = (
-        root.canonicalize(),
-        interpreter
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::canonicalize),
-    ) else {
-        return Vec::new();
+/// The environment the project's own ty configuration names, absolute:
+/// `environment.python` of `ty.toml`, which ty reads instead of
+/// `pyproject.toml` where both are there, or of `[tool.ty]`. An interpreter,
+/// or the directory of an environment, whose interpreter this is then.
+pub fn ty_environment(root: &Path) -> Option<PathBuf> {
+    let read = |name: &str| -> Option<toml::Table> {
+        std::fs::read_to_string(root.join(name)).ok()?.parse().ok()
     };
-    let mut roots = Vec::new();
-    for site in site_packages(&venv) {
-        let mut files: Vec<PathBuf> = std::fs::read_dir(&site)
-            .into_iter()
-            .flatten()
-            .filter_map(|entry| Some(entry.ok()?.path()))
-            .filter(|path| {
-                path.extension().is_some_and(|extension| extension == "pth")
-                    && !path
-                        .file_name()
-                        .is_some_and(|name| name.to_string_lossy().starts_with('.'))
-            })
-            .collect();
-        files.sort();
-        for file in files {
-            let Ok(text) = std::fs::read_to_string(&file) else {
-                continue;
-            };
-            for line in text.trim_start_matches('\u{feff}').lines() {
-                if let Ok(dir) = site.join(line.trim_end()).canonicalize()
-                    && dir.starts_with(&root)
-                    && !dir.starts_with(&venv)
-                    && !roots.contains(&dir)
-                {
-                    roots.push(dir);
-                }
-            }
-        }
+    let configuration = match read("ty.toml") {
+        Some(configuration) => configuration,
+        None => read("pyproject.toml")?
+            .remove("tool")?
+            .get("ty")?
+            .as_table()?
+            .clone(),
+    };
+    let python = configuration.get("environment")?.get("python")?.as_str()?;
+    Some(interpreter_of(root.join(python)))
+}
+
+/// The interpreter an environment setting names: itself, or the one inside
+/// the environment directory it is.
+pub fn interpreter_of(path: PathBuf) -> PathBuf {
+    match path.is_dir() {
+        true => venv_interpreter(&path),
+        false => path,
     }
-    roots
 }
 
 /// `$VIRTUAL_ENV`'s interpreter wherever it lies, when one demonstrably
@@ -357,10 +338,10 @@ fn site_packages(venv: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn make_venv(root: &Path, name: &str) -> PathBuf {
+    pub(in super::super) fn make_venv(root: &Path, name: &str) -> PathBuf {
         let venv = root.join(name);
         let bin = venv.join(if cfg!(windows) { "Scripts" } else { "bin" });
         std::fs::create_dir_all(&bin).unwrap();
@@ -413,45 +394,30 @@ mod tests {
         assert_eq!(venv_python(dir.path()), None);
     }
 
-    /// Each `.pth` path inside the project and outside the venv, in the order
-    /// Python adds them; not a comment, an `import` line, a hidden file, a
-    /// missing path, another project's or the venv's own.
     #[test]
-    fn editable_source_roots_are_the_projects_own_pth_paths() {
+    fn a_ty_configuration_names_the_environment_it_is_read_from() {
         let dir = tempfile::tempdir().unwrap();
-        let elsewhere = tempfile::tempdir().unwrap();
-        let interpreter = make_venv(dir.path(), ".venv");
-        let site = dir.path().join(".venv/lib/python3.12/site-packages");
-        for created in ["packages/a/src", "packages/b", "packages/hidden"] {
-            std::fs::create_dir_all(dir.path().join(created)).unwrap();
-        }
-        std::fs::create_dir_all(site.join("win32")).unwrap();
-        let path = |relative: &str| dir.path().join(relative).display().to_string();
-        std::fs::write(
-            site.join("_a.pth"),
-            format!(
-                "# comment\nimport sys\n{}\n\n{}\n",
-                path("packages/a/src"),
-                elsewhere.path().display()
-            ),
-        )
-        .unwrap();
-        std::fs::write(
-            site.join("b.pth"),
-            format!("../../../../packages/b\nwin32\n{}\n", path("missing")),
-        )
-        .unwrap();
-        std::fs::write(site.join(".hidden.pth"), path("packages/hidden")).unwrap();
+        assert_eq!(ty_environment(dir.path()), None);
 
-        let canonical = |relative: &str| dir.path().join(relative).canonicalize().unwrap();
+        let interpreter = make_venv(dir.path(), "envs/dev");
+        std::fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.ty.environment]\npython = \"envs/dev\"\n",
+        )
+        .unwrap();
+        assert_eq!(ty_environment(dir.path()), Some(interpreter));
+
+        std::fs::write(
+            dir.path().join("ty.toml"),
+            "[environment]\npython = \"/opt/python/bin/python3\"\n",
+        )
+        .unwrap();
         assert_eq!(
-            editable_source_roots(dir.path(), &interpreter),
-            vec![canonical("packages/a/src"), canonical("packages/b")]
+            ty_environment(dir.path()),
+            Some(PathBuf::from("/opt/python/bin/python3"))
         );
     }
 
-    /// A `.dist-info` directory recording `name`, with `direct_url` as its
-    /// `direct_url.json` where one is given.
     /// A `.dist-info` directory recording `name`, with `direct_url` as its
     /// `direct_url.json` and `files` as its `RECORD` where they are given.
     fn record(

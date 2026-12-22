@@ -968,7 +968,7 @@ mod tests {
         );
 
         let unsupported = failing(|| {
-            LspError::feature_not_supported(Language::Python, "pyright", "call hierarchy", "")
+            LspError::feature_not_supported(Language::Python, "some-ls", "call hierarchy", "")
         });
         let callers = fetch_calls(&unsupported, file, 3, 4, root, 8, true)
             .await

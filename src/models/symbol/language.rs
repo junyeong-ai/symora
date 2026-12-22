@@ -205,9 +205,9 @@ impl Language {
     /// The `textDocument.languageId` a file of this language at `path` is
     /// opened with: [`lsp_id`](Self::lsp_id), except the JSX dialects, which
     /// LSP names apart (`typescriptreact`, `javascriptreact`). A server reads
-    /// a document by this name, not by its file's extension: tsserver given a
-    /// `.tsx` file as `typescript` parses its JSX as TypeScript and misplaces
-    /// its declarations and references.
+    /// a document by this name, not by its file's extension: one given a
+    /// `.tsx` file as `typescript` may parse its JSX as TypeScript and
+    /// misplace its declarations and references.
     pub fn document_id(&self, path: &Path) -> &'static str {
         let jsx = |dialect: &str| {
             path.extension()

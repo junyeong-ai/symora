@@ -1,17 +1,15 @@
 //! Real-language-server integration tests over committed fixtures.
 //!
 //! These exercise the full stack — server resolution, venv discovery,
-//! workspace configuration, session lifetime — against a real pyright on
-//! a committed two-package uv workspace whose every assertion crosses
-//! the package boundary, and against a real rust-analyzer. The defect class they guard (server detection,
-//! settings delivery, protocol handling) is invisible to hermetic tests.
+//! workspace configuration, session lifetime — against a real ty on a
+//! committed two-package uv workspace whose every assertion crosses the
+//! package boundary, a real tsc and a real rust-analyzer. The defect class
+//! they guard (server detection, settings delivery, protocol handling) is
+//! invisible to hermetic tests.
 //!
 //! Gated like the daemon parity test: `#[ignore]` by default, opt in with
-//! `cargo test --test lang_fixtures -- --ignored`. Setup:
-//!   (cd tests/fixtures/python/monorepo && npm ci --ignore-scripts && uv sync --frozen)
-//!   PATH="$PWD/tests/fixtures/python/monorepo/node_modules/.bin:$PATH" \
-//!     cargo test --test lang_fixtures -- --include-ignored
-//! Missing prerequisites skip loudly instead of failing, except under `CI`,
+//! `cargo test --test lang_fixtures -- --ignored`, once the servers are
+//! installed as the Validation section of `CLAUDE.md` shows. Missing prerequisites skip loudly instead of failing, except under `CI`,
 //! where the job installs them and a skip would pass without testing.
 
 use std::path::{Path, PathBuf};
@@ -110,10 +108,8 @@ impl Session {
 
     /// What a command answers once its server has read what `found` rests on.
     ///
-    /// A cold pyright answers before it has read the workspace: the package
-    /// importing the one asked about, or a file just written. The question is
-    /// asked again while it reads, and the test fails with `what` and the last
-    /// answer if `found` never holds.
+    /// The question is asked again while it reads, and the test fails with
+    /// `what` and the last answer if `found` never holds.
     fn settled(&self, args: &[&str], found: impl Fn(&Value) -> bool, what: &str) -> Value {
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
@@ -133,7 +129,7 @@ impl Session {
 /// returns false otherwise — a missing prerequisite is a skip, not a
 /// failure (surface "unsupported", don't fake an outcome either way).
 fn prerequisites_ready() -> bool {
-    if !pyright_on_path() {
+    if !ty_on_path() {
         return false;
     }
     let venv = fixture_root().join(".venv/bin/python");
@@ -156,26 +152,26 @@ fn skip(reason: &str) -> bool {
     false
 }
 
-fn pyright_on_path() -> bool {
-    // `pyright-langserver` exits non-zero on any flag it is not serving
-    // with; the package's `pyright` answers `--version` only when it runs.
-    let found = Command::new("pyright")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success());
-    found || skip("pyright does not run here — follow tests/fixtures/python/monorepo/README.md")
+fn ty_on_path() -> bool {
+    runs("ty") || skip("ty does not run here — `uv sync --frozen` in the Python fixture")
+}
+
+fn tsc_on_path() -> bool {
+    runs("tsc") || skip("tsc does not run here — `npm ci` in the TypeScript fixture")
 }
 
 fn rust_analyzer_on_path() -> bool {
-    let found = Command::new("rust-analyzer")
+    runs("rust-analyzer")
+        || skip("rust-analyzer does not run here — `rustup component add rust-analyzer`")
+}
+
+fn runs(server: &str) -> bool {
+    Command::new(server)
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success());
-    found || skip("rust-analyzer does not run here — `rustup component add rust-analyzer`")
+        .is_ok_and(|status| status.success())
 }
 
 /// A scratch git repository holding `files`.
@@ -205,9 +201,9 @@ fn errors(page: &Value) -> usize {
 }
 
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
-    if !pyright_on_path() {
+    if !ty_on_path() {
         return;
     }
     let root = tempfile::tempdir().unwrap();
@@ -244,7 +240,7 @@ fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
     assert_ne!(missing["definition"]["file"], core, "{missing}");
     std::fs::write(
         root.path().join(".symora/config.toml"),
-        "[lsp.servers.python.settings.python.analysis]\nextraPaths = [\"packages/core/src\"]\n",
+        "[lsp.servers.python.settings.ty.configuration.environment]\nextra-paths = [\"packages/core/src\"]\n",
     )
     .unwrap();
     let configured = run();
@@ -252,8 +248,8 @@ fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
 }
 
 #[test]
-#[ignore = "requires pyright + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
-fn pyright_resolves_across_package_boundaries() {
+#[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
+fn ty_resolves_across_package_boundaries() {
     if !prerequisites_ready() {
         return;
     }
@@ -274,21 +270,22 @@ fn pyright_resolves_across_package_boundaries() {
         "Circle definition must resolve across the package boundary: {def}"
     );
 
-    // refs on `area`'s definition include the call site in app.
-    let session = Session::new(
-        "pyright_resolves_across_package_boundaries",
-        &fixture_root(),
-    );
+    // The first answer of a server just started is read from the whole
+    // workspace, and says so: refs on `area` include the call site in app.
     let (area_line, area_col) = find_identifier(&geometry, "area", 1);
-    session.settled(
-        &["refs", &format!("{geometry_rel}:{area_line}:{area_col}")],
-        |refs| {
-            refs["items"]
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| item["file"] == report_rel))
-        },
-        "area references must include the cross-package call site",
+    let refs = run_in_fixture(&[
+        "refs".into(),
+        format!("{geometry_rel}:{area_line}:{area_col}"),
+    ]);
+    assert!(
+        refs["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["file"] == report_rel)),
+        "{refs}"
     );
+    assert!(refs.get("indexing").is_none(), "{refs}");
+
+    let session = Session::new("ty_resolves_across_package_boundaries", &fixture_root());
 
     let signed = run_in_fixture(&[
         "symbols".into(),
@@ -351,8 +348,7 @@ fn pyright_resolves_across_package_boundaries() {
         listed.iter().any(|path| path == "Circle/perimeter"),
         "{tree}"
     );
-    // pyright lists a function's parameters beside what it declares; only
-    // the declaration is listed.
+    // What a function declares is listed under it, and its parameters are not.
     assert!(listed.iter().any(|path| path == "area/squared"), "{tree}");
     assert!(!listed.iter().any(|path| path == "area/radius"), "{tree}");
     assert_eq!(distinct.len(), listed.len(), "{tree}");
@@ -364,13 +360,13 @@ fn pyright_resolves_across_package_boundaries() {
     // The parameter is still addressed: as the binding it is, under the name
     // it is written with.
     let (radius_line, radius_col) = find_identifier(&geometry, "radius", 1);
-    let radius = session.settled(
-        &[
-            "refs",
-            &format!("{geometry_rel}:{radius_line}:{radius_col}"),
-        ],
-        |refs| refs["count"] == 1,
-        "`area` passes its parameter on once",
+    let radius = session.ask(&[
+        "refs",
+        &format!("{geometry_rel}:{radius_line}:{radius_col}"),
+    ]);
+    assert_eq!(
+        radius["count"], 1,
+        "`area` passes its parameter on: {radius}"
     );
     assert_eq!(radius["target"]["name"], "radius", "{radius}");
     assert_eq!(radius["target"]["anchor_status"], "binding", "{radius}");
@@ -407,13 +403,11 @@ fn pyright_resolves_across_package_boundaries() {
         rows.iter()
             .any(|(row, _)| row["name_path"] == path && row[field].as_u64() >= Some(1))
     };
-    let counted = session.settled(
-        &["symbols", geometry_rel, "--depth", "2", "--refs"],
-        |page| {
-            counted_once(page, "area", "prod_refs")
-                && counted_once(page, "Circle/perimeter", "refs")
-        },
-        "area and Circle/perimeter are counted across the package boundary",
+    let counted = session.ask(&["symbols", geometry_rel, "--depth", "2", "--refs"]);
+    assert!(
+        counted_once(&counted, "area", "prod_refs")
+            && counted_once(&counted, "Circle/perimeter", "refs"),
+        "both are counted across the package boundary: {counted}"
     );
     let mut rows = Vec::new();
     flatten(&counted["items"], false, &mut rows);
@@ -425,35 +419,20 @@ fn pyright_resolves_across_package_boundaries() {
 
     // diagnostics on the importing file are clean: a broken venv or
     // wiped settings surface as phantom missing-import diagnostics.
-    let diagnostics = session.settled(
-        &["diagnostics", report_rel],
-        |page| page.get("status").is_none(),
-        "pyright confirms the importing file's diagnostics",
-    );
-    let import_errors = diagnostics["items"]
-        .as_array()
-        .expect("diagnostics items")
-        .iter()
-        .filter(|d| {
-            d["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("could not be resolved"))
-        })
-        .count();
+    let diagnostics = session.ask(&["diagnostics", report_rel]);
+    assert!(diagnostics.get("status").is_none(), "{diagnostics}");
     assert_eq!(
-        import_errors, 0,
+        diagnostics["count"], 0,
         "cross-package import must resolve via the fixture venv: {diagnostics}"
     );
 }
 
 /// `context --with-bodies` attaches a complete verbatim body —
 /// whole-body-or-nothing — and a starved budget discloses zero
-/// attachments without touching the items themselves. Exercised through
-/// the types section because pyright does not serve outgoing calls; both
-/// sections share one resolution and budget path, and the type here
-/// crosses the package boundary.
+/// attachments without touching the items themselves. The type whose body it
+/// is crosses the package boundary.
 #[test]
-#[ignore = "requires pyright + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
 fn context_with_bodies_attaches_whole_type_bodies() {
     if !prerequisites_ready() {
         return;
@@ -543,11 +522,12 @@ fn context_with_bodies_attaches_whole_type_bodies() {
 /// construction, dispatch, a protocol satisfied structurally — and none of
 /// those name the member, so its zero is not reachability. `Circle.__init__`
 /// is the ordinary case: the fixture builds a `Circle`, which names the class
-/// and never the constructor, so the call of `Circle` is read as its caller.
+/// and never the constructor. ty's call hierarchy does name that call, so the
+/// callers are its answer alone, each once.
 /// A free item has no such route, so its zero stands bare rather than being
 /// qualified into uselessness.
 #[test]
-#[ignore = "requires pyright + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
 fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
     if !prerequisites_ready() {
         return;
@@ -575,21 +555,15 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
             })
         })
     };
-    let constructor = session.settled(
-        &["refs", &at("__init__")],
-        constructed,
-        "the fixture builds a `Circle`",
-    );
+    let constructor = session.ask(&["refs", &at("__init__")]);
     assert_eq!(
         constructor["count"], 0,
         "the fixture never names the constructor: {constructor}"
     );
-    let callers = session.settled(
-        &["callers", &at("__init__")],
-        constructed,
-        "the call of `Circle` runs the constructor",
-    );
-    assert_eq!(callers["callers_status"], "references_derived", "{callers}");
+    assert!(constructed(&constructor), "{constructor}");
+    let callers = session.ask(&["callers", &at("__init__")]);
+    assert!(callers.get("callers_status").is_none(), "{callers}");
+    assert!(!constructed(&callers), "{callers}");
     let named: Vec<(&str, Option<u64>)> = callers["items"]
         .as_array()
         .expect("callers")
@@ -603,17 +577,8 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
         .collect();
     assert_eq!(named, [("describe", Some(7))], "{callers}");
 
-    session.settled(
-        &["refs", &at("area")],
-        counted,
-        "the fixture calls `area` across the package boundary",
-    );
-
-    let class = session.settled(
-        &["refs", &at("Circle")],
-        counted,
-        "the fixture builds a `Circle`",
-    );
+    let class = session.ask(&["refs", &at("Circle")]);
+    assert!(counted(&class), "the fixture builds a `Circle`: {class}");
     assert!(
         class["hints"].as_array().is_none_or(|h| h
             .iter()
@@ -637,15 +602,14 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
     }
 }
 
-/// pyright lists a function's parameters and locals among its symbols. A
-/// changed line among them belongs to the function, which is what callers
-/// and tests name and what `diff-impact` counts references for; a function
-/// renamed with its parameters is the old name deleted and the new one
-/// added.
+/// A changed parameter or local belongs to its function, which is what
+/// callers and tests name and what `diff-impact` counts references for; a
+/// function renamed with its parameters is the old name deleted and the new
+/// one added.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn diff_impact_hands_a_changed_local_to_its_function() {
-    if !pyright_on_path() {
+    if !ty_on_path() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -704,17 +668,17 @@ fn diff_impact_hands_a_changed_local_to_its_function() {
     );
     assert!(
         page["changes"]["items"][1]["refs"].is_u64(),
-        "pyright answered, so the function's references are counted: {page}"
+        "ty answered, so the function's references are counted: {page}"
     );
 }
 
 /// A class's lines that none of its members covers — its decorator, its
 /// bases, a comment between its members — are the class's: a change to any
-/// one of them modifies the class, as pyright's range for it says.
+/// one of them modifies the class, as ty's range for it says.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn diff_impact_gives_a_class_the_lines_no_member_covers() {
-    if !pyright_on_path() {
+    if !ty_on_path() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -768,24 +732,20 @@ fn diff_impact_gives_a_class_the_lines_no_member_covers() {
         assert_eq!(rows, [r#""Service" "modified""#], "{change}: {page}");
         assert!(
             page["changes"]["items"][0]["refs"].is_u64(),
-            "{change}: pyright answered, so the class's references are counted: {page}"
+            "{change}: ty answered, so the class's references are counted: {page}"
         );
     }
 }
 
-/// pyright gives a variable the range of its name alone, which a whole-line
-/// edit could only split; the declaration the grammar reads at that name
-/// gives the answer the whole assignment, as it does wherever a server's
-/// range leaves out part of a declaration. An assignment that binds several
-/// names is the whole declaration of each, so a declaration inserted after
-/// one goes after all of it, and deleting one is refused rather than taking
-/// the others, as is deleting a name an assignment binds along with an
-/// attribute. A parameter pyright lists under a function, on the function's
-/// own line, is part of it, so that line addresses the function.
+/// A variable is edited as its whole assignment. One that binds several names
+/// is the whole declaration of each, so a declaration inserted after one goes
+/// after all of it, and deleting one is refused rather than taking the
+/// others, as is deleting a name an assignment binds along with an attribute.
+/// The line of a function's head addresses the function.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_variable_pyright_answers_for_is_edited_as_its_whole_assignment() {
-    if !pyright_on_path() {
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_variable_ty_answers_for_is_edited_as_its_whole_assignment() {
+    if !ty_on_path() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -816,7 +776,7 @@ fn a_variable_pyright_answers_for_is_edited_as_its_whole_assignment() {
     };
 
     let listed = run(&["symbols", "svc.py"]);
-    assert_eq!(listed["backend"], "document", "pyright answered: {listed}");
+    assert_eq!(listed["backend"], "document", "ty answered: {listed}");
     for (symbol, line) in [("Service/timeout", 2), ("LIMIT", 8)] {
         let preview = run(&["edit", "delete", "svc.py", "--symbol", symbol, "--dry-run"]);
         assert_eq!(preview["lines"]["start"], line, "{symbol}: {preview}");
@@ -858,59 +818,29 @@ fn a_variable_pyright_answers_for_is_edited_as_its_whole_assignment() {
     assert_eq!(addressed["target_symbol"], "handle", "{addressed}");
 }
 
+/// ty reads the whole workspace before it answers, so a rename it gives edits
+/// for applies without being accepted as unconfirmed.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn pyright_rename_applies_only_once_its_unconfirmed_edits_are_accepted() {
-    if !pyright_on_path() {
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_ty_rename_edits_every_file_that_uses_the_name() {
+    if !ty_on_path() {
         return;
     }
-    let root = tempfile::tempdir().unwrap();
-    let files = [
+    let repo = repository(&[
         ("target.py", "def target():\n    return 1\n"),
         ("caller.py", "from target import target\nvalue = target()\n"),
-    ];
-    for (name, content) in files {
-        std::fs::write(root.path().join(name), content).unwrap();
-    }
-    std::fs::write(
-        root.path().join("pyrightconfig.json"),
-        r#"{"include":["."]}"#,
-    )
-    .unwrap();
-    let rename = |flag: Option<&str>| {
-        let mut command = symora();
-        command
-            .args([
-                "rename",
-                "target.py:1:5",
-                "renamed_target",
-                "--format",
-                "compact",
-            ])
-            .args(flag)
-            .current_dir(root.path())
-            .env("SYMORA_NO_DAEMON", "1");
-        let output = command.output().unwrap();
-        let result: Value = common::parse_response(&output.stdout).unwrap();
-        (output.status.success(), result)
-    };
-    let read = |name: &str| std::fs::read_to_string(root.path().join(name)).unwrap();
-
-    let (ok, preview) = rename(Some("--dry-run"));
-    assert!(ok, "{preview}");
-    assert_eq!(preview["indexing"], "unconfirmed", "{preview}");
-    assert_eq!(preview["affected_files"], 2, "{preview}");
-
-    let (ok, refusal) = rename(None);
-    assert!(!ok, "{refusal}");
-    assert_eq!(refusal["error"]["code"], "precondition_failed", "{refusal}");
-    for (name, content) in files {
-        assert_eq!(read(name), content);
-    }
-
-    let (ok, applied) = rename(Some("--accept-unconfirmed"));
-    assert!(ok, "{applied}");
-    assert_eq!(applied["indexing"], "unconfirmed", "{applied}");
+    ]);
+    let output = symora()
+        .args(["rename", "target.py:1:5", "renamed_target"])
+        .args(["--format", "compact"])
+        .current_dir(repo.path())
+        .env("SYMORA_NO_DAEMON", "1")
+        .output()
+        .unwrap();
+    let applied: Value = common::parse_response(&output.stdout).unwrap();
+    assert!(output.status.success(), "{applied}");
+    assert!(applied.get("indexing").is_none(), "{applied}");
+    let read = |name: &str| std::fs::read_to_string(repo.path().join(name)).unwrap();
     assert_eq!(read("target.py"), "def renamed_target():\n    return 1\n");
     assert_eq!(
         read("caller.py"),
@@ -918,14 +848,99 @@ fn pyright_rename_applies_only_once_its_unconfirmed_edits_are_accepted() {
     );
 }
 
-/// A caller's diagnostics read right after an edit to what it calls answer
-/// for the edit, in both directions. pyright is read by pull, answered for
-/// the content it holds; its publish for the caller comes later, so a read
-/// of publishes then would still report the caller as it was.
+/// ty searches for references in the files the project type-checks. One that
+/// checks its sources alone still has its tests' uses counted.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
+    if !ty_on_path() {
+        return;
+    }
+    let repo = repository(&[
+        (
+            "pyproject.toml",
+            "[project]\nname = \"narrow\"\nversion = \"0\"\n\n\
+             [tool.ty.src]\ninclude = [\"src\"]\nexclude = [\"tests\"]\n",
+        ),
+        ("src/m.py", "def target():\n    return 1\n"),
+        ("tests/test_m.py", "from m import target\n\ntarget()\n"),
+    ]);
+    let session = Session::new(
+        "a_project_that_narrows_what_ty_checks_is_searched_whole",
+        repo.path(),
+    );
+    let refs = session.ask(&["refs", "src/m.py:1"]);
+    assert_eq!(refs["count"], 2, "{refs}");
+    assert_eq!(refs["items"][0]["file"], "tests/test_m.py", "{refs}");
+}
+
+/// tsc serves a workspace whose root `tsconfig.json` references its packages:
+/// references cross the package boundary, diagnostics answer for the content
+/// just written, and a function passed to a call is no declaration.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_answers_across_the_packages_a_workspace_references() {
+    if !tsc_on_path() {
+        return;
+    }
+    let package = |references: &str| {
+        format!(
+            "{{\"compilerOptions\": {{\"composite\": true, \"module\": \"nodenext\"}}, \
+             \"references\": [{references}]}}\n"
+        )
+    };
+    let app = "import { area } from \"../core/index.js\";\n\ndescribe(\"area\", () => {\n  \
+               area(2);\n});\ndeclare function describe(name: string, body: () => void): void;\n";
+    let repo = repository(&[
+        (
+            "tsconfig.json",
+            "{\"files\": [], \"references\": [{\"path\": \"core\"}, {\"path\": \"app\"}]}\n",
+        ),
+        ("core/tsconfig.json", &package("")),
+        (
+            "core/index.ts",
+            "export function area(radius: number): number {\n  return 3 * radius ** 2;\n}\n",
+        ),
+        ("app/tsconfig.json", &package("{\"path\": \"../core\"}")),
+        ("app/index.ts", app),
+    ]);
+    let session = Session::new(
+        "tsc_answers_across_the_packages_a_workspace_references",
+        repo.path(),
+    );
+    let refs = session.settled(
+        &["refs", "core/index.ts:1"],
+        |page| page["count"] == 2,
+        "tsc loads the packages the root references",
+    );
+    assert_eq!(refs["items"][1]["file"], "app/index.ts", "{refs}");
+
+    let listed = session.ask(&["symbols", "app/index.ts"]);
+    assert_eq!(listed["backend"], "document", "{listed}");
+    let lines: Vec<_> = listed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| (item["name"].as_str().unwrap(), item["line"].as_u64()))
+        .collect();
+    assert_eq!(lines, [("describe", Some(6))], "{listed}");
+
+    for (argument, broken) in [("\"two\"", 1), ("2", 0)] {
+        let content = app.replace("area(2)", &format!("area({argument})"));
+        std::fs::write(repo.path().join("app/index.ts"), content).unwrap();
+        let page = session.ask(&["diagnostics", "app/index.ts"]);
+        assert!(page.get("status").is_none(), "{argument}: {page}");
+        assert_eq!(errors(&page), broken, "{argument}: {page}");
+    }
+}
+
+/// A caller's diagnostics read right after an edit to what it calls answer
+/// for the edit, in both directions: ty is read by pull, answered for the
+/// content it holds.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_caller_read_right_after_an_edit_answers_for_it() {
-    if !pyright_on_path() {
+    if !ty_on_path() {
         return;
     }
     let repo = repository(&[
@@ -937,11 +952,8 @@ fn a_caller_read_right_after_an_edit_answers_for_it() {
         repo.path(),
     );
     let caller = ["diagnostics", "app.py"];
-    let before = session.settled(
-        &caller,
-        |page| page.get("status").is_none(),
-        "pyright confirms the caller before the edit",
-    );
+    let before = session.ask(&caller);
+    assert!(before.get("status").is_none(), "{before}");
     assert_eq!(errors(&before), 0, "{before}");
     for (parameter, broken) in [("str", 1), ("int", 0), ("bytes", 1)] {
         let body = format!("def f(x: {parameter}) -> int:\n    return 0\n");
@@ -959,61 +971,6 @@ fn a_caller_read_right_after_an_edit_answers_for_it() {
         assert!(page.get("status").is_none(), "{parameter}: {page}");
         assert_eq!(errors(&page), broken, "{parameter}: {page}");
     }
-}
-
-/// A package of the project installed editable is on the import path through
-/// the venv's `.pth` file. pyright reads a module it reaches first through an
-/// import from there as a third-party one, and drops its errors even once the
-/// module is opened, so a package another module imports has to be local to
-/// pyright to report its own errors.
-#[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn an_editable_package_read_after_its_importer_reports_its_errors() {
-    if !pyright_on_path() {
-        return;
-    }
-    let module = "packages/lib/src/lib_pkg/__init__.py";
-    let repo = repository(&[
-        (module, "def f(x: int) -> int:\n    return str(x)\n"),
-        ("app.py", "from lib_pkg import f\n\nf(1)\n"),
-    ]);
-    let venv = Command::new("python3")
-        .args(["-m", "venv", "--without-pip", ".venv"])
-        .current_dir(repo.path())
-        .status()
-        .expect("python3");
-    assert!(venv.success());
-    let site = std::fs::read_dir(repo.path().join(".venv/lib"))
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path()
-        .join("site-packages");
-    std::fs::write(
-        site.join("_editable_lib.pth"),
-        format!(
-            "{}\n",
-            repo.path()
-                .canonicalize()
-                .unwrap()
-                .join("packages/lib/src")
-                .display()
-        ),
-    )
-    .unwrap();
-    let session = Session::new(
-        "an_editable_package_read_after_its_importer_reports_its_errors",
-        repo.path(),
-    );
-    session.settled(
-        &["diagnostics", "app.py"],
-        |page| page.get("status").is_none(),
-        "pyright reads the module that imports the package",
-    );
-    let page = session.ask(&["diagnostics", module]);
-    assert!(page.get("status").is_none(), "{page}");
-    assert_eq!(errors(&page), 1, "{page}");
 }
 
 /// rust-analyzer is read by pull once it reports its workspace loaded, so a
@@ -1059,13 +1016,13 @@ fn rust_analyzer_diagnostics_answer_for_each_edit() {
     assert_eq!(page["status"], "unconfirmed", "{page}");
 }
 
-/// pyright counts a use through a base class or a Protocol at that type's
+/// ty counts a use through a base class or a Protocol at that type's
 /// declaration, so an implementation's answer names the declaration and the
 /// one asked there lists the use.
 #[test]
-#[ignore = "requires pyright; run: cargo test --test lang_fixtures -- --ignored"]
-fn pyright_uses_through_a_supertype_are_named_where_they_are_counted() {
-    if !pyright_on_path() {
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn ty_uses_through_a_supertype_are_named_where_they_are_counted() {
+    if !ty_on_path() {
         return;
     }
     let repo = repository(&[
@@ -1083,18 +1040,15 @@ fn pyright_uses_through_a_supertype_are_named_where_they_are_counted() {
         ),
     ]);
     let session = Session::new(
-        "pyright_uses_through_a_supertype_are_named_where_they_are_counted",
+        "ty_uses_through_a_supertype_are_named_where_they_are_counted",
         repo.path(),
     );
     for (line, above, supertype, caller) in [
         (14, 5, "`Saver/save` (store.py:5:9, a Protocol", "sync"),
         (17, 9, "`Base/ping` (store.py:9:9)", "poke"),
     ] {
-        session.settled(
-            &["callers", &format!("store.py:{above}")],
-            |page| page["items"][0]["name"] == caller,
-            "pyright has read the file that uses the supertype",
-        );
+        let through = session.ask(&["callers", &format!("store.py:{above}")]);
+        assert_eq!(through["items"][0]["name"], caller, "{through}");
         for command in ["callers", "refs"] {
             let page = session.ask(&[command, &format!("store.py:{line}")]);
             assert_eq!(page["count"], 0, "{command}: {page}");

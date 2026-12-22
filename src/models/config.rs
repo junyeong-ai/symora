@@ -207,11 +207,11 @@ pub(crate) mod defaults {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServerTier {
-    /// Fast servers (< 15s init): rust-analyzer, clangd, gopls
+    /// Fast servers (< 15s init): rust-analyzer, clangd, gopls, ty, tsc
     Fast,
     /// Standard servers (15-45s init): intelephense, kotlin-ls, ruby-lsp
     Standard,
-    /// Slow servers (45-120s init): pyright, typescript-language-server, jdtls
+    /// Slow servers (45-120s init): jdtls
     Slow,
 }
 

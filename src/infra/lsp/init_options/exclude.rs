@@ -51,7 +51,7 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
     // Tier 1 — every hidden directory, in one glob. Keeps a server out of
     // `.git`, `.venv`, and any `.<tool>/…` working tree (the dotted dir a host
     // project parks git worktrees under). Unconditional, mirroring the walk's
-    // always-on exclusion of hidden entries (and pyright's own default).
+    // always-on exclusion of hidden entries.
     globs.insert("**/.*".to_string());
 
     // Tier 2 — the built-in default directories, applied ONLY when the project
@@ -168,7 +168,7 @@ fn collect_ignored_dirs(
 //     `compile_commands.json` and open files, never a directory walk.
 
 /// `**/<name>` → `**/<name>/**`: exclude a directory and its whole subtree.
-/// The path-glob form pyright already accepts and PHP (`files.exclude`), Ruby
+/// The path-glob form PHP (`files.exclude`), Ruby
 /// (`indexing.excludedPatterns`), and Java jdtls (`import.exclusions`,
 /// Ant-style) share.
 pub(super) fn lsp_exclude_subtree_globs(root: &Path) -> Vec<String> {

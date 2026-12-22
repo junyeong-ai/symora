@@ -284,7 +284,7 @@ mod tests {
     fn feature_not_supported_round_trips_with_language() {
         let recovered = round_trip(LspError::FeatureNotSupported {
             language: Language::Python,
-            server: "pyright".into(),
+            server: "some-ls".into(),
             feature: "callHierarchy".into(),
             suggestion: "Use refs".into(),
         });
@@ -296,7 +296,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(language, Language::Python);
-                assert_eq!(server, "pyright");
+                assert_eq!(server, "some-ls");
                 assert_eq!(feature, "callHierarchy");
             }
             other => panic!("expected FeatureNotSupported, got {other:?}"),
@@ -417,7 +417,7 @@ mod tests {
             || LspError::UnsupportedLanguage("Klingon".to_string()),
             || LspError::FeatureNotSupported {
                 language: Language::Python,
-                server: "pyright".to_string(),
+                server: "some-ls".to_string(),
                 feature: "callHierarchy".to_string(),
                 suggestion: "Use refs".to_string(),
             },

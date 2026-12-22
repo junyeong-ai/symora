@@ -188,7 +188,7 @@ async fn detect_dynamic_dispatch(
     match lsp.find_implementations(file, line, column).await {
         Ok(impls) => {
             // A server may list a method nothing overrides as its own
-            // implementation (tsserver does). That entry is the anchor, not a
+            // implementation (ty does). That entry is the anchor, not a
             // second target a call could dispatch to.
             let implementations = impls
                 .data

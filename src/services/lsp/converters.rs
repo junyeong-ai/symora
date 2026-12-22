@@ -118,11 +118,14 @@ pub(super) fn extract_hover_content(contents: &HoverContents) -> String {
 
 /// Convert a server's document symbol tree, each symbol under the name and
 /// kind of the one holding it. In a code language, a value bound directly in
-/// a function, method or constructor — a parameter or local, which pyright
-/// and tsserver list — is no declaration and is left out with what it
+/// a function, method or constructor — a parameter or local, which tsc
+/// lists — is no declaration and is left out with what it
 /// holds, as the grammar leaves it out; what the function declares, a local
 /// function or type, stays. Nothing else is judged by its kind: zls reports
 /// a Zig type bound by `const` as a constant holding its members.
+///
+/// A function whose label names nothing is an expression, as the callback tsc
+/// lists for `it("adds", () => {…})` is: what it declares stands in its place.
 pub(super) fn convert_document_symbols(
     symbols: &[DocumentSymbol],
     file: &Path,
@@ -136,7 +139,19 @@ pub(super) fn convert_document_symbols(
     symbols
         .iter()
         .filter(|doc_sym| !binds_locals || !convert_symbol_kind(doc_sym.kind, file).is_low_level())
-        .map(|doc_sym| {
+        .flat_map(|doc_sym| {
+            let display_name = Symbol::normalize_symbol_name(&doc_sym.name);
+            let kind = convert_symbol_kind(doc_sym.kind, file);
+            if display_name.is_empty() && kind.is_callable() {
+                return convert_document_symbols(
+                    doc_sym.children.as_deref().unwrap_or_default(),
+                    file,
+                    options,
+                    Some((container.map_or("", |(name, _)| name), kind)),
+                    current_depth,
+                    conv,
+                );
+            }
             let sel = &doc_sym.selection_range;
             let range = &doc_sym.range;
             let (name_col, name_degraded) =
@@ -163,14 +178,9 @@ pub(super) fn convert_document_symbols(
             .with_name_end(sel.end.line + 1, name_end_col)
             .with_degraded_column(name_degraded);
 
-            let display_name = Symbol::normalize_symbol_name(&doc_sym.name);
-            let mut symbol = Symbol::new(
-                display_name.clone(),
-                convert_symbol_kind(doc_sym.kind, file),
-                location,
-            );
+            let mut symbol = Symbol::new(display_name.clone(), kind, location);
 
-            if let Some((name, _)) = container {
+            if let Some((name, _)) = container.filter(|(name, _)| !name.is_empty()) {
                 symbol = symbol.with_container(name);
             }
 
@@ -188,7 +198,7 @@ pub(super) fn convert_document_symbols(
                 symbol = symbol.with_children(child_symbols);
             }
 
-            symbol
+            vec![symbol]
         })
         .collect()
 }
@@ -439,9 +449,9 @@ mod tests {
 
     /// A function's parameters and locals are no declarations, whichever
     /// server lists them, nor is what a local holds; what a function
-    /// declares is. What anything else holds is kept whatever its kind: a
-    /// Zig type is a constant holding constants. A data document's tree is no
-    /// declaration tree.
+    /// declares is, a function passed to a call among them. What anything else
+    /// holds is kept whatever its kind: a Zig type is a constant holding
+    /// constants. A data document's tree is no declaration tree.
     #[test]
     fn values_a_function_binds_are_not_listed() {
         use super::{FindSymbolsOptions, PositionConverter, convert_document_symbols};
@@ -534,6 +544,19 @@ mod tests {
             )]),
         )]);
         assert_eq!(listed("a.ts", typescript), ["Svc", "Svc/run"]);
+        let callbacks = tree(&[(
+            "describe(\"area\") callback",
+            12,
+            tree(&[
+                ("radius", CONSTANT, none.clone()),
+                (
+                    "it(\"adds\") callback",
+                    12,
+                    tree(&[("helper", 12, none.clone())]),
+                ),
+            ]),
+        )]);
+        assert_eq!(listed("a.test.ts", callbacks), ["helper"]);
         let zig = tree(&[(
             "Outer",
             CONSTANT,

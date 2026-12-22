@@ -183,7 +183,7 @@ flowchart LR
 | **Built-in grammar**: symbol search, `symbols` and `edit` work without a server | C/C++ · C# · Dart · Go · Java · JavaScript · Kotlin · Lua · PHP · Python · Ruby · Rust · Scala · Shell · Swift · Terraform · TypeScript |
 | **Through a language server** | Clojure · CSS/SCSS · Elixir · Elm · Erlang · F# · Fortran · Haskell · HTML · JSON · Julia · Markdown/MDX · Nix · OCaml · Perl · PowerShell · R · Rego · SQL · TOML · Vue · YAML · Zig |
 
-`symora doctor` shows which servers are installed and how to install the rest.
+`symora doctor` shows which servers are installed and how to install the rest. Python is served by [ty](https://docs.astral.sh/ty/), TypeScript and JavaScript by TypeScript 7 or later.
 
 ---
 
@@ -195,7 +195,7 @@ Every list has `count` (found), `showing` (printed) and `items`. A limit on the 
 | --- | --- | --- |
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
-| `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer carries this | Retrying does not clear it. Do not read a zero as "none" |
+| `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
@@ -287,11 +287,11 @@ The project's `.symora/config.toml` comes first, then your `~/.config/symora/con
 ```toml
 [lsp.servers.typescript]
 command = "/path/to/typescript-language-server"
-args = ["--stdio"]                                     # the default if left out
+args = ["--stdio"]                                     # the default server's if left out
 env = { NODE_OPTIONS = "--max-old-space-size=2048" }   # added to the server's environment
 
-[lsp.servers.python.settings.python]
-pythonPath = "/path/to/project/.venv/bin/python"
+[lsp.servers.python.settings.ty.configuration.environment]
+extra-paths = ["packages/core/src"]
 ```
 
 - The section name is the `language` value `symora doctor` prints.

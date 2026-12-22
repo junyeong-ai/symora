@@ -1,7 +1,7 @@
 //! Whether the Python server resolves this tree's own workspace members here.
 //!
-//! pyright resolves an import of a workspace member through the interpreter
-//! it runs with. Where that interpreter installs the member from another
+//! ty resolves an import of a workspace member through the interpreter it is
+//! configured with. Where that interpreter installs the member from another
 //! checkout, every import of it, from every other member, resolves to that
 //! checkout's copy: a reference to this tree's declaration from another file
 //! is a reference to the copy, so every cross-file answer about the
@@ -11,24 +11,24 @@
 //!
 //! The members are those of the root's uv workspace (`[tool.uv.workspace]`,
 //! read by `map`'s [`uv_members`]). The root's own project is not one of
-//! them here: its modules sit under the server's execution root, which
-//! pyright searches before any environment, so no environment decides where
+//! them here: its modules sit under the root or its `src`, which ty
+//! searches before any environment, so no environment decides where
 //! it resolves. (A root project whose modules lie under neither the root nor
 //! `src` is the limit of that reading.)
 //!
 //! A member is judged by what the environment records, never by its paths'
 //! spelling:
 //!
-//! - `member_shadowed`: the interpreter symora hands the server — the
-//!   `python.pythonPath` setting, or the project's own environment
-//!   ([`venv_python`]) — installs it editable (PEP 610 `dir_info.editable`)
+//! - `member_shadowed`: the interpreter the server is configured with — by
+//!   the user's setting, the project's own ty configuration, or the
+//!   environment symora finds ([`Interpreter`]) — installs it editable (PEP 610 `dir_info.editable`)
 //!   from a directory outside the project, or installs it as a copy: not
 //!   editable, its `RECORD` putting into site-packages a top-level package
 //!   or module the member holds (under its `src` or its own directory),
-//!   which pyright then binds every import of it to, wherever that
+//!   which ty then binds every import of it to, wherever that
 //!   site-packages lies. `installed_from` is the editable source, or the
 //!   site-packages directory holding the copy.
-//! - `member_unresolved`: symora hands the server no interpreter, so the
+//! - `member_unresolved`: the server is configured with none, so the
 //!   server picks its own, which symora cannot see. Nothing then proves the
 //!   member resolves to this tree, so every member is unresolved. What symora
 //!   can see is stated beside it: whether `$VIRTUAL_ENV`, which lies outside
@@ -43,9 +43,9 @@
 //! whose `RECORD` installs only an extension module, nor one whose packages
 //! the member holds under a `module-root` other than `src` or its own
 //! directory; a selected interpreter that does not install a member at all
-//! is not flagged, since the server may still reach it through `extraPaths`
-//! or its execution root, which this does not read; a `python.pythonPath`
-//! setting that is no string is not read; and `$VIRTUAL_ENV` is read from
+//! is not flagged, since the server may still reach it through
+//! `environment.extra-paths` or `environment.root`, which this does not
+//! read; a setting that is no string is not read; and `$VIRTUAL_ENV` is read from
 //! the process running the command, while a daemon's servers run with the
 //! daemon's own, fixed when it started. A workspace declared by anything
 //! but uv is not read.
@@ -59,16 +59,19 @@ use crate::cli::response::CoverageGap;
 use crate::cli::response::disclosure::CoverageReason;
 use crate::config::LspRuntimeConfig;
 use crate::infra::lsp::init_options::{
-    Install, InstallKind, installs, normalized_distribution_name, venv_python, virtual_env_python,
+    Install, InstallKind, installs, interpreter_of, normalized_distribution_name, ty_environment,
+    venv_python, virtual_env_python,
 };
 use crate::models::symbol::Language;
 
-/// The interpreter a fresh Python server is handed, by the precedence the
-/// server's configuration takes it in.
+/// The interpreter a fresh Python server is configured with, by the
+/// precedence it takes them in.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Interpreter {
-    /// `lsp.servers.python.settings.python.pythonPath`, as configured.
+    /// The user's `lsp.servers.python.settings.ty.configuration.environment.python`.
     Settings(serde_json::Value),
+    /// The one the project's own ty configuration names ([`ty_environment`]).
+    ProjectConfiguration(PathBuf),
     /// The project's own environment ([`venv_python`]).
     ProjectEnvironment(PathBuf),
     /// None: the server picks its own.
@@ -81,10 +84,15 @@ impl Interpreter {
             .servers
             .get(Language::Python.lsp_id())
             .and_then(|server| server.settings.as_ref())
-            .and_then(|settings| settings.get("python"))
-            .and_then(|python| python.get("pythonPath"))
+            .and_then(|settings| settings.get("ty"))
+            .and_then(|ty| ty.get("configuration"))
+            .and_then(|configuration| configuration.get("environment"))
+            .and_then(|environment| environment.get("python"))
         {
             return Self::Settings(path.clone());
+        }
+        if let Some(interpreter) = ty_environment(root) {
+            return Self::ProjectConfiguration(interpreter);
         }
         match venv_python(root) {
             Some(interpreter) => Self::ProjectEnvironment(interpreter),
@@ -96,9 +104,11 @@ impl Interpreter {
     /// members, where symora selects one it can read.
     fn path(&self, root: &Path) -> Option<PathBuf> {
         match self {
-            Self::Settings(serde_json::Value::String(path)) => Some(root.join(path)),
+            Self::Settings(serde_json::Value::String(path)) => {
+                Some(interpreter_of(root.join(path)))
+            }
             Self::Settings(_) | Self::ServerDefault => None,
-            Self::ProjectEnvironment(path) => Some(path.clone()),
+            Self::ProjectConfiguration(path) | Self::ProjectEnvironment(path) => Some(path.clone()),
         }
     }
 }
@@ -342,7 +352,7 @@ impl PythonMembers {
         let fact = match (gap.reason, copy) {
             (CoverageReason::MemberShadowed, false) => format!(
                 "{member}, the workspace member this declaration is in, is installed, in the \
-                 environment of the interpreter symora hands the Python server ({}), {}, so the \
+                 environment of the interpreter the Python server is configured with ({}), {}, so the \
                  server resolves every import of it to that copy: references and calls \
                  reaching this declaration from other files are found there rather than here, \
                  and this answer is a lower bound that retrying does not raise",
@@ -394,7 +404,7 @@ impl PythonMembers {
         };
         let fact = match first.reason {
             CoverageReason::MemberShadowed => format!(
-                "The environment of the interpreter symora hands the Python server ({}) installs \
+                "The environment of the interpreter the Python server is configured with ({}) installs \
                  {members} {}, so the server resolves every import of them to those copies, and \
                  cross-file answers about their declarations (references, callers, callees, \
                  implementations, impact, rename) are lower bounds that retrying does not raise",
@@ -409,7 +419,7 @@ impl PythonMembers {
                 }
             ),
             _ => format!(
-                "symora hands the Python server no interpreter, so it picks its own, and {}: \
+                "the Python server is configured with no interpreter, so it picks its own, and {}: \
                  cross-file answers about the declarations of {members} (references, callers, \
                  callees, implementations, impact, rename) are not established, and retrying \
                  does not establish them",
@@ -436,9 +446,15 @@ impl PythonMembers {
     fn interpreter_named(&self) -> String {
         match &self.interpreter {
             Interpreter::Settings(path) => format!(
-                "{}, the configured python.pythonPath",
+                "{}, the configured ty.configuration.environment.python",
                 path.as_str().unwrap_or_default()
             ),
+            Interpreter::ProjectConfiguration(path) => {
+                format!(
+                    "{}, which the project's ty configuration names",
+                    path.display()
+                )
+            }
             Interpreter::ProjectEnvironment(path) => path.display().to_string(),
             Interpreter::ServerDefault => String::new(),
         }
@@ -451,8 +467,14 @@ impl PythonMembers {
         let restart = "then restart the project's server with `symora daemon restart --project`";
         match &self.interpreter {
             Interpreter::Settings(_) => format!(
-                "Point lsp.servers.python.settings.python.pythonPath at this tree's own \
-                 environment (`uv sync` at the project root builds .venv) or remove it, {restart}."
+                "Point lsp.servers.python.settings.ty.configuration.environment.python at this \
+                 tree's own environment (`uv sync` at the project root builds .venv) or remove \
+                 it, {restart}."
+            ),
+            Interpreter::ProjectConfiguration(_) => format!(
+                "Install the members from here into the environment `environment.python` of the \
+                 project's ty configuration names, or remove that setting and build this tree's \
+                 own (`uv sync` at the project root), {restart}."
             ),
             Interpreter::ProjectEnvironment(interpreter) => {
                 let venv = environment_of(interpreter);

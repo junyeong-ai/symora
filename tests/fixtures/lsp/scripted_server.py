@@ -35,8 +35,8 @@ def lsp_range(start, end):
 # declaration, how many of the tokens naming it a definition request at any
 # of them answers (its declarations, first), and the tokens, which a
 # reference request answers. clangd 21 reads a qualifier (`Widget::`) as
-# its class; pyright answers each declaration of an overloaded method as
-# its definition; the Dart analyzer answers a position where a name ends as
+# its class; a server that outlines an overloaded method once answers each
+# of its declarations as its definition; the Dart analyzer answers a position where a name ends as
 # it answers the name, so it reads the `(` after an enum's name as the enum;
 # sourcekit-lsp answers each name of a tuple pattern at the name, and
 # nothing at the pattern's `(`.
@@ -50,7 +50,7 @@ NAMES = {
         (1, [((3, 11), (3, 19)), ((9, 8), (9, 16)), ((12, 54), (12, 55))]),
         (1, [((4, 7), (4, 10)), ((10, 13), (10, 16)), ((12, 24), (12, 27))]),
     ],
-    "pyright-outline": [
+    "single-outline": [
         (3, [((5, 8), (5, 9)), ((7, 8), (7, 9)), ((8, 8), (8, 9)), ((12, 4), (12, 5))]),
     ],
     "dart-outline": [
@@ -153,9 +153,8 @@ while True:
                     "selectionRange": lsp_range(*selection), "children": []}
         result = [symbol("(ta, tb)", 13, (0, 0), (0, 21), ((0, 4), (0, 12))),
                   symbol("use()", 12, (1, 0), (1, 29), ((1, 5), (1, 8)))]
-    elif method == "textDocument/documentSymbol" and mode == "pyright-outline":
-        # pyright's outline of a method with two `@overload` stubs lists the
-        # implementation alone.
+    elif method == "textDocument/documentSymbol" and mode == "single-outline":
+        # A method with two `@overload` stubs, by its implementation alone.
         def symbol(name, kind, start, end, selection, children=()):
             return {"name": name, "kind": kind, "range": lsp_range(start, end),
                     "selectionRange": lsp_range(*selection),

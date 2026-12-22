@@ -501,22 +501,6 @@ pub fn with_coverage_disclosure<T>(
     }
 }
 
-/// What it means that `server`, which reports no workspace readiness, was
-/// started during the command its workspace-wide answers are for
-/// (`infra::request`), and what gets the whole answer. The fact is when the
-/// server started; the shortfall is that pyright answers from its open
-/// documents until it has enumerated the workspace (`client::indexing`), and
-/// the answer keeps its `indexing` marker either way.
-pub fn cold_server_hint(server: &str) -> String {
-    format!(
-        "{server} was started during this command and reports no workspace readiness: until it \
-         has read the workspace it answers references, callers, implementations and workspace \
-         symbols from its open files alone, so the answer can be far short. Re-run once it has \
-         had time to read it: a daemon keeps it running, while in process (SYMORA_NO_DAEMON) \
-         every run starts it cold"
-    )
-}
-
 /// What left a row without its reference count or its callers, named in a
 /// hint beside the row's status. A spent budget is not one: the timed-out
 /// hint names it with the budget and the narrower run. Nor is a server the

@@ -312,8 +312,8 @@ impl Constructions {
 /// Whether `language` runs a member by calling the type that declares it
 /// rather than by naming the member, so that the server finds no reference
 /// to the member where it runs: Python runs `__new__` and `__init__` for
-/// `Circle(…)`, which pyright reports as a reference to `Circle` alone.
-/// tsserver (tsc 7), clangd and rust-analyzer report `new Circle(…)`,
+/// `Circle(…)`, which ty reports as a reference to `Circle` alone.
+/// tsc, clangd and rust-analyzer report `new Circle(…)`,
 /// `Circle(…)` and `Circle::new(…)` as references to the constructor or the
 /// `new` function itself, so they need no reading of the type's; other
 /// languages are left out until a server's answer for them is checked.
@@ -841,9 +841,9 @@ pub struct DerivedCallers {
 /// value there, a callback it registers, which these do not tell apart:
 /// they are the callers a call hierarchy names where it counts every use
 /// inside a callable, as rust-analyzer's does, and more than one that counts
-/// calls alone, as pyright's does. One that names the module it runs in as
-/// its caller, as pyright's does for a call at module level, names a caller
-/// these do not.
+/// calls alone, as ty's does. One that names the module it runs in as its
+/// caller, as ty's does for a call at module level, names a caller these do
+/// not.
 pub fn callers_from_references<'a>(
     references: &[Location],
     declarations: impl Fn(&Path) -> Option<&'a [Symbol]>,
@@ -861,6 +861,28 @@ pub fn callers_from_references<'a>(
             .collect(),
         outside,
     })
+}
+
+/// Add to `callers`, those a server names, the ones `derived` from a
+/// constructor's constructions that it left out; whether there were any. A
+/// server that names them all reports constructions as calls itself, as ty
+/// does. One declaration is one name position: the two give its range their
+/// own extents.
+pub fn join_callers(callers: &mut Vec<CallHierarchyItem>, derived: Vec<CallHierarchyItem>) -> bool {
+    let named = callers.len();
+    for caller in derived {
+        let declared = |item: &CallHierarchyItem| {
+            let location = &item.location;
+            (location.file.clone(), location.line, location.column)
+        };
+        if !callers
+            .iter()
+            .any(|known| declared(known) == declared(&caller))
+        {
+            callers.push(caller);
+        }
+    }
+    callers.len() > named
 }
 
 #[cfg(test)]
@@ -1614,7 +1636,7 @@ pub(crate) mod tests {
 
     /// A binding is named as its declaration writes it: by the reference the
     /// server reports there, in scalar columns, even where its definition
-    /// spans more than the name (pyright's spans a parameter's annotation).
+    /// spans more than the name, a parameter's annotation as well.
     /// References that hold nothing there leave it unnamed, never named by a
     /// usage.
     #[tokio::test]

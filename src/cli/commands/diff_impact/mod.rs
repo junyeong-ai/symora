@@ -7,7 +7,7 @@ use futures::StreamExt;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::cli::analysis::{Constructions, DerivedCallers, callers_from_references};
+use crate::cli::analysis::{Constructions, DerivedCallers, callers_from_references, join_callers};
 use crate::cli::errors::OutputError;
 use crate::cli::python_members::{MemberGap, PythonMembers};
 use crate::cli::response::disclosure::{
@@ -1095,14 +1095,7 @@ async fn analyze_hunks(
                 outside,
             }) => {
                 let mut callers = std::mem::take(&mut row.named);
-                for caller in derived {
-                    if !callers
-                        .iter()
-                        .any(|named| named.location == caller.location)
-                    {
-                        callers.push(caller);
-                    }
-                }
+                join_callers(&mut callers, derived);
                 row.impact.callers = Some(with_cap(
                     Section::with_total(
                         callers

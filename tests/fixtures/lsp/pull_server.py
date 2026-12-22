@@ -16,7 +16,7 @@ def status(quiescent, health="ok"):
 
 # Answers diagnostic pulls with an error for each line of a document's
 # current text that reads `error`, and never publishes. By argument:
-#   registered: registers its provider once told `initialized`, as pyright does
+#   registered: registers its provider once told `initialized`, as ty does
 #   workspace: declares its provider at initialize and reports workspace
 #     status, as rust-analyzer does. Its workspace loads until a document
 #     reads `ready`, `degraded` or `failed`, which sets its health; while it
