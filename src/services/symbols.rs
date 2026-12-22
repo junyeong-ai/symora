@@ -56,6 +56,15 @@ impl NameWords {
         )
     }
 
+    /// The words but for those of digits alone: a server's name can hold a
+    /// number the source does not write, as an Erlang function's arity is
+    /// (`handle_call/3`).
+    pub fn without_numbers(mut self) -> Self {
+        self.0
+            .retain(|word| !word.chars().all(|c| c.is_ascii_digit()));
+        self
+    }
+
     pub fn are_spelled_in(&self, content: &str) -> bool {
         if self.0.is_empty() {
             return true;

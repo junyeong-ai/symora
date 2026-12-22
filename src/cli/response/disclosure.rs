@@ -219,6 +219,9 @@ pub enum LowerBound {
     /// and gives them nowhere to look, and no command can fix a permission it
     /// cannot point at.
     ScanCouldNotReadPaths(Vec<String>),
+    /// These files spell the query and are over the size a search parses, so
+    /// a declaration of theirs it asks for is absent from the answer.
+    FilesOverSizeCap(Vec<String>),
     /// Analysis stopped at this many symbols whose references are counted,
     /// or as many deletions, before running out of candidates, so the ones
     /// past the cap are absent from every count. Kept apart from a failed
@@ -263,6 +266,13 @@ impl LowerBound {
             Self::ScanCouldNotReadPaths(paths) => format!(
                 "{} path(s) could not be read while scanning the tree ({}), so anything they hold \
                  is absent from the answer and the count is a lower bound",
+                paths.len(),
+                name_some(paths)
+            ),
+            Self::FilesOverSizeCap(paths) => format!(
+                "{} file(s) that spell the query are over search.max_file_size_mb and were not \
+                 parsed ({}), so the count is a lower bound; raise it under [search] in \
+                 .symora/config.toml to read them",
                 paths.len(),
                 name_some(paths)
             ),

@@ -248,27 +248,26 @@ async fn search_source(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
     let mut timed_out = false;
     let read = scan_declarations(app, search, parsed, deadline).await;
     unread.extend(read.unread);
+    let mut oversized = read.oversized;
     timed_out |= read.timed_out;
     for worker in read.gathered {
         found.add(worker, search.limit, search.query, app.test_scope());
     }
 
-    let words = NameWords::of(search.query);
-    let spelling = scan(
-        served,
-        app.config().search.max_file_size_bytes(),
-        deadline,
-        move |files: &mut Vec<PathBuf>, file, content| {
-            if words.are_spelled_in(content) {
-                files.push(file.to_path_buf());
-            }
-        },
-    )
-    .await;
+    let cap = app.config().search.max_file_size_bytes();
+    let spelling = scan_spelling(search.query, served, cap, deadline).await;
     unread.extend(spelling.unread);
+    oversized.extend(spelling.oversized);
     timed_out |= spelling.timed_out;
     let mut candidates: Vec<PathBuf> = spelling.gathered.into_iter().flatten().collect();
     candidates.sort();
+    // A file over the cap is worth naming only where it may hold what was
+    // asked for.
+    let spelling = scan_spelling(search.query, oversized, u64::MAX, deadline).await;
+    unread.extend(spelling.unread);
+    timed_out |= spelling.timed_out;
+    let mut oversized: Vec<PathBuf> = spelling.gathered.into_iter().flatten().collect();
+    oversized.sort();
     let served = list_served(app, search, candidates, deadline).await;
     timed_out |= served.timed_out;
     found.add(served.found, search.limit, search.query, app.test_scope());
@@ -278,6 +277,12 @@ async fn search_source(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
         bounds.push(LowerBound::ScanCouldNotReadPaths(relative_paths(
             ctx,
             &as_paths(&unread),
+        )));
+    }
+    if !oversized.is_empty() {
+        bounds.push(LowerBound::FilesOverSizeCap(relative_paths(
+            ctx,
+            &as_paths(&oversized),
         )));
     }
     if timed_out {
@@ -340,6 +345,28 @@ impl Rankable for (&'static str, Symbol) {
     fn ranked(&self) -> RankedSymbol<'_> {
         self.1.ranked()
     }
+}
+
+/// The files among `files` that spell every word a server's name for what
+/// `query` asks can take from the source.
+async fn scan_spelling(
+    query: &str,
+    files: Vec<PathBuf>,
+    max_file_size_bytes: u64,
+    deadline: Option<tokio::time::Instant>,
+) -> Scan<Vec<PathBuf>> {
+    let words = NameWords::of(query).without_numbers();
+    scan(
+        files,
+        max_file_size_bytes,
+        deadline,
+        move |spelling: &mut Vec<PathBuf>, file, content| {
+            if words.are_spelled_in(content) {
+                spelling.push(file.to_path_buf());
+            }
+        },
+    )
+    .await
 }
 
 /// The declarations `files` make that the search finds, as their grammars read

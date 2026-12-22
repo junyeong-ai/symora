@@ -14,6 +14,8 @@ pub struct Scan<A> {
     pub gathered: Vec<A>,
     /// Files whose text could not be learned, so what they hold is unknown.
     pub unread: Vec<PathBuf>,
+    /// Files over the size cap, which were not read.
+    pub oversized: Vec<PathBuf>,
     /// The deadline passed with files left to read.
     pub timed_out: bool,
 }
@@ -21,14 +23,15 @@ pub struct Scan<A> {
 struct Worker<A> {
     gathered: A,
     unread: Vec<PathBuf>,
+    oversized: Vec<PathBuf>,
     timed_out: bool,
 }
 
 /// Hand `gather` the text of each of `files`, in parallel, with the
 /// accumulator of the worker that read it.
 ///
-/// A file over the size cap or holding no text is outside a search rather than
-/// a hole in it, and is passed over in silence.
+/// A file holding no text is outside a search rather than a hole in it, and is
+/// passed over in silence.
 pub async fn scan<A: Default + Send + 'static>(
     files: Vec<PathBuf>,
     max_file_size_bytes: u64,
@@ -44,6 +47,7 @@ pub async fn scan<A: Default + Send + 'static>(
             let mut worker = Worker {
                 gathered: A::default(),
                 unread: Vec::new(),
+                oversized: Vec::new(),
                 timed_out: false,
             };
             for file in share {
@@ -58,6 +62,7 @@ pub async fn scan<A: Default + Send + 'static>(
                     FileText::Text(text) => gather(&mut worker.gathered, file, &text),
                     FileText::Outside => {}
                     FileText::Unread => worker.unread.push(file.clone()),
+                    FileText::Oversized => worker.oversized.push(file.clone()),
                 }
             }
             worker
@@ -69,14 +74,17 @@ pub async fn scan<A: Default + Send + 'static>(
     let mut scan = Scan {
         gathered: Vec::with_capacity(workers.len()),
         unread: Vec::new(),
+        oversized: Vec::new(),
         timed_out: false,
     };
     for worker in workers {
         scan.gathered.push(worker.gathered);
         scan.unread.extend(worker.unread);
+        scan.oversized.extend(worker.oversized);
         scan.timed_out |= worker.timed_out;
     }
     scan.unread.sort();
+    scan.oversized.sort();
     scan
 }
 
@@ -92,6 +100,7 @@ enum FileText {
     Text(String),
     Outside,
     Unread,
+    Oversized,
 }
 
 fn read_text(file: &Path, max_file_size_bytes: u64) -> FileText {
@@ -100,7 +109,7 @@ fn read_text(file: &Path, max_file_size_bytes: u64) -> FileText {
         false => FileText::Outside,
     };
     match std::fs::metadata(file) {
-        Ok(metadata) if metadata.len() > max_file_size_bytes => return FileText::Outside,
+        Ok(metadata) if metadata.len() > max_file_size_bytes => return FileText::Oversized,
         Ok(_) => {}
         Err(error) => return unread(crate::infra::hides_content(&error)),
     }
@@ -117,7 +126,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn every_text_file_is_gathered_once_and_only_an_unknown_one_is_a_hole() {
+    async fn every_text_file_is_gathered_once_and_each_one_left_out_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name);
         let mut files: Vec<PathBuf> = (0..40).map(|n| path(&format!("{n}.txt"))).collect();
@@ -144,6 +153,7 @@ mod tests {
         read.sort();
         assert_eq!(seen, read);
         assert_eq!(scan.unread, [path("dir")]);
+        assert_eq!(scan.oversized, [path("large")]);
         assert!(!scan.timed_out);
     }
 
