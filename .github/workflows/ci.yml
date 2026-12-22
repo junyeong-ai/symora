@@ -46,10 +46,10 @@ jobs:
       - name: Run tests
         run: cargo nextest run
 
-  # The declared rust-version in Cargo.toml is a public contract for
-  # crates.io installs. The other jobs build on the repo's pinned
-  # toolchain (rust-toolchain.toml), so this is what catches a pin bump
-  # that outruns the declared floor.
+  # The declared rust-version in Cargo.toml is what an install from source
+  # (`install.sh --source`, `cargo install --git`) needs. The other jobs
+  # build on the repo's pinned toolchain (rust-toolchain.toml), so this is
+  # what catches a pin bump that outruns the declared floor.
   msrv:
     name: MSRV (rust-version from Cargo.toml)
     runs-on: ubuntu-latest

@@ -38,6 +38,20 @@ updates:
       actions:
         patterns: ["*"]
 
+  - package-ecosystem: rust-toolchain
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Seoul
+    cooldown:
+      default-days: 1
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: chore
+      include: scope
+
   # The servers the real-server tests run: tsc through npm, ty through uv.
   - package-ecosystem: npm
     directory: /tests/fixtures/typescript
