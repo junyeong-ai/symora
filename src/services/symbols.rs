@@ -272,7 +272,9 @@ impl SymbolExtractor {
     /// read there only by recovering from a syntax error ([`read_as_written`]).
     /// A name in a statement that assigns to something else as well keeps its
     /// own extent whatever the server gives it ([`assigns_beyond_its_names`]):
-    /// ty gives `LIMIT` the whole of `LIMIT = obj.attr = 5`.
+    /// ty gives `LIMIT` the whole of `LIMIT = obj.attr = 5`. So does a Python
+    /// name bound in passing, where no assignment declares it: ty gives `match`
+    /// the whole `if (match := …):` block, and `item` the whole `for` loop.
     /// A symbol a server nests in another is a declaration other than its
     /// holder's, so it never takes the extent its holder was joined to: the
     /// analyzer places a Dart class's unnamed primary constructor at the
@@ -307,6 +309,9 @@ impl SymbolExtractor {
             /// Whether a namespace the server sends is the declaration the
             /// grammar reads at its name.
             reads_namespaces: bool,
+            /// Whether a value the grammar reads no declaration of is bound in
+            /// passing by a statement that is not its own.
+            binds_in_passing: bool,
         }
         fn widen(symbols: &mut [Symbol], extents: &Extents, holder: Option<usize>) {
             for symbol in symbols {
@@ -348,6 +353,17 @@ impl SymbolExtractor {
                         location.end_line = Some(end.0);
                         location.end_column = Some(end.1);
                     }
+                } else if extents.binds_in_passing
+                    && matches!(
+                        symbol.kind,
+                        SymbolKind::Variable | SymbolKind::Constant | SymbolKind::Field
+                    )
+                {
+                    let location = &mut symbol.location;
+                    location.range_start_line = Some(location.line);
+                    location.range_start_column = Some(location.column);
+                    location.end_line = location.name_end_line.or(Some(location.line));
+                    location.end_column = location.name_end_column;
                 }
                 let holder = named.map(|extent| extent.declaration).or(holder);
                 widen(&mut symbol.children, extents, holder);
@@ -361,6 +377,7 @@ impl SymbolExtractor {
             by_start: HashMap::new(),
             by_end: HashMap::new(),
             reads_namespaces: language == Language::Dart,
+            binds_in_passing: language == Language::Python,
         };
         let declarations = self.declarations_in(&tree, path, content, language);
         for (declaration, (node, declared)) in declarations.into_iter().enumerate() {
@@ -11585,13 +11602,14 @@ region     = "us-central1"
         }
     }
 
-    /// A server's range over a statement that assigns to more than the names
-    /// it declares is cut to the name, so that a whole-line edit of the name
-    /// is refused instead of taking the other assignment with it.
+    /// A server's range over a statement that does more than declare the name,
+    /// assigning to something else or running a loop, is cut to the name, so
+    /// that a whole-line edit of the name is refused instead of taking the
+    /// rest with it.
     #[test]
-    fn a_name_assigned_along_with_something_else_keeps_its_own_extent() {
+    fn a_name_its_statement_does_more_than_declare_keeps_its_own_extent() {
         let path = Path::new("m.py");
-        let content = "LIMIT = obj.attr = 5\nplain = also = 6\n";
+        let content = "LIMIT = obj.attr = 5\nplain = also = 6\nfor item in []: print(1)\n";
         let served = |name: &str, line, column, end| {
             Symbol::new(
                 name.to_string(),
@@ -11599,7 +11617,13 @@ region     = "us-central1"
                 Location::full(path.to_path_buf(), line, column, line, 1, line, end),
             )
         };
-        let mut symbols = vec![served("LIMIT", 1, 1, 21), served("also", 2, 9, 17)];
+        let mut symbols = vec![
+            served("LIMIT", 1, 1, 21),
+            served("also", 2, 9, 17),
+            served("item", 3, 5, 24),
+        ];
+        symbols[2].location.name_end_line = Some(3);
+        symbols[2].location.name_end_column = Some(9);
         SymbolExtractor::new().complete_from_declarations(
             &mut symbols,
             path,
@@ -11613,7 +11637,7 @@ region     = "us-central1"
                 (location.effective_start(), location.end_column.unwrap())
             })
             .collect();
-        assert_eq!(extents, [((1, 1), 6), ((2, 1), 17)]);
+        assert_eq!(extents, [((1, 1), 6), ((2, 1), 17), ((3, 5), 9)]);
     }
 
     #[test]
