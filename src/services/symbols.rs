@@ -22,10 +22,14 @@ struct LanguageEntry {
     declaration: u32,
 }
 
-/// Tree-sitter declaration extraction: a symbol search's rows, and the
-/// grammar's answer wherever a language server does not read a file. One
-/// registry maps each supported language to its parser and compiled query;
-/// adding a language is one `EXTRACTORS` row.
+/// Tree-sitter declaration extraction: a symbol search's rows, signatures,
+/// the declarations `diff-impact` lays a change on, and the grammar's answer
+/// wherever a language server does not read a file. All of them report a form
+/// its query misses as absent, so a form is added together with its line in
+/// the tests' `DECLARATION_FIXTURES`, and compared with the language server's
+/// document symbols where one is installed. One registry maps each supported
+/// language to its parser and compiled query; adding a language is one
+/// `EXTRACTORS` row.
 pub struct SymbolExtractor {
     languages: HashMap<Language, OnceLock<Option<LanguageEntry>>>,
 }
@@ -7741,9 +7745,6 @@ region     = "us-central1"
         }
     }
 
-    /// A language whose extractor no fixture describes is one whose gaps
-    /// nothing can find, so registering a grammar and writing its tour are
-    /// one step.
     /// `file:line:col` on a symbol has to land on the symbol's name — it is
     /// what `refs`, `def` and `edit` resolve from, and a position on a leading
     /// keyword resolves to something else or to nothing. The name is read
@@ -7871,6 +7872,9 @@ region     = "us-central1"
         );
     }
 
+    /// A language whose extractor no fixture describes is one whose gaps
+    /// nothing can find, so registering a grammar and writing its tour are
+    /// one step.
     #[test]
     fn every_extractor_language_has_a_declaration_fixture() {
         for language in SymbolExtractor::supported_languages() {
