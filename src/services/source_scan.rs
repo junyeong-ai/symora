@@ -109,7 +109,9 @@ fn read_text(file: &Path, max_file_size_bytes: u64) -> FileText {
         false => FileText::Outside,
     };
     match std::fs::metadata(file) {
-        Ok(metadata) if metadata.len() > max_file_size_bytes => return FileText::Oversized,
+        Ok(metadata) if metadata.is_file() && metadata.len() > max_file_size_bytes => {
+            return FileText::Oversized;
+        }
         Ok(_) => {}
         Err(error) => return unread(crate::infra::hides_content(&error)),
     }
