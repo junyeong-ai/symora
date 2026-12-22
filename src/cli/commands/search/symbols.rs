@@ -496,7 +496,7 @@ async fn search_servers(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
         SearchSource::Servers,
         &bounds,
     );
-    attach_source(app, &mut section.items, search.source).await;
+    place_in_source(app, &mut section.items, search.source).await;
     publish(app, section);
     Ok(())
 }
@@ -635,21 +635,22 @@ fn publish(app: &App, section: Section<SymbolResultOutput>) {
     app.output.print_source(section, &body_paths, None);
 }
 
-/// Read each workspace row's source from its file's declarations, as `symbols
-/// <file> --symbol` reads them: the row carries only where its name is. One
+/// Place each workspace row at its declaration among those its file makes, as
+/// `symbols <file> --symbol` reads them, with the source asked for. A server's
+/// workspace search gives a range that may open before the name (ty's opens at
+/// a decorator) and may leave out what holds the declaration, so neither the
+/// position nor the path it gives addresses the declaration by itself. One
 /// read per file, and the grammar's reading of it as well for a row the
-/// server's tree does not place ([`declared_addressing`]). A row whose
-/// declaration neither read places carries no source rather than a
-/// neighbour's.
+/// server's tree does not place ([`declared_addressing`]). A row neither read
+/// places, as one a macro generates, stays as the server gave it.
 ///
 /// [`declared_addressing`]: crate::cli::declared_addressing
-async fn attach_source(app: &App, rows: &mut [SymbolResultOutput], source: SymbolSource) {
-    if source == SymbolSource::Location {
-        return;
-    }
-    let options = FindSymbolsOptions::default()
-        .with_depth(u32::MAX)
-        .with_body();
+async fn place_in_source(app: &App, rows: &mut [SymbolResultOutput], source: SymbolSource) {
+    let options = FindSymbolsOptions::default().with_depth(u32::MAX);
+    let options = match source {
+        SymbolSource::Location => options,
+        _ => options.with_body(),
+    };
     let mut declared: HashMap<String, Option<FileSymbols>> = HashMap::new();
     let mut read: HashMap<String, Vec<Symbol>> = HashMap::new();
     for row in rows {
@@ -681,7 +682,11 @@ async fn attach_source(app: &App, rows: &mut [SymbolResultOutput], source: Symbo
         row.line = declaration.location.line;
         row.column = declaration.location.column;
         row.degraded_column = declaration.location.degraded_column;
-        row.signature = declaration.signature.clone();
+        row.name_path = declaration.name_path.clone();
+        row.container = declaration.container.clone();
+        if source != SymbolSource::Location {
+            row.signature = declaration.signature.clone();
+        }
         if source == SymbolSource::Body {
             row.body = declaration.body.clone();
         }
@@ -689,36 +694,29 @@ async fn attach_source(app: &App, rows: &mut [SymbolResultOutput], source: Symbo
 }
 
 /// The declaration a row names among its file's declarations as read now: one
-/// with its path whose span holds the row, the innermost where such spans
-/// nest, whether the read nests them as children (a document tree) or lists
-/// them side by side (the grammar's flat list). A path can be declared more
-/// than once (overloads, one method in two impl blocks), and a server can list
-/// once what its workspace search names twice, so the position decides rather than the count. A row's path carries no
-/// kind, so it names a declaration whose path does only to tell it from a
-/// same-named sibling.
+/// with its path, or with its name where the server gave no more of the path,
+/// whose span holds the row, the innermost where such spans nest, whether the
+/// read nests them as children (a document tree) or lists them side by side
+/// (the grammar's flat list). A path can be declared more than once
+/// (overloads, one method in two impl blocks), and a server can list once what
+/// its workspace search names twice, so the position decides rather than the
+/// count. A row's path carries no kind, so it names a declaration whose path
+/// does only to tell it from a same-named sibling.
 fn declaration_of<'a>(declared: &'a [Symbol], row: &SymbolResultOutput) -> Option<&'a Symbol> {
-    fn holding<'a>(
-        symbols: &'a [Symbol],
-        path: &str,
-        position: (u32, u32),
-        found: &mut Vec<&'a Symbol>,
-    ) {
+    fn holding<'a>(symbols: &'a [Symbol], row: &SymbolResultOutput, found: &mut Vec<&'a Symbol>) {
+        let path = row.name_path.as_deref().unwrap_or(&row.name);
         for symbol in symbols {
-            if (symbol.path() == path || symbol.unqualified_path() == path)
-                && symbol.location.spans(position.0, position.1)
-            {
+            let named = symbol.path() == path
+                || symbol.unqualified_path() == path
+                || (path == row.name && symbol.name == row.name);
+            if named && symbol.location.spans(row.line, row.column) {
                 found.push(symbol);
             }
-            holding(&symbol.children, path, position, found);
+            holding(&symbol.children, row, found);
         }
     }
     let mut found = Vec::new();
-    holding(
-        declared,
-        row.name_path.as_deref().unwrap_or(&row.name),
-        (row.line, row.column),
-        &mut found,
-    );
+    holding(declared, row, &mut found);
     found
         .into_iter()
         .max_by_key(|symbol| symbol.location.effective_start())
@@ -889,6 +887,7 @@ mod tests {
             Some("Widget/render@20")
         );
         assert_eq!(named("Widget/render", 10), None);
+        assert_eq!(named("render", 20).as_deref(), Some("Widget/render@20"));
         assert_eq!(
             named("Paint/render", 16).as_deref(),
             Some("Paint/render@16")
