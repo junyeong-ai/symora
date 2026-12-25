@@ -31,16 +31,6 @@ pub mod defaults {
     /// review-sized diff stays under it.
     pub const DIFF_IMPACT_MAX_SYMBOLS: usize = 50;
 
-    /// Top-level directories and entrypoints `map summary` lists.
-    pub const MAP_SUMMARY_LIMIT: usize = 10;
-
-    /// Symbol depth `map file` shows: one level of members.
-    pub const MAP_FILE_DEPTH: u32 = 1;
-
-    /// Tests `map file` lists: enough for a module most of a suite imports
-    /// to show where its tests are without the list filling the response.
-    pub const MAP_FILE_TESTS_LIMIT: usize = 10;
-
     /// Cap on neighbours (callers or callees) fanned out per BFS frontier node,
     /// shared by the incoming (impact/blast-radius) and outgoing (callees)
     /// walks. Stops a single hot spot (e.g., a logger) from exploding the graph.

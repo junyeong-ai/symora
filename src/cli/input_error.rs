@@ -6,8 +6,7 @@ use super::errors::{ErrorCode, OutputError};
 
 /// Resolve a bare file argument against the project root and confirm it is a
 /// real file before any language-server call. File-only commands (`symbols`,
-/// `map file`, `diagnostics`, `edit`) otherwise hand a mistyped path straight to the
-/// server, which surfaces it as an opaque `internal` "Protocol error: No such
+/// `diagnostics`, `edit`) otherwise hand a mistyped path straight to the server, which surfaces it as an opaque `internal` "Protocol error: No such
 /// file" — indistinguishable from a real tool failure. This is the file-only
 /// counterpart to `LocationArg`'s position validation, mapping a bad path to
 /// the actionable `not_found` an agent can branch on.
@@ -17,10 +16,10 @@ pub fn resolve_project_file(file: &Path, root: &Path) -> Result<PathBuf, CliInpu
     } else {
         root.join(file)
     };
-    if resolved.is_file() {
-        Ok(resolved)
-    } else {
-        Err(CliInputError::FileNotFound(file.to_path_buf()))
+    match std::fs::metadata(&resolved) {
+        Ok(metadata) if metadata.is_file() => Ok(resolved),
+        Ok(_) => Err(CliInputError::FileNotFound(file.to_path_buf())),
+        Err(error) => Err(CliInputError::of_lookup(file, &error)),
     }
 }
 
@@ -82,6 +81,11 @@ pub enum CliInputError {
     #[error("File not found: {}", .0.display())]
     FileNotFound(PathBuf),
 
+    /// Whether anything is at the path could not be learned, as under a
+    /// directory this process may not enter.
+    #[error("Cannot look up {}: {message}", file.display())]
+    FileUnknown { file: PathBuf, message: String },
+
     #[error("Access denied: {0} is outside project boundary")]
     PathOutsideProject(PathBuf),
 
@@ -92,17 +96,34 @@ pub enum CliInputError {
     FileNotWritable(PathBuf),
 }
 
+impl CliInputError {
+    /// Why looking up `file`, as it was given, failed: nothing is there, or
+    /// what is there could not be learned.
+    pub fn of_lookup(file: &Path, error: &std::io::Error) -> Self {
+        match crate::infra::hides_content(error) {
+            true => Self::FileUnknown {
+                file: file.to_path_buf(),
+                message: error.to_string(),
+            },
+            false => Self::FileNotFound(file.to_path_buf()),
+        }
+    }
+}
+
 impl From<CliInputError> for OutputError {
     fn from(err: CliInputError) -> Self {
         let message = err.to_string();
         match err {
-            // A mistyped or moved path, or one read from another directory:
-            // what the project holds is one call away.
-            CliInputError::FileNotFound(_) => OutputError::new(ErrorCode::NotFound, message)
-                .with_hint(
-                    "A relative path is read from the project root. Its top-level directories \
-                     and packages: symora map summary",
-                ),
+            // A mistyped or moved path, or one read from another directory.
+            CliInputError::FileNotFound(file) => {
+                let named = file.file_name().unwrap_or(file.as_os_str());
+                OutputError::new(ErrorCode::NotFound, message).with_hint(format!(
+                    "A relative path is read from the project root. Files of this name: \
+                     rg --files -g {}",
+                    crate::cli::utils::shell_arg(&named.to_string_lossy())
+                ))
+            }
+            CliInputError::FileUnknown { .. } => OutputError::new(ErrorCode::Io, message),
             CliInputError::FileTooLarge { .. } => {
                 OutputError::new(ErrorCode::FileTooLarge, message)
             }

@@ -361,7 +361,7 @@ pub const NARROW_THE_QUERY: &str = "narrow the query";
 /// detection is structural (count + showing + items with
 /// `items.len() == showing`, non-empty) and recursive, because commands
 /// flatten their Section to the top level (`refs`, `usage`) or nest it
-/// under a key (`map file`, `context`) — by the time the response
+/// under a key (`diff-impact`, `context`) — by the time the response
 /// reaches the output layer, only the shape identifies it.
 pub fn fit_to_char_budget(
     value: &mut serde_json::Value,
@@ -833,11 +833,11 @@ mod tests {
         let value = serde_json::to_value(
             Section::new(vec![1])
                 .with_hints(vec!["narrow it".to_string()])
-                .with_next_commands(vec!["symora map file src/a.rs".to_string()]),
+                .with_next_commands(vec!["symora symbols src/a.rs".to_string()]),
         )
         .unwrap();
         assert_eq!(value["hints"][0], "narrow it");
-        assert_eq!(value["next_commands"][0], "symora map file src/a.rs");
+        assert_eq!(value["next_commands"][0], "symora symbols src/a.rs");
     }
 
     #[test]

@@ -462,12 +462,6 @@ impl LocationAnalysis {
         self.constructions.as_ref()
     }
 
-    /// How the anchor resolved — see [`AnchorResolution`]. Surfaces render
-    /// its `as_status()` as the `anchor_status` disclosure marker.
-    pub fn anchor_resolution(&self) -> AnchorResolution {
-        self.anchor.resolution
-    }
-
     /// Whether the language server's reference set contradicts the input: the
     /// input named a position, a usage — it resolved to this declaration
     /// through its definition, from somewhere else — yet no reference covers

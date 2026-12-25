@@ -4,7 +4,6 @@ pub mod config;
 #[cfg(unix)]
 pub mod daemon_lsp;
 pub mod dist;
-pub mod imports;
 pub mod lsp;
 pub mod source_scan;
 pub(crate) mod state_dir;

@@ -17,9 +17,8 @@ pub use symbols::{SymbolQuery, execute_symbol_search};
                        you know the file. Text that names no declaration is a job for `rg`.\n\
                        Typical flow:\n  \
                        1. `symora search symbols auth`\n  \
-                       2. `symora map file <match>`\n  \
-                       3. `symora symbols <file>` or `symora search symbols <Class/method> --body`\n  \
-                       4. `symora refs <loc>`\n"
+                       2. `symora symbols <file>` or `symora search symbols <Class/method> --body`\n  \
+                       3. `symora refs <loc>`\n"
 )]
 pub struct SearchArgs {
     #[command(subcommand)]

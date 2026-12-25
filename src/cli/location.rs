@@ -180,7 +180,7 @@ impl ParsedLocation {
         };
 
         // Canonicalize to resolve symlinks and .. components.
-        let canonical = file.canonicalize().map_err(|_| {
+        let canonical = file.canonicalize().map_err(|error| {
             let path_str = self.file.to_string_lossy();
             if path_str.contains(':')
                 && !path_str.starts_with('/')
@@ -188,7 +188,7 @@ impl ParsedLocation {
             {
                 CliInputError::LocationMalformed
             } else {
-                CliInputError::FileNotFound(self.file.clone())
+                CliInputError::of_lookup(&self.file, &error)
             }
         })?;
 

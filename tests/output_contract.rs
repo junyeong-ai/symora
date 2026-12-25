@@ -94,7 +94,7 @@ fn section_with_items_and_truncation() {
 fn section_with_hints_and_next_commands() {
     let section = Section::with_total(vec![1u32], 4)
         .with_hints(vec!["narrow the query".to_string()])
-        .with_next_commands(vec!["symora map file src/a.rs".to_string()]);
+        .with_next_commands(vec!["symora symbols src/a.rs".to_string()]);
     assert_json_snapshot!(section, @r#"
     {
       "count": 4,
@@ -104,7 +104,7 @@ fn section_with_hints_and_next_commands() {
         "narrow the query"
       ],
       "next_commands": [
-        "symora map file src/a.rs"
+        "symora symbols src/a.rs"
       ],
       "items": [
         1
@@ -348,15 +348,6 @@ fn symbol_output_full() {
     let sym = sample_symbol();
     let out = SymbolOutput::from_symbol(&sym, &root())
         .with_signature(Some("fn process(&self) -> ()".to_string()));
-    assert_json_snapshot!(out);
-}
-
-#[test]
-fn symbol_output_without_body_or_children() {
-    let sym = sample_symbol();
-    let out = SymbolOutput::from_symbol(&sym, &root())
-        .without_body()
-        .without_children();
     assert_json_snapshot!(out);
 }
 

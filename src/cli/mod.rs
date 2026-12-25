@@ -12,6 +12,7 @@ pub mod response;
 pub mod supertypes;
 pub mod symbol_discovery;
 pub mod utils;
+mod uv_workspace;
 
 pub use analysis::LocationAnalysis;
 pub use blast_radius::BlastRadius;
@@ -33,8 +34,8 @@ use commands::{
     callees::CalleesArgs, callers::CallersArgs, config::ConfigArgs, context::ContextArgs,
     def::DefArgs, diagnostics::DiagnosticsArgs, diff_impact::DiffImpactArgs, doctor::DoctorArgs,
     edit::EditArgs, hover::HoverArgs, impact::ImpactArgs, implementations::ImplementationsArgs,
-    map::MapArgs, refs::RefsArgs, rename::RenameArgs, search::SearchArgs, selfcmd::SelfcmdArgs,
-    setup::SetupArgs, symbols::SymbolsArgs, typedef::TypedefArgs,
+    refs::RefsArgs, rename::RenameArgs, search::SearchArgs, selfcmd::SelfcmdArgs, setup::SetupArgs,
+    symbols::SymbolsArgs, typedef::TypedefArgs,
 };
 
 const LONG_ABOUT: &str = r#"
@@ -48,7 +49,6 @@ CHOOSE A QUERY:
   Unknown file:           search symbols <name>
   Who uses it:            refs <loc> | callers <loc> | context <loc>
   What a change reaches:  impact <loc> | diff-impact [REVISION]
-  Orientation:            map summary
   Edit by declaration:    edit replace-body <file> --symbol <path> --dry-run
 
 <loc> is file:line[:column], 1-indexed. Run `symora <command> --help` for its options.
@@ -177,8 +177,6 @@ pub enum Commands {
     // Search
     /// Find declarations by name when you do not know the file yet
     Search(SearchArgs),
-    /// Project overview, or one file's declarations, tests, and neighbours
-    Map(MapArgs),
 
     // Edit
     /// Source mutations: replace-body, insert-before/after, delete, pattern

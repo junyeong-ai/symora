@@ -298,7 +298,6 @@ async fn execute_scoped(command: Commands, app: &App) -> anyhow::Result<()> {
 
         // Search
         Commands::Search(args) => commands::search::execute(args, app).await,
-        Commands::Map(args) => commands::map::execute(args, app).await,
 
         // Edit
         Commands::Edit(args) => commands::edit::execute(args, app).await,

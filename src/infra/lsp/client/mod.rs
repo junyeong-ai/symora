@@ -271,7 +271,7 @@ fn send_cancellation(
     intake: Intake,
     id: u64,
     timeout: Duration,
-) -> tokio::task::JoinHandle<()> {
+) {
     runtime.spawn(async move {
         let _ = crate::infra::deadline::run(timeout, async {
             let notification =
@@ -283,7 +283,7 @@ fn send_cancellation(
             Ok(())
         })
         .await;
-    })
+    });
 }
 
 /// Write a server's watched-file backlog until it is empty. Holds the input
@@ -788,21 +788,6 @@ impl LspClient {
             },
             Err(_) => Err(LspError::RequestCancelled),
         }
-    }
-
-    pub async fn cancel_request(&self, id: u64) {
-        {
-            let mut pending = self.pending.lock().expect("pending requests lock poisoned");
-            pending.remove(&RequestId::Number(id));
-        }
-        let sent = send_cancellation(
-            &tokio::runtime::Handle::current(),
-            Arc::clone(&self.stdin),
-            self.intake.clone(),
-            id,
-            self.config.request_timeout().min(CANCELLATION_TIMEOUT),
-        );
-        let _ = sent.await;
     }
 
     /// Send a notification (no response expected)
@@ -1875,53 +1860,6 @@ mod tests {
             cancel.params.unwrap()["id"],
             serde_json::to_value(sent.id).unwrap()
         );
-        drop(client);
-        echo.wait().await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn cancellation_survives_its_caller_while_waiting_for_the_writer() {
-        let client = test_client();
-        let mut echo = Command::new("cat")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .unwrap();
-        *client.stdin.lock().await = echo.stdin.take();
-        let mut server = Transport::new(echo.stdout.take().unwrap());
-        let (sender, _receiver) = oneshot::channel();
-        client
-            .pending
-            .lock()
-            .unwrap()
-            .insert(RequestId::Number(42), sender);
-        let held = client.stdin.lock().await;
-        let cancellation = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move { client.cancel_request(42).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.pending.lock().unwrap().is_empty() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        cancellation.abort();
-        assert!(cancellation.await.unwrap_err().is_cancelled());
-        drop(held);
-        let Message::Notification(cancelled) =
-            tokio::time::timeout(Duration::from_secs(5), server.read_message())
-                .await
-                .unwrap()
-                .unwrap()
-        else {
-            panic!("expected cancellation");
-        };
-        assert_eq!(cancelled.method, "$/cancelRequest");
-        assert_eq!(cancelled.params.unwrap()["id"], 42);
         drop(client);
         echo.wait().await.unwrap();
     }

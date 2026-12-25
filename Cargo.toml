@@ -37,14 +37,6 @@ serde_repr = "0.1.21"
 serde_ignored = "0.1.14"
 # preserve_order keeps the keys `config init` writes in the order they declare.
 toml = { version = "1.2.3", features = ["preserve_order"] }
-# YAML for the manifests `map` reads (`pnpm-workspace.yaml`, `pubspec.yaml`):
-# the parser and version pnpm 12.23.0 reads its workspace file with, so a
-# file pnpm reads is one this reads alike — a flow sequence closed at the
-# margin, a byte-order mark — and one it refuses (a duplicate key, a second
-# document) is refused. pub's package:yaml is no Rust crate; this comes
-# nearest it too, with the options `pubspec_name` sets. Deserializing alone,
-# without the serializer.
-serde-saphyr = { version = "3.1.0", default-features = false, features = ["deserialize"] }
 
 # Version pinning — the requirement grammar `--check-version` accepts, and
 # the ordering rules a hand-rolled comparison gets wrong on pre-releases.

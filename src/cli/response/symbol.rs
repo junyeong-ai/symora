@@ -149,19 +149,6 @@ impl SymbolOutput {
         self.signature = signature;
         self
     }
-
-    pub fn without_body(mut self) -> Self {
-        self.body = None;
-        self.children = self
-            .children
-            .map(|children| children.map_items(Self::without_body));
-        self
-    }
-
-    pub fn without_children(mut self) -> Self {
-        self.children = None;
-        self
-    }
 }
 
 /// Status of a configured language server (used by `doctor`).

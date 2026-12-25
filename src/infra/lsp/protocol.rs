@@ -40,10 +40,6 @@ pub struct Response {
 }
 
 impl Response {
-    pub fn is_success(&self) -> bool {
-        self.error.is_none()
-    }
-
     pub fn into_result(self) -> Result<Value, ResponseError> {
         match self.error {
             Some(err) => Err(err),
@@ -105,7 +101,6 @@ impl std::error::Error for ResponseError {}
 /// Standard JSON-RPC error codes
 pub mod error_codes {
     pub const PARSE_ERROR: i32 = -32700;
-    pub const INVALID_REQUEST: i32 = -32600;
     /// The server does not implement the requested method: a permanent
     /// capability statement, not a transient failure.
     pub const METHOD_NOT_FOUND: i32 = -32601;
@@ -933,7 +928,7 @@ mod tests {
     fn test_response_parsing() {
         let json = r#"{"jsonrpc":"2.0","id":1,"result":{"capabilities":{}}}"#;
         let resp: Response = serde_json::from_str(json).unwrap();
-        assert!(resp.is_success());
+        assert!(resp.error.is_none());
         assert_eq!(resp.id, Some(RequestId::Number(1)));
     }
 
@@ -942,7 +937,6 @@ mod tests {
         let json =
             r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#;
         let resp: Response = serde_json::from_str(json).unwrap();
-        assert!(!resp.is_success());
         assert!(resp.error.is_some());
     }
 }

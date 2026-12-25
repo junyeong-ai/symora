@@ -157,10 +157,6 @@ impl OutputContext {
             .unwrap_or_else(|_| path.display().to_string())
     }
 
-    pub fn is_project_path(&self, path: &Path) -> bool {
-        path.starts_with(&self.root)
-    }
-
     pub fn format_path(path: &Path, root: &Path) -> String {
         path.strip_prefix(root)
             .map(|p| p.display().to_string())
@@ -303,13 +299,6 @@ mod tests {
             ctx.relative_path(Path::new("/other/file.rs")),
             "/other/file.rs"
         );
-    }
-
-    #[test]
-    fn is_project_path_checks_root() {
-        let ctx = OutputContext::new(PathBuf::from("/project"), OutputOptions::default());
-        assert!(ctx.is_project_path(Path::new("/project/src/main.rs")));
-        assert!(!ctx.is_project_path(Path::new("/other/file.rs")));
     }
 
     #[test]

@@ -10,7 +10,7 @@
 //! retry changes that; building the tree's own environment does.
 //!
 //! The members are those of the root's uv workspace (`[tool.uv.workspace]`,
-//! read by `map`'s [`uv_members`]). The root's own project is not one of
+//! read by [`uv_members`]). The root's own project is not one of
 //! them here: its modules sit under the root or its `src`, which ty
 //! searches before any environment, so no environment decides where
 //! it resolves. (A root project whose modules lie under neither the root nor
@@ -55,9 +55,9 @@ use std::path::{Path, PathBuf};
 
 use crate::app::App;
 use crate::cli::OutputError;
-use crate::cli::commands::map::{UvMember, uv_members};
 use crate::cli::response::CoverageGap;
 use crate::cli::response::disclosure::CoverageReason;
+use crate::cli::uv_workspace::{UvMember, uv_members};
 use crate::config::LspRuntimeConfig;
 use crate::infra::lsp::init_options::{
     Install, InstallKind, installs, interpreter_of, normalized_distribution_name, ty_environment,

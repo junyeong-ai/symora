@@ -87,10 +87,6 @@ impl OutputError {
         Self::new(ErrorCode::PreconditionFailed, message)
     }
 
-    pub fn lsp_unavailable(message: impl Into<String>) -> Self {
-        Self::new(ErrorCode::LspUnavailable, message)
-    }
-
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Timeout, message)
     }
@@ -126,15 +122,15 @@ impl From<&LspError> for OutputError {
                         .to_string(),
                     false => "The server never answered initialize, so restarting repeats it — \
                               run `symora doctor` for what it does on this workspace. \
-                              `symora symbols`, `symora search symbols` and `symora map` answer without \
-                              a language server."
+                              `symora symbols` and `symora search symbols` answer without a \
+                              language server."
                         .to_string(),
                 })
             }
             LspError::ServerStart(_) => Self::new(ErrorCode::LspUnavailable, message).with_hint(
                 "The server reported why above — resolve that, then retry. \
-                 `symora symbols`, `symora search symbols` and `symora map` answer without \
-                 a language server.",
+                 `symora symbols` and `symora search symbols` answer without a language \
+                 server.",
             ),
             LspError::NotConnected => {
                 Self::new(ErrorCode::LspUnavailable, message).with_hint("Try: symora daemon start")

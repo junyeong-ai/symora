@@ -82,17 +82,10 @@ fn conflicting_addressing(target: &str) -> anyhow::Error {
 /// Canonicalizes the result and validates it is within the project root.
 pub(crate) fn resolve_file_path(app: &App, target: impl AsRef<Path>) -> Result<PathBuf> {
     let path = target.as_ref();
-    let resolved = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        app.root().join(path)
-    };
-    // Validate existence before canonicalizing: a missing path makes
-    // `canonicalize` fail with an opaque io error that reads as an internal
-    // fault, when it is really a `not_found` the caller can act on.
-    if !resolved.is_file() {
-        anyhow::bail!(crate::cli::CliInputError::FileNotFound(path.to_path_buf()));
-    }
+    // Looked up before canonicalizing, whose failure on a missing path is an
+    // opaque io error that reads as an internal fault, when it is really a
+    // `not_found` the caller can act on.
+    let resolved = crate::cli::resolve_project_file(path, app.root())?;
     let canonical = resolved
         .canonicalize()
         .with_context(|| format!("Cannot resolve path: {}", resolved.display()))?;

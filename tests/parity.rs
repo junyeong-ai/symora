@@ -134,8 +134,6 @@ fn a_read_leaves_the_tree_as_it_found_it() {
         &["search", "symbols", "helper_alpha", "--workspace-symbols"],
         &["--deterministic", "search", "symbols", "helper_alpha"],
         &["symbols", "main.rs"],
-        &["map", "summary"],
-        &["map", "file", "main.rs"],
         &["def", "main.rs:8:4"],
         &["refs", "main.rs:8"],
         &["typedef", "main.rs:8:4"],

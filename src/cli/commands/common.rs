@@ -70,8 +70,8 @@ pub(crate) fn lsp_error_at(err: LspError, file: &str) -> OutputError {
     }
     mapped.with_hint(format!(
         "The server reported why above — resolve that, then retry. \
-         Until it can start, `symora map file -- {}` answers without a language \
-         server.",
+         Until it can start, `symora symbols --deterministic -- {}` reads the \
+         file's declarations without it.",
         shell_arg(file),
     ))
 }
@@ -693,8 +693,7 @@ mod tests {
         let hint = never_started
             .hint
             .expect("a rejected handshake still has a route");
-        assert!(!hint.contains("symora symbols"));
-        assert!(hint.contains("symora map file"));
+        assert!(hint.contains("symora symbols --deterministic"));
 
         // A daemon replaced or stopping under the command is answered by its
         // successor: the cause the shared mapping names is the route.

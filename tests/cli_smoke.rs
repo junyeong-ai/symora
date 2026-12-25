@@ -1,10 +1,8 @@
 //! End-to-end smoke tests for command-level wiring.
 //!
-//! These tests run the released binary against the Symora repo itself —
-//! every subcommand must parse, every `--help` must print, and the
-//! LSP-less `map` must emit valid JSON.
-//! They give us a fast regression net for clap dispatch and the JSON
-//! contract without requiring a real LSP server.
+//! These tests run the built binary: every subcommand must parse and every
+//! `--help` must print. They hold clap dispatch and the JSON contract without
+//! requiring a real language server.
 
 use std::io::Write;
 use std::process::{Command, Stdio};
@@ -30,7 +28,6 @@ const ALL_SUBCOMMANDS: &[&str] = &[
     "diff-impact",
     "diagnostics",
     "search",
-    "map",
     "edit",
     "rename",
     "daemon",
@@ -106,23 +103,6 @@ fn every_subcommand_help_succeeds() {
 }
 
 #[test]
-fn map_summary_emits_valid_json_with_compact_format() {
-    let out = run(&["--format", "compact", "map", "summary"]);
-    assert!(
-        out.status.success(),
-        "map summary failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let json: serde_json::Value =
-        common::parse_response(&out.stdout).expect("map summary stdout must be valid JSON");
-    assert!(json.get("languages").is_some());
-    assert!(
-        json["total_files"].as_u64().unwrap_or(0) > 0,
-        "map summary should discover files in this repo"
-    );
-}
-
-#[test]
 fn unknown_subcommand_is_rejected_with_nonzero_exit() {
     let out = run(&["definitelynotacommand"]);
     assert!(!out.status.success());
@@ -130,7 +110,7 @@ fn unknown_subcommand_is_rejected_with_nonzero_exit() {
 
 #[test]
 fn pretty_format_produces_multiline_output() {
-    let out = run(&["--format", "pretty", "map", "summary"]);
+    let out = run(&["--format", "pretty", "symbols", "src/main.rs"]);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     // Pretty JSON is multi-line; compact is single-line.
@@ -139,7 +119,7 @@ fn pretty_format_produces_multiline_output() {
 
 #[test]
 fn quiet_mode_suppresses_stdout_for_success() {
-    let out = run(&["--quiet", "map", "summary"]);
+    let out = run(&["--quiet", "symbols", "src/main.rs"]);
     assert!(out.status.success());
     assert!(
         out.stdout.is_empty(),
@@ -464,13 +444,13 @@ fn an_unreadable_subtree_is_reported_as_io_rather_than_as_absence() {
         "{answer}"
     );
     assert_eq!(
-        code_of(&["--format", "compact", "map", "file", "blocked/b.rs"]),
+        code_of(&["--format", "compact", "symbols", "blocked/b.rs"]),
         "io"
     );
 
     // A path that genuinely is not there still reads as not there.
     assert_eq!(
-        code_of(&["--format", "compact", "map", "file", "nope.rs"]),
+        code_of(&["--format", "compact", "symbols", "nope.rs"]),
         "not_found"
     );
 
@@ -529,12 +509,6 @@ fn a_capped_list_names_the_cap_that_cut_it() {
     )
     .unwrap();
     std::fs::write(dir.path().join("lib.rs"), "fn four() {}\n").unwrap();
-    // Entrypoints are the ones a manifest declares.
-    std::fs::write(
-        dir.path().join("Cargo.toml"),
-        "[package]\nname = \"capped\"\n[lib]\npath = \"lib.rs\"\n[[bin]]\nname = \"capped\"\npath = \"main.rs\"\n",
-    )
-    .unwrap();
     std::fs::create_dir_all(dir.path().join(".symora")).unwrap();
     let run = |args: &[&str]| {
         json_ok(
@@ -542,26 +516,16 @@ fn a_capped_list_names_the_cap_that_cut_it() {
             &[&["--format", "compact", "--deterministic"], args].concat(),
         )
     };
-    let cases: [(&[&str], &str); 3] = [
-        (&["symbols", "main.rs"], ""),
-        (&["search", "symbols", "*"], ""),
-        (&["map", "summary"], "/entrypoints"),
-    ];
-    for (args, list) in cases {
+    for args in [&["symbols", "main.rs"][..], &["search", "symbols", "*"]] {
         let whole = run(args);
-        let count = whole
-            .pointer(&format!("{list}/count"))
-            .unwrap()
-            .as_u64()
-            .unwrap();
+        let count = whole["count"].as_u64().unwrap();
         assert!(count > 1, "{args:?}: {whole}");
         let cut = run(&[args, &["--limit", "1"]].concat());
-        let section = cut.pointer(list).unwrap();
-        assert_eq!(section["truncated"], true, "{args:?}: {cut}");
+        assert_eq!(cut["truncated"], true, "{args:?}: {cut}");
         let expected =
             format!("--limit cut this list at 1 of {count}; pass --limit {count} to list them all");
         assert!(
-            section["hints"]
+            cut["hints"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -569,8 +533,7 @@ fn a_capped_list_names_the_cap_that_cut_it() {
             "{args:?}: {cut}"
         );
         let all = run(&[args, &["--limit", &count.to_string()]].concat());
-        let section = all.pointer(list).unwrap();
-        assert!(section.get("truncated").is_none(), "{args:?}: {all}");
+        assert!(all.get("truncated").is_none(), "{args:?}: {all}");
     }
 }
 
@@ -664,7 +627,6 @@ fn a_file_that_is_not_there_is_refused_by_the_path_given() {
         &["callers", "packages/nope.py:1:5"],
         &["context", "packages/nope.py:1"],
         &["symbols", "packages/nope.py"],
-        &["map", "file", "packages/nope.py"],
         &[
             "edit",
             "delete",
@@ -687,7 +649,7 @@ fn a_file_that_is_not_there_is_refused_by_the_path_given() {
         assert!(
             json["error"]["hint"]
                 .as_str()
-                .is_some_and(|hint| hint.contains("symora map summary")),
+                .is_some_and(|hint| hint.contains("rg --files -g 'nope.py'")),
             "{args:?}: {json}"
         );
     }
@@ -5574,437 +5536,6 @@ fn a_symbol_answer_publishes_the_relevance_it_was_ordered_by() {
     );
 }
 
-/// `map` answers orientation questions — what a project's entrypoints are,
-/// what a directory holds, what sits beside a file — and each is a list the
-/// `--limit` cuts. A list that reports only what survived reads as the whole
-/// set, and the cut is invisible precisely when it matters: the reader who
-/// would have raised the limit is the one who cannot tell there is more.
-#[cfg(unix)]
-#[test]
-fn a_map_list_says_how_much_the_limit_cut_from_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    for i in 0..15 {
-        let pkg = root.join(format!("pkg_{i:02}"));
-        std::fs::create_dir(&pkg).unwrap();
-        std::fs::write(pkg.join("__main__.py"), "def run():\n    return 1\n").unwrap();
-    }
-    let flat = root.join("flat");
-    std::fs::create_dir(&flat).unwrap();
-    for i in 0..20 {
-        std::fs::write(flat.join(format!("f_{i:02}.py")), "VALUE = 1\n").unwrap();
-    }
-
-    let summary = json_ok(
-        root,
-        &["--format", "compact", "map", "summary", "--limit", "5"],
-    );
-    assert_eq!(summary["entrypoints"]["count"], 15, "{summary}");
-    assert_eq!(summary["entrypoints"]["showing"], 5, "{summary}");
-    assert_eq!(summary["entrypoints"]["truncated"], true, "{summary}");
-    assert_eq!(summary["top_directories"]["count"], 16, "{summary}");
-    assert_eq!(summary["top_directories"]["showing"], 5, "{summary}");
-
-    let file = json_ok(
-        root,
-        &["--format", "compact", "map", "file", "flat/f_00.py"],
-    );
-    assert_eq!(file["siblings"]["count"], 19, "{file}");
-    assert_eq!(file["siblings"]["showing"], 8, "{file}");
-}
-
-/// A workspace's packages are what its manifests list, each a row of its
-/// own: a workspace under one directory is otherwise one `top_directories`
-/// row holding all of them.
-#[cfg(unix)]
-#[test]
-fn map_summary_lists_the_packages_workspace_manifests_declare() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let write = |path: &str, content: &str| {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    };
-    let packages = |summary: &serde_json::Value| {
-        summary["packages"]["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|package| {
-                format!(
-                    "{} {} {} {}",
-                    package["path"].as_str().unwrap(),
-                    package["name"].as_str().unwrap_or("-"),
-                    package["manifest"].as_str().unwrap(),
-                    package["file_count"]
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-
-    // No workspace manifest: no packages row at all, rather than an empty
-    // list that would read as a workspace of none.
-    write("Cargo.toml", "[package]\nname = \"solo\"\n");
-    write("src/lib.rs", "pub fn f() {}\n");
-    let solo = json_ok(root, &["--deterministic", "map", "summary"]);
-    assert!(solo.get("packages").is_none(), "{solo}");
-
-    write(
-        "Cargo.toml",
-        "[workspace]\nmembers = [\"crates/*\"]\nexclude = [\"crates/skip\"]\n",
-    );
-    std::fs::remove_file(root.join("src/lib.rs")).unwrap();
-    write("crates/a/Cargo.toml", "[package]\nname = \"crate-a\"\n");
-    write("crates/a/src/lib.rs", "pub fn a() {}\n");
-    write("crates/a/src/extra.rs", "pub fn x() {}\n");
-    write("crates/skip/Cargo.toml", "[package]\nname = \"skipped\"\n");
-    write("crates/skip/src/lib.rs", "pub fn s() {}\n");
-    write(
-        "crates/a/tests/fixture/Cargo.toml",
-        "[workspace]\nmembers = [\"*\"]\n",
-    );
-
-    // A flow sequence over several lines, which a line reading takes for
-    // no packages at all.
-    write(
-        "pnpm-workspace.yaml",
-        "packages: [\n  'web/*',\n  '!web/old'\n  ]\n",
-    );
-    write("package.json", "{\"private\": true}\n");
-    write("web/app/package.json", "{\"name\": \"@acme/app\"}\n");
-    write("web/app/index.ts", "export const a = 1;\n");
-    write("web/old/package.json", "{\"name\": \"old\"}\n");
-
-    write(
-        "py/pyproject.toml",
-        "[project]\nname = \"py-root\"\n[tool.uv.workspace]\nmembers = [\"libs/*\"]\n",
-    );
-    write("py/libs/one/pyproject.toml", "[project]\nname = \"one\"\n");
-    write("py/libs/one/src/one/__init__.py", "");
-    write("py/tool.py", "X = 1\n");
-
-    write("go.work", "go 1.22\n\nuse (\n\t`./svc` // the service\n)\n");
-    write("svc/go.mod", "module example.com/svc\n");
-    write("svc/main.go", "package main\n\nfunc main() {}\n");
-
-    let summary = json_ok(root, &["--deterministic", "map", "summary"]);
-    assert_eq!(
-        packages(&summary),
-        [
-            "crates/a crate-a Cargo.toml 2",
-            "py py-root pyproject.toml 1",
-            "py/libs/one one pyproject.toml 1",
-            "svc example.com/svc go.mod 1",
-            "web/app @acme/app package.json 1",
-        ],
-        "{summary}"
-    );
-
-    // A manifest that does not parse is named, not taken for no workspace.
-    let says = |summary: &serde_json::Value, opening: &str| {
-        summary["hints"].as_array().is_some_and(|hints| {
-            hints
-                .iter()
-                .any(|hint| hint.as_str().is_some_and(|hint| hint.starts_with(opening)))
-        })
-    };
-    write("Cargo.toml", "[workspace\n");
-    let broken = json_ok(root, &["--deterministic", "map", "summary"]);
-    assert!(says(&broken, "Cargo.toml could not be parsed"), "{broken}");
-    write("go.work", "go 1.22\n\nuse (\n\t./svc\n");
-    let broken = json_ok(root, &["--deterministic", "map", "summary"]);
-    assert!(says(&broken, "go.work could not be parsed"), "{broken}");
-
-    // A flow sequence closed at the margin, which pnpm reads.
-    let pnpm = tempfile::tempdir().unwrap();
-    std::fs::write(pnpm.path().join("package.json"), "{\"name\": \"root\"}\n").unwrap();
-    std::fs::create_dir_all(pnpm.path().join("packages/a")).unwrap();
-    std::fs::write(
-        pnpm.path().join("packages/a/package.json"),
-        "{\"name\": \"@x/a\"}\n",
-    )
-    .unwrap();
-    std::fs::write(
-        pnpm.path().join("pnpm-workspace.yaml"),
-        "packages: [\n  \"packages/*\"\n]\n",
-    )
-    .unwrap();
-    let listed = json_ok(pnpm.path(), &["--deterministic", "map", "summary"]);
-    assert_eq!(
-        packages(&listed),
-        [". root package.json 0", "packages/a @x/a package.json 0"],
-        "{listed}"
-    );
-
-    // A pnpm-workspace.yaml declares a workspace whether or not it parses:
-    // its root is still a package, and what it lists is said to be unread.
-    std::fs::write(
-        pnpm.path().join("pnpm-workspace.yaml"),
-        "packages:\n\t- \"packages/*\"\n",
-    )
-    .unwrap();
-    let broken = json_ok(pnpm.path(), &["--deterministic", "map", "summary"]);
-    assert!(
-        says(
-            &broken,
-            "pnpm-workspace.yaml could not be parsed (tabs disallowed within this context \
-             (block indentation) at line 2, column 2), so what it declares is not listed."
-        ),
-        "{broken}"
-    );
-    assert_eq!(broken["packages"]["items"][0]["name"], "root", "{broken}");
-}
-
-/// An entrypoint is what a manifest or the language's build declares one —
-/// a Cargo target, a Python script or `__main__.py`, a `package.json` `bin`
-/// or `main`, a Go `main` package — never a file whose name looks like one.
-#[cfg(unix)]
-#[test]
-fn map_summary_lists_the_entrypoints_manifests_declare() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let write = |path: &str, content: &str| {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    };
-    write(
-        "Cargo.toml",
-        "[package]\nname = \"my-tool\"\n\n[[bin]]\nname = \"extra\"\npath = \"tools/extra.rs\"\n",
-    );
-    write("src/lib.rs", "pub fn f() {}\n");
-    write("src/main.rs", "fn main() {}\n");
-    write("src/bin/helper.rs", "fn main() {}\n");
-    write("tools/extra.rs", "fn main() {}\n");
-    write(
-        "py/pyproject.toml",
-        "[project]\nname = \"py\"\n[project.scripts]\nrun-py = \"py_app.cli:main\"\n\
-         gone = \"py_app.missing:main\"\n",
-    );
-    write("py/src/py_app/__init__.py", "");
-    write("py/src/py_app/cli.py", "def main(): pass\n");
-    write("py/src/py_app/__main__.py", "");
-    write(
-        "js/package.json",
-        "{\"name\": \"@acme/js\", \"main\": \"./lib/index.js\", \"bin\": {\"js-run\": \"bin/run.js\"}}\n",
-    );
-    write("js/lib/index.js", "module.exports = 1;\n");
-    write("js/bin/run.js", "require('../lib');\n");
-    write("cmd/serve/main.go", "package main\n\nfunc main() {}\n");
-    write("internal/main.go", "package internal\n");
-    // Names that look like a start and are declared as none.
-    write("app.py", "app = 1\n");
-    write("web/server.ts", "export const s = 1;\n");
-
-    let summary = json_ok(
-        root,
-        &["--deterministic", "map", "summary", "--limit", "20"],
-    );
-    let entrypoints: Vec<_> = summary["entrypoints"]["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| {
-            format!(
-                "{} {} {}",
-                entry["file"].as_str().unwrap(),
-                entry["kind"].as_str().unwrap(),
-                entry["name"].as_str().unwrap_or("-")
-            )
-        })
-        .collect();
-    assert_eq!(
-        entrypoints,
-        [
-            "cmd/serve/main.go bin -",
-            "js/bin/run.js bin js-run",
-            "js/lib/index.js lib @acme/js",
-            "py/src/py_app/__main__.py main_module py_app",
-            "py/src/py_app/cli.py script run-py",
-            "src/bin/helper.rs bin helper",
-            "src/lib.rs lib my_tool",
-            "src/main.rs bin my-tool",
-            "tools/extra.rs bin extra",
-        ],
-        "{summary}"
-    );
-    // A declaration naming no file is said, not dropped.
-    assert!(
-        summary["hints"][0]
-            .as_str()
-            .is_some_and(|hint| hint.contains("py/pyproject.toml script gone")),
-        "{summary}"
-    );
-}
-
-/// `map file` names a file's tests by evidence: an import naming it, its
-/// package's build, a region its language compiles only under test. A file
-/// sharing its name is none of those — in a workspace several packages hold
-/// a `deadline.py`, and listing their tests beside this one's reads as
-/// "related" while it is not.
-#[cfg(unix)]
-#[test]
-fn map_file_names_the_tests_that_import_a_file_and_no_namesake() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
-    let write = |path: &str, content: &str| {
-        let path = root.join(path);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, content).unwrap();
-    };
-    write("core/src/app/__init__.py", "");
-    write("core/src/app/deadline.py", "LIMIT = 1\n");
-    write("other/src/other/__init__.py", "");
-    write("other/src/other/deadline.py", "LIMIT = 2\n");
-    write("tests/__init__.py", "");
-    write(
-        "tests/test_budget.py",
-        "def test_limit():\n    from app.deadline import LIMIT\n    assert LIMIT\n",
-    );
-    write("tests/test_submodule.py", "from app import deadline\n");
-    write("tests/test_relative.py", "from .helpers import deadline\n");
-    write("tests/helpers/__init__.py", "");
-    write("tests/helpers/deadline.py", "");
-    write("tests/test_other.py", "from other.deadline import LIMIT\n");
-    // Spelled in a comment and a string, and sharing the file's name: no import.
-    write(
-        "tests/test_deadline.py",
-        "# app.deadline\nTEXT = \"from app.deadline import LIMIT\"\n",
-    );
-
-    write("web/src/util.ts", "export const u = 1;\n");
-    write("web/src/util.test.ts", "import { u } from './util';\n");
-    write(
-        "web/test/other.test.ts",
-        "import { u } from '../src/util.js';\n",
-    );
-    write("web/test/alias.test.ts", "import { u } from '@app/util';\n");
-
-    write("go.mod", "module example.com/m\n\ngo 1.22\n");
-    write("store/store.go", "package store\n");
-    write("store/store_test.go", "package store\n");
-    write(
-        "api/api_test.go",
-        "package api\n\nimport \"example.com/m/store\"\n",
-    );
-    write(
-        "api/other_test.go",
-        "package api\n\nimport \"example.com/m/storex\"\n",
-    );
-
-    write(
-        "src/main/java/com/x/Foo.java",
-        "package com.x;\npublic class Foo {}\n",
-    );
-    write(
-        "src/test/java/com/y/BarTest.java",
-        "package com.y;\nimport com.x.Foo;\nclass BarTest {}\n",
-    );
-    write(
-        "src/test/java/com/y/BazTest.java",
-        "package com.y;\nimport com.x.Foobar;\nclass BazTest {}\n",
-    );
-
-    write(
-        "src/lib.rs",
-        "pub fn f() {}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() {}\n}\n",
-    );
-    write("lib/a.rb", "def a; end\n");
-
-    // A pubspec read as YAML, here a flow mapping no line of which starts
-    // with `name:`.
-    write(
-        "dart/pubspec.yaml",
-        "{name: dart_pkg, environment: {sdk: '>=3.0.0 <4.0.0'}}\n",
-    );
-    write("dart/lib/src/util.dart", "int util() => 1;\n");
-    write(
-        "dart/test/util_test.dart",
-        "import 'package:dart_pkg/src/util.dart';\n",
-    );
-    // A go.mod that does not read is said, not taken for no module.
-    write("broken/go.mod", "module \"example.com/broken\n");
-    write("broken/b.go", "package broken\n");
-    write("broken/b_test.go", "package broken\n");
-
-    let tests = |file: &str| {
-        let value = json_ok(root, &["--deterministic", "map", "file", file]);
-        let tests = value["tests"].clone();
-        assert!(tests["hints"][0].is_string(), "{value}");
-        tests["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|item| {
-                let mut row = format!(
-                    "{} {}",
-                    item["file"].as_str().unwrap(),
-                    item["evidence"].as_str().unwrap()
-                );
-                if let Some(line) = item["line"].as_u64() {
-                    row.push_str(&format!(" {line}-{}", item["end_line"]));
-                }
-                row
-            })
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(
-        tests("core/src/app/deadline.py"),
-        [
-            "tests/test_budget.py imports",
-            "tests/test_submodule.py imports"
-        ]
-    );
-    assert_eq!(
-        tests("other/src/other/deadline.py"),
-        ["tests/test_other.py imports"]
-    );
-    assert_eq!(
-        tests("tests/helpers/deadline.py"),
-        ["tests/test_relative.py imports"]
-    );
-    assert_eq!(
-        tests("web/src/util.ts"),
-        [
-            "web/src/util.test.ts imports",
-            "web/test/other.test.ts imports"
-        ]
-    );
-    assert_eq!(
-        tests("store/store.go"),
-        [
-            "store/store_test.go same_package",
-            "api/api_test.go imports_package"
-        ]
-    );
-    assert_eq!(
-        tests("src/main/java/com/x/Foo.java"),
-        ["src/test/java/com/y/BarTest.java imports"]
-    );
-    assert_eq!(tests("src/lib.rs"), ["src/lib.rs test_region 3-7"]);
-    assert_eq!(
-        tests("dart/lib/src/util.dart"),
-        ["dart/test/util_test.dart imports"]
-    );
-    assert_eq!(tests("broken/b.go"), ["broken/b_test.go same_package"]);
-    let broken = json_ok(root, &["--deterministic", "map", "file", "broken/b.go"]);
-    assert!(
-        broken["tests"]["hints"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|hint| hint
-                .as_str()
-                .is_some_and(|hint| hint.starts_with("broken/go.mod could not be read"))),
-        "{broken}"
-    );
-
-    // A language no reading covers says so, rather than "no tests".
-    let ruby = json_ok(root, &["--deterministic", "map", "file", "lib/a.rb"]);
-    assert_eq!(ruby["tests"]["error"]["code"], "unsupported", "{ruby}");
-}
-
 #[cfg(unix)]
 #[test]
 fn doctor_server_env_preserves_json_shape() {
@@ -7400,14 +6931,14 @@ fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
     );
     let first = found["items"][0]["file"].clone();
     assert!(first.as_str().unwrap().starts_with(directory), "{found}");
-    let map_file = found["next_commands"]
+    let listing = found["next_commands"]
         .as_array()
         .unwrap()
         .iter()
         .filter_map(serde_json::Value::as_str)
-        .find(|command| command.starts_with("symora map file "))
+        .find(|command| command.starts_with("symora symbols "))
         .expect("file follow-up");
-    assert_eq!(execute_followup(map_file)["file"], first);
+    assert_eq!(execute_followup(listing)["items"][0]["file"], first);
 
     // Only a language server lists what a style sheet declares, and none is
     // asked here, so the answer advises the same search without the flag.

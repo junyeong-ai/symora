@@ -179,16 +179,6 @@ impl LspError {
         }
     }
 
-    pub fn is_cancelled(&self) -> bool {
-        matches!(self, Self::RequestCancelled)
-            || matches!(self, Self::ServerError { code, .. } if *code == error_codes::REQUEST_CANCELLED)
-    }
-
-    /// True when the failure is a permanent capability statement — the
-    /// server does not implement the requested method, whether declared
-    /// statically (the capability table's `FeatureNotSupported`) or at
-    /// runtime (JSON-RPC `MethodNotFound`). The counterpart to
-    /// `is_recoverable`: retrying can never succeed.
     pub fn is_unsupported(&self) -> bool {
         matches!(self, Self::FeatureNotSupported { .. })
             || matches!(self, Self::ServerError { code, .. } if *code == error_codes::METHOD_NOT_FOUND)
@@ -222,15 +212,6 @@ impl LspError {
         matches!(self, Self::ServerError { message, .. }
             if message.to_lowercase().contains("shutdown")
                || message.to_lowercase().contains("server stopped"))
-    }
-
-    pub fn affected_language(&self) -> Option<Language> {
-        match self {
-            Self::ServerTerminated { language, .. } => Some(*language),
-            Self::FeatureNotSupported { language, .. } => Some(*language),
-            Self::Indexing { language } => Some(*language),
-            _ => None,
-        }
     }
 
     pub fn feature_not_supported(
@@ -332,7 +313,6 @@ mod tests {
             established: false,
         };
         assert!(err.is_recoverable());
-        assert_eq!(err.affected_language(), Some(Language::Rust));
         assert_eq!(err.error_code(), -32099);
     }
 
@@ -399,20 +379,17 @@ mod tests {
             suggestion: "Use find references".to_string(),
         };
         assert!(!err.is_recoverable());
-        assert_eq!(err.affected_language(), Some(Language::Python));
     }
 
     #[test]
     fn test_cancelled_error() {
         let err = LspError::RequestCancelled;
-        assert!(err.is_cancelled());
         assert!(err.is_recoverable());
 
         let server_cancelled = LspError::ServerError {
             code: -32800,
             message: "cancelled".to_string(),
         };
-        assert!(server_cancelled.is_cancelled());
         assert!(server_cancelled.is_recoverable());
     }
 

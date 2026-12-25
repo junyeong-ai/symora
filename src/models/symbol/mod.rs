@@ -66,23 +66,6 @@ impl Symbol {
         }
     }
 
-    /// The body from the line that names the symbol, where its signature and
-    /// visibility are written, past the lines its declaration opens with.
-    pub fn body_from_name(&self) -> Option<&str> {
-        let body = self.body.as_deref()?;
-        match self
-            .location
-            .line
-            .checked_sub(self.location.effective_start().0)?
-        {
-            0 => Some(body),
-            above => body
-                .match_indices('\n')
-                .nth(above as usize - 1)
-                .map(|(newline, _)| &body[newline + 1..]),
-        }
-    }
-
     pub fn new(name: String, kind: SymbolKind, location: Location) -> Self {
         Self {
             name,
@@ -754,7 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn a_body_spans_the_declaration_and_reads_from_its_name() {
+    fn a_body_spans_the_declaration_with_the_lines_it_opens_with() {
         let content = "import functools\n\n\n@functools.cache\n@other\ndef top():\n    return 2\n\n\n\
                        def plain():\n    return 1\n";
         let at = |name: &str, line, start, end| {
@@ -772,11 +755,7 @@ mod tests {
             Some("@functools.cache\n@other\ndef top():\n    return 2")
         );
         assert_eq!(
-            symbols[0].body_from_name(),
-            Some("def top():\n    return 2")
-        );
-        assert_eq!(
-            symbols[1].body_from_name(),
+            symbols[1].body.as_deref(),
             Some("def plain():\n    return 1")
         );
     }
