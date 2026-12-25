@@ -40,7 +40,8 @@ pub struct FileSymbols {
     /// The language server's tree, where the grammar's reading answered a
     /// path ([`declared_addressing`]) or a line ([`declared_at_line`]) that
     /// tree holds nothing on, which can still hold the same declaration
-    /// under another path or kind.
+    /// under another path or kind. Absent as well where the server was not
+    /// asked ([`declared_source`]).
     pub served: Option<Vec<Symbol>>,
     /// Why the language server's tree is absent from an answer the grammar
     /// gave in its stead ([`declared_in`]): what asking the server returned.
@@ -55,30 +56,37 @@ impl FileSymbols {
     ///
     /// The server's own tree places each of its symbols where it reads it.
     /// A declaration the grammar answered for is the symbol that tree holds
-    /// at its position, where the answer kept the tree ([`Self::served`]),
-    /// if that symbol names it ([`names_one`]): clangd reads the qualifier
-    /// where the grammar places `Widget::set` as class `Widget`, and its own
-    /// `set` as the member. Otherwise the grammar's position serves if a
+    /// at its position, if that symbol names it ([`names_one`]): clangd reads
+    /// the qualifier where the grammar places `Widget::set` as class
+    /// `Widget`, and its own `set` as the member. The tree is the one the
+    /// answer kept ([`Self::served`]), or is asked for here where the server
+    /// was not asked before. Otherwise the grammar's position serves if a
     /// definition the server names there is the same declaration — an outline
     /// may hold an overloaded function by its implementation alone — and
-    /// nothing does where each
-    /// is another: the analyzer reads the `(` where the grammar places a
-    /// Dart enum's primary constructor as the enum.
-    pub async fn served_as<'a>(
-        &'a self,
+    /// nothing does where each is another: the analyzer reads the `(` where
+    /// the grammar places a Dart enum's primary constructor as the enum.
+    pub async fn served_as(
+        &self,
         lsp: &dyn LspService,
         file: &Path,
-        symbol: &'a Symbol,
-    ) -> Result<Option<&'a Symbol>, LspError> {
+        symbol: &Symbol,
+    ) -> Result<Option<Symbol>, LspError> {
         if self.backend == SymbolBackend::Document {
-            return Ok(Some(symbol));
+            return Ok(Some(symbol.clone()));
         }
         let (line, column) = (symbol.location.line, symbol.location.column);
-        if let Some(served) = &self.served
+        let asked = match (&self.served, &self.unserved) {
+            (None, None) => lsp
+                .find_symbols(file, FindSymbolsOptions::default())
+                .await
+                .ok(),
+            _ => None,
+        };
+        if let Some(served) = self.served.as_ref().or(asked.as_ref())
             && let SymbolResolution::Match(alike) = column_addressed_symbol(served, line, column)
             && names_one(alike, symbol, &self.symbols)
         {
-            return Ok(Some(alike));
+            return Ok(Some(alike.clone()));
         }
         let Some(definition) = lsp.goto_definition(file, line, column).await?.data else {
             return Ok(None);
@@ -94,7 +102,7 @@ impl FileSymbols {
                         name,
                     )
             })
-            .then_some(symbol))
+            .then(|| symbol.clone()))
     }
 
     /// The references of `symbol`, one of these declarations, asked where
@@ -110,7 +118,7 @@ impl FileSymbols {
         let Some(served) = self.served_as(lsp, file, symbol).await? else {
             return Ok(None);
         };
-        LocationAnalysis::for_symbol(lsp, file, served.clone(), root)
+        LocationAnalysis::for_symbol(lsp, file, served, root)
             .await
             .map(Some)
     }
@@ -172,6 +180,28 @@ pub async fn declared_in(
             ..read
         }),
         None => Err(error),
+    }
+}
+
+/// A file's declarations, read for the source of the ones `addresses` finds:
+/// by the grammar, and by the language server ([`declared_in`]) where the
+/// grammar's reading holds none.
+///
+/// Reading or replacing a declaration's source takes its range alone. The
+/// grammar reads that off the file, as `search symbols` does, where a server
+/// may first have to start, on every call where no daemon can run. One order
+/// for reading and editing makes the source an agent read the source its edit
+/// replaces: a server may start a declaration elsewhere (rust-analyzer's
+/// takes in a plain `//` comment above it).
+pub async fn declared_source(
+    app: &App,
+    file: &Path,
+    options: FindSymbolsOptions,
+    addresses: impl Fn(&[Symbol]) -> bool,
+) -> Result<FileSymbols, LspError> {
+    match read_by_grammar(app, file, &options).await {
+        Some(read) if addresses(&read.symbols) => Ok(read),
+        _ => declared_in(app, file, options).await,
     }
 }
 
@@ -362,6 +392,7 @@ pub async fn read_by_grammar(
     }
     let content = tokio::fs::read_to_string(file).await.ok()?;
     let mut symbols = SymbolExtractor::shared().extract_with_signatures(file, &content, language);
+    Symbol::qualify_shared_paths(&mut symbols);
     if options.include_body {
         Symbol::attach_bodies(&mut symbols, &content);
     }

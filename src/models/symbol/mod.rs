@@ -189,30 +189,47 @@ impl Symbol {
     /// act on exactly one of them already refuses an ambiguous path and names
     /// the candidates with their positions.
     fn assign_discriminators(symbols: &mut [Symbol]) {
-        use std::collections::HashMap;
-
-        let mut kinds_by_name: HashMap<String, Vec<SymbolKind>> = HashMap::new();
-        for symbol in symbols.iter() {
-            kinds_by_name
-                .entry(symbol.name.clone())
-                .or_default()
-                .push(symbol.kind);
-        }
-
-        for symbol in symbols.iter_mut() {
-            let kinds = kinds_by_name
-                .get(&symbol.name)
-                .map(Vec::as_slice)
-                .unwrap_or_default();
-            let identifies = !symbol.name.is_empty()
-                && kinds.len() > 1
-                && kinds.iter().filter(|k| **k == symbol.kind).count() == 1;
-            symbol.discriminator = identifies.then_some(symbol.kind);
-
+        let identified = Self::identified_by_kind(symbols, |symbol| &symbol.name);
+        for (symbol, identified) in symbols.iter_mut().zip(identified) {
+            symbol.discriminator = identified.then_some(symbol.kind);
             if !symbol.children.is_empty() {
                 Self::assign_discriminators(&mut symbol.children);
             }
         }
+    }
+
+    /// Give each symbol of a flat reading, which carries its containment in
+    /// its path alone, the path a tree would: [`Self::assign_discriminators`]
+    /// among the symbols that share one.
+    pub fn qualify_shared_paths(symbols: &mut [Symbol]) {
+        let identified = Self::identified_by_kind(symbols, Self::path);
+        for (symbol, identified) in symbols.iter_mut().zip(identified) {
+            if identified {
+                symbol.name_path = Some(format!("{}[{}]", symbol.path(), symbol.kind));
+            }
+        }
+    }
+
+    /// Whether each symbol shares its `key` with others and is the only one
+    /// of its kind among them.
+    fn identified_by_kind(symbols: &[Symbol], key: impl Fn(&Symbol) -> &str) -> Vec<bool> {
+        let mut kinds_by_key: std::collections::HashMap<&str, Vec<SymbolKind>> =
+            std::collections::HashMap::new();
+        for symbol in symbols {
+            kinds_by_key
+                .entry(key(symbol))
+                .or_default()
+                .push(symbol.kind);
+        }
+        symbols
+            .iter()
+            .map(|symbol| {
+                let kinds = &kinds_by_key[key(symbol)];
+                !symbol.name.is_empty()
+                    && kinds.len() > 1
+                    && kinds.iter().filter(|kind| **kind == symbol.kind).count() == 1
+            })
+            .collect()
     }
 
     pub fn path(&self) -> &str {

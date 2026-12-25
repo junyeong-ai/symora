@@ -735,14 +735,14 @@ async fn check_dangling_references(
             crate::cli::analysis::member_reach_hint_of(
                 app.lsp.as_ref(),
                 file,
-                symbol,
+                &symbol,
                 app.output.root(),
             )
             .await,
         ));
     }
     let supertypes = Supertypes::new(app.lsp.as_ref(), app.output.root());
-    let above = supertypes.uncounted(file, symbol, Given::References).await;
+    let above = supertypes.uncounted(file, &symbol, Given::References).await;
     let uncounted = supertypes.hints(&[above]);
     section.hints.extend(uncounted.iter().cloned());
     let refs_command = format!(

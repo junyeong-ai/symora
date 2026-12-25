@@ -120,16 +120,17 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
         exclude_kinds: exclude_kinds.as_deref(),
         structural: args.structural,
     };
+    let addresses = |symbols: &[Symbol]| !filter.matches(symbols).is_empty();
     // A path names declarations whichever reading holds them; a listing
-    // without one lists the tree the server gives, in its own kinds.
-    let answer = match args.symbol {
-        Some(_) => {
-            crate::cli::declared_addressing(app, &abs_path, options, |symbols| {
-                !filter.matches(symbols).is_empty()
-            })
-            .await
+    // without one lists the tree the server gives, in its own kinds. A
+    // declaration's source holds what it nests, which signatures list from
+    // the tree, and counting references asks the server in any case.
+    let answer = match (args.symbol.as_ref(), source) {
+        (Some(_), SymbolSource::Body) if !args.refs => {
+            crate::cli::declared_source(app, &abs_path, options, addresses).await
         }
-        None => crate::cli::declared_in(app, &abs_path, options).await,
+        (Some(_), _) => crate::cli::declared_addressing(app, &abs_path, options, addresses).await,
+        (None, _) => crate::cli::declared_in(app, &abs_path, options).await,
     };
     match answer {
         Ok(answer) => {

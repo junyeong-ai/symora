@@ -4439,8 +4439,8 @@ fn an_impl_block_is_an_impl_wherever_the_grammar_answers() {
     assert_eq!(
         rows(&listed),
         [
-            row("Circle", "struct", 1),
-            row("Circle", "impl", 3),
+            row("Circle[struct]", "struct", 1),
+            row("Circle[impl]", "impl", 3),
             row("Circle/area", "method", 4),
         ],
         "{listed}"
@@ -4454,7 +4454,11 @@ fn an_impl_block_is_an_impl_wherever_the_grammar_answers() {
             repo,
             &[&["--deterministic", "symbols", "lib.rs"][..], args].concat(),
         );
-        assert_eq!(rows(&page), [row("Circle", "impl", 3)], "{args:?}: {page}");
+        assert_eq!(
+            rows(&page),
+            [row("Circle[impl]", "impl", 3)],
+            "{args:?}: {page}"
+        );
     }
 
     let found = json_ok(
@@ -6501,6 +6505,50 @@ fn a_workspace_search_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() 
     assert!(output.status.success(), "{answer}");
     assert_eq!(answer["count"], 2, "{answer}");
     assert_eq!(answer["items"][0]["file"], "svc.go", "{answer}");
+}
+
+/// Reading a declaration's source and replacing it by its path take the
+/// grammar alone: no language server starts for either, where listing the file
+/// asks one.
+#[cfg(unix)]
+#[test]
+fn a_declarations_source_is_read_and_replaced_without_a_server() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.py"), "def one():\n    return 1\n").unwrap();
+    std::fs::create_dir(dir.join(".symora")).unwrap();
+    std::fs::write(
+        dir.join(".symora/config.toml"),
+        "[lsp.servers.python]\ncommand = \"sh\"\nargs = [\"-c\", \"touch started\"]\n",
+    )
+    .unwrap();
+    let started = || dir.join("started").exists();
+
+    let read = json_ok(dir, &["symbols", "a.py", "--symbol", "one", "--body"]);
+    assert_eq!(
+        read["items"][0]["body"], "def one():\n    return 1",
+        "{read}"
+    );
+    json_ok(
+        dir,
+        &[
+            "edit",
+            "replace-body",
+            "a.py",
+            "--symbol",
+            "one",
+            "--body",
+            "def one():\n    return 2",
+        ],
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("a.py")).unwrap(),
+        "def one():\n    return 2\n"
+    );
+    assert!(!started());
+
+    json_ok(dir, &["symbols", "a.py"]);
+    assert!(started(), "the listing asks the configured server");
 }
 
 /// A declaration the grammar reads and the language server's tree lacks — the

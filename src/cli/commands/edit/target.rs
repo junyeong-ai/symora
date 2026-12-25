@@ -10,7 +10,7 @@ use crate::app::App;
 use crate::cli::ParsedLocation;
 use crate::cli::response::LineRange;
 use crate::cli::utils::{declared_with, shell_arg};
-use crate::cli::{FileSymbols, declared_addressing, declared_at, declared_at_line};
+use crate::cli::{FileSymbols, declared_at, declared_at_line, declared_source};
 use crate::error::LspError;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::Symbol;
@@ -114,7 +114,7 @@ pub(crate) fn resolve_file_path(app: &App, target: impl AsRef<Path>) -> Result<P
 /// resolution stays unit-tested without an LSP round-trip.
 async fn find_symbol_by_path(app: &App, file: PathBuf, pattern: &str) -> Result<Addressed> {
     let expected_hash = crate::infra::hash_content(&fs::read_to_string(&file)?);
-    let declared = declared_addressing(
+    let declared = declared_source(
         app,
         &file,
         FindSymbolsOptions::default().with_depth(10),
@@ -231,7 +231,7 @@ impl Addressed {
 
     /// The symbol the language server reads as the addressed declaration,
     /// which its references are asked at ([`FileSymbols::served_as`]).
-    pub(super) async fn served(&self, app: &App) -> Result<Option<&Symbol>, LspError> {
+    pub(super) async fn served(&self, app: &App) -> Result<Option<Symbol>, LspError> {
         self.declared
             .served_as(app.lsp.as_ref(), &self.file, &self.symbol)
             .await
