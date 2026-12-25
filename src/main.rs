@@ -6,14 +6,6 @@ use symora::app::App;
 use symora::cli::commands::daemon::{DaemonArgs, DaemonCommand};
 use symora::cli::{Cli, Commands, OutputOptions};
 
-// jemalloc keeps fragmentation flat under the LSP fan-out and parsing
-// workload that dominates Symora. The cfg gate matches the optional
-// dependency in Cargo.toml so Windows / msvc builds fall back to the
-// system allocator without losing functionality.
-#[cfg(all(not(target_env = "msvc"), not(target_os = "windows")))]
-#[global_allocator]
-static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
-
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let verbose = args.iter().any(|a| a == "-v" || a == "--verbose");
