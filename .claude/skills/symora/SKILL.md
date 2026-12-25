@@ -18,12 +18,13 @@ symora search symbols AuthService --body                       # the same, file 
 symora symbols src/auth.py --depth 1 --refs                    # a file's declarations and their reference counts
 symora refs src/auth.py:42
 symora context src/auth.py:42 --all                            # callers, callees, types and tests of one declaration
-symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches; test_files are the tests to run
+symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches, and the tests that reference it
 ```
 
 - `search symbols` finds declarations by name in the files as they are now, so a zero with neither `incomplete` nor `coverage_gaps` means none has that name. Use `rg` for any other text.
 - `refs`, `callers`, `callees`, `implementations`, `context` and `impact` read `file:line` as the declaration on that line or around it. `def`, `hover`, `typedef` and `rename` need the column the name starts at.
 - Only `symbols` and `edit` take `--symbol`: a name, `Class/method`, `*/method` or a returned `name_path`. A trailing `[kind]` chooses among same-named declarations: `Svc[class]` rather than its constructors, `Circle[impl]` for a Rust `impl` block.
+- `test_files` leaves out a test that reaches the change through another function: run the changed module's own tests too.
 - A grammar and a server can name a kind differently, so a zero under `--kind` proves nothing.
 
 ## Edit

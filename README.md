@@ -45,7 +45,7 @@ symora search symbols AuthService
 | 누가 참조하나? | `symora refs <위치>` |
 | 누가 호출하나? | `symora callers <위치>` |
 | 바꾸면 어디까지 영향을 주나? | `symora impact <위치>` |
-| 내 변경은 어디까지 영향을 주고, 어떤 테스트를 돌려야 하나? | `symora diff-impact` |
+| 내 변경은 어디까지 영향을 주고, 어떤 테스트가 이를 참조하나? | `symora diff-impact` |
 | 선언 하나만 바꾸려면? | `symora edit replace-body <파일> --symbol <경로>` |
 | 이름을 모두 바꾸려면? | `symora rename <위치> <새 이름>` |
 

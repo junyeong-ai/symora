@@ -268,9 +268,10 @@ pub struct TestOutput {
     pub call_site: PositionOutput,
 }
 
-/// The files whose test code holds `test_refs`, the most referring first: what
-/// a test runner is pointed at. A file of production code is among them where
-/// a test region of it holds one.
+/// The files whose test code holds `test_refs`, the most referring first. A
+/// file of production code is among them where a test region of it holds one.
+/// A test that reaches the declaration through another function holds no
+/// reference to it, so its file is not among them.
 pub fn test_files<'a>(
     test_refs: impl IntoIterator<Item = &'a Location>,
     root: &Path,
