@@ -68,7 +68,10 @@ updates:
       include: scope
 
   - package-ecosystem: uv
-    directory: /tests/fixtures/python/monorepo
+    directories:
+      - /tests/fixtures/python/monorepo
+      # The linker of the released Linux binaries.
+      - /.github/zigbuild
     schedule:
       interval: weekly
       day: monday
