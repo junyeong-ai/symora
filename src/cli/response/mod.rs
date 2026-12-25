@@ -622,6 +622,98 @@ fn apply_keep(
     }
 }
 
+/// A position in the shape every output shares: `file`, 1-indexed `line`,
+/// and 1-indexed Unicode-scalar `column` — the name start for a declaration,
+/// ready to pass to the next query — with an optional source snippet. A span
+/// adds `end_line` (inclusive) and `end_column` (exclusive), each present only
+/// where the source states it. An item embeds it with `#[serde(flatten)]`; a
+/// second, related position (`call_site`, `definition`, `target`) nests it,
+/// or nests a [`PositionOutput`] where the item already names its file.
+#[derive(Debug, Clone, Serialize)]
+pub struct LocationOutput {
+    pub file: String,
+    pub line: u32,
+    pub column: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end_column: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snippet: Option<String>,
+    /// Carried from the source [`crate::models::symbol::Location`]: present
+    /// (and `true`) only when `column` is a degraded wire-offset guess (the
+    /// target line was unreadable). Omitted in the common case, so an agent
+    /// trusts the column unless this discloses otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_column: Option<bool>,
+}
+
+impl LocationOutput {
+    /// Create from absolute path, converting to relative when within `root`.
+    /// For a location built from bare coordinates (no source `Location`), the
+    /// column is always a normally-decoded value — never degraded.
+    pub fn from_path(path: &Path, line: u32, column: u32, root: &Path) -> Self {
+        let file = path
+            .strip_prefix(root)
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| path.display().to_string());
+
+        Self {
+            file,
+            line,
+            column,
+            end_line: None,
+            end_column: None,
+            snippet: None,
+            degraded_column: None,
+        }
+    }
+
+    /// Create from a model `Location`, carrying its `degraded_column` flag so
+    /// the disclosure survives to the emitted JSON. The single boundary every
+    /// converter-derived location should cross — a degraded column is only ever
+    /// produced there.
+    pub fn from_location(location: &crate::models::symbol::Location, root: &Path) -> Self {
+        Self {
+            degraded_column: location.degraded_column,
+            ..Self::from_path(&location.file, location.line, location.column, root)
+        }
+    }
+
+    /// [`Self::from_location`] with the end of the location's range, where it
+    /// states one.
+    pub fn span_of(location: &crate::models::symbol::Location, root: &Path) -> Self {
+        Self {
+            end_line: location.end_line,
+            end_column: location.end_column,
+            ..Self::from_location(location, root)
+        }
+    }
+}
+
+/// A position in the file the item it nests in names: a [`LocationOutput`]
+/// without `file`. A caller's or a test's `call_site` lies in its own code,
+/// so the item's own position already states where.
+#[derive(Debug, Clone, Serialize)]
+pub struct PositionOutput {
+    pub line: u32,
+    pub column: u32,
+    /// As on [`LocationOutput`]: present (and `true`) only for a degraded
+    /// wire-offset guess.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub degraded_column: Option<bool>,
+}
+
+impl PositionOutput {
+    pub fn from_location(location: &crate::models::symbol::Location) -> Self {
+        Self {
+            line: location.line,
+            column: location.column,
+            degraded_column: location.degraded_column,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1291,97 +1383,5 @@ mod tests {
         assert_eq!(value["truncated"], true);
         assert!(compact_chars(&value) > 5);
         serde_json::to_string(&value).expect("reduced value must stay serializable");
-    }
-}
-
-/// A position in the shape every output shares: `file`, 1-indexed `line`,
-/// and 1-indexed Unicode-scalar `column` — the name start for a declaration,
-/// ready to pass to the next query — with an optional source snippet. A span
-/// adds `end_line` (inclusive) and `end_column` (exclusive), each present only
-/// where the source states it. An item embeds it with `#[serde(flatten)]`; a
-/// second, related position (`call_site`, `definition`, `target`) nests it,
-/// or nests a [`PositionOutput`] where the item already names its file.
-#[derive(Debug, Clone, Serialize)]
-pub struct LocationOutput {
-    pub file: String,
-    pub line: u32,
-    pub column: u32,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_line: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub end_column: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub snippet: Option<String>,
-    /// Carried from the source [`crate::models::symbol::Location`]: present
-    /// (and `true`) only when `column` is a degraded wire-offset guess (the
-    /// target line was unreadable). Omitted in the common case, so an agent
-    /// trusts the column unless this discloses otherwise.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub degraded_column: Option<bool>,
-}
-
-impl LocationOutput {
-    /// Create from absolute path, converting to relative when within `root`.
-    /// For a location built from bare coordinates (no source `Location`), the
-    /// column is always a normally-decoded value — never degraded.
-    pub fn from_path(path: &Path, line: u32, column: u32, root: &Path) -> Self {
-        let file = path
-            .strip_prefix(root)
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| path.display().to_string());
-
-        Self {
-            file,
-            line,
-            column,
-            end_line: None,
-            end_column: None,
-            snippet: None,
-            degraded_column: None,
-        }
-    }
-
-    /// Create from a model `Location`, carrying its `degraded_column` flag so
-    /// the disclosure survives to the emitted JSON. The single boundary every
-    /// converter-derived location should cross — a degraded column is only ever
-    /// produced there.
-    pub fn from_location(location: &crate::models::symbol::Location, root: &Path) -> Self {
-        Self {
-            degraded_column: location.degraded_column,
-            ..Self::from_path(&location.file, location.line, location.column, root)
-        }
-    }
-
-    /// [`Self::from_location`] with the end of the location's range, where it
-    /// states one.
-    pub fn span_of(location: &crate::models::symbol::Location, root: &Path) -> Self {
-        Self {
-            end_line: location.end_line,
-            end_column: location.end_column,
-            ..Self::from_location(location, root)
-        }
-    }
-}
-
-/// A position in the file the item it nests in names: a [`LocationOutput`]
-/// without `file`. A caller's or a test's `call_site` lies in its own code,
-/// so the item's own position already states where.
-#[derive(Debug, Clone, Serialize)]
-pub struct PositionOutput {
-    pub line: u32,
-    pub column: u32,
-    /// As on [`LocationOutput`]: present (and `true`) only for a degraded
-    /// wire-offset guess.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub degraded_column: Option<bool>,
-}
-
-impl PositionOutput {
-    pub fn from_location(location: &crate::models::symbol::Location) -> Self {
-        Self {
-            line: location.line,
-            column: location.column,
-            degraded_column: location.degraded_column,
-        }
     }
 }
