@@ -33,9 +33,8 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ignore::Match;
-use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
+use ignore::{Match, WalkBuilder, WalkState};
 
 /// Whether `path`'s extension is one of `extensions`, read without case the
 /// way [`Language::from_extension`](crate::models::symbol::Language::from_extension)
@@ -158,21 +157,18 @@ impl FileFilter {
         self.inner.is_ignored(path, path.is_dir())
     }
 
-    /// Every file under the root the policy keeps. With a non-empty `extensions`
-    /// list only those extensions are returned; an empty list keeps every kept
-    /// file regardless of extension.
+    /// Every file under the root the policy keeps, sorted. With a non-empty
+    /// `extensions` list only those extensions are returned; an empty list keeps
+    /// every kept file regardless of extension.
     ///
     /// The `ignore` crate is used purely to traverse and prune — all of its own
     /// ignore handling is off, and `filter_entry` routes each entry through
     /// [`Self::is_ignored`], so an ignored directory is pruned (never descended)
     /// and the walk and the predicate stay identical by construction.
-    /// Files matching `extensions`, and how much of the tree the walk could
-    /// not read. The completeness travels with the files rather than beside
-    /// them so that ignoring it is a written decision ([`Discovery::files`])
-    /// rather than the default: a caller that deletes rows for files it did
-    /// not find, or that publishes a count as exact, is wrong to ignore it —
-    /// an unreadable directory makes "not discovered" stop meaning "not
-    /// there".
+    ///
+    /// Directories are opened from several threads: each open can wait far
+    /// longer than it computes, on a busy machine or behind a security agent
+    /// that inspects it, and one thread would wait for them in turn.
     pub fn discover_files(&self, extensions: &[&str]) -> Discovery {
         let policy = self.inner.clone();
         let roots = self
@@ -198,41 +194,42 @@ impl FileFilter {
                 let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
                 !policy.is_ignored(entry.path(), is_dir)
             })
-            .build();
+            .build_parallel();
 
-        let mut files = Vec::new();
-        let mut unreadable = Vec::new();
-        for entry in walker {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    tracing::debug!("Skipping unreadable tree entry: {e}");
-                    // An entry that went away while the walk was running holds
-                    // nothing the answer can be short of — the same line every
-                    // surface that reads files draws.
-                    if e.io_error().is_none_or(crate::infra::hides_content) {
-                        unreadable
-                            .push(walk_error_path(&e).unwrap_or_else(|| self.inner.root.clone()));
+        let found = Mutex::new(Discovery::default());
+        walker.run(|| {
+            Box::new(|entry| {
+                match entry {
+                    Ok(entry) => {
+                        let is_file = entry.file_type().is_some_and(|t| t.is_file());
+                        if is_file
+                            && (extensions.is_empty() || has_extension(entry.path(), extensions))
+                        {
+                            found.lock().unwrap().files.push(entry.into_path());
+                        }
                     }
-                    continue;
+                    Err(e) => {
+                        tracing::debug!("Skipping unreadable tree entry: {e}");
+                        // An entry that went away while the walk was running holds
+                        // nothing the answer can be short of — the same line every
+                        // surface that reads files draws.
+                        if e.io_error().is_none_or(crate::infra::hides_content) {
+                            let path =
+                                walk_error_path(&e).unwrap_or_else(|| self.inner.root.clone());
+                            found.lock().unwrap().unreadable.push(path);
+                        }
+                    }
                 }
-            };
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = entry.path();
-            if !extensions.is_empty() && !has_extension(path, extensions) {
-                continue;
-            }
-            files.push(path.to_path_buf());
+                WalkState::Continue
+            })
+        });
+        let mut found = found.into_inner().unwrap();
+        // Threads finish in any order, and explicit paths can overlap.
+        for paths in [&mut found.files, &mut found.unreadable] {
+            paths.sort();
+            paths.dedup();
         }
-        if self.inner.explicit_paths.is_some() {
-            files.sort();
-            files.dedup();
-            unreadable.sort();
-            unreadable.dedup();
-        }
-        Discovery { files, unreadable }
+        found
     }
 
     /// Whether the built-in defaults are suppressed because the project declares
