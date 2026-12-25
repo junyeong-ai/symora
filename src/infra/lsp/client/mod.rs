@@ -236,6 +236,9 @@ impl Drop for RequestUse<'_> {
 
 const CANCELLATION_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// How long a request the server dropped waits before it is sent again.
+const RESEND_INTERVAL: Duration = Duration::from_millis(100);
+
 struct PendingRequestGuard {
     runtime: tokio::runtime::Handle,
     id: u64,
@@ -703,6 +706,14 @@ impl LspClient {
         .await
     }
 
+    /// Ask the server, and ask again while it answers `ContentModified` over
+    /// text the request was not read from.
+    ///
+    /// A server may drop every computation in flight when its state moves.
+    /// ty does when any document opens, so commands reading one project at
+    /// once drop each other's requests. The request still holds while the
+    /// text it was read from does ([`Self::text_mark`]); once that text
+    /// changed, the refusal is the caller's, who has to read it again.
     async fn request_inner<T: serde::de::DeserializeOwned>(
         &self,
         method: &str,
@@ -714,21 +725,59 @@ impl LspClient {
             .in_flight += 1;
         let _usage = RequestUse(self);
 
-        // Check if server is terminated before sending
-        if self.terminated.load(Ordering::Acquire) {
-            return Err(LspError::ServerTerminated {
-                language: self.language,
-                established: self.capabilities.read().await.is_some(),
-            });
+        let read_from = self.text_mark(params.as_ref()).await;
+        let mut dropped = None;
+        loop {
+            // Check if server is terminated before sending
+            if self.terminated.load(Ordering::Acquire) {
+                return Err(LspError::ServerTerminated {
+                    language: self.language,
+                    established: self.capabilities.read().await.is_some(),
+                });
+            }
+
+            // The document-access invariant: nothing is asked of the server
+            // while an overlay it holds has drifted from disk. The sweep runs
+            // BEFORE this request takes its dispatch-gate read guard, so a
+            // sweep that must close a vanished overlay (write guard) never
+            // deadlocks with its own request.
+            self.refresh_drifted_overlays().await;
+
+            if let Some(dropped) = dropped
+                && self.text_mark(params.as_ref()).await != read_from
+            {
+                return Err(dropped);
+            }
+            match self.exchange(method, params.clone()).await {
+                Err(e) if e.error_code() == error_codes::CONTENT_MODIFIED => {
+                    tracing::debug!("{} dropped {method}, asking again: {e}", self.language);
+                    dropped = Some(e);
+                    tokio::time::sleep(RESEND_INTERVAL).await;
+                }
+                answer => return answer,
+            }
         }
+    }
 
-        // The document-access invariant: nothing is asked of the server
-        // while an overlay it holds has drifted from disk. The sweep runs
-        // BEFORE this request takes its dispatch-gate read guard, so a
-        // sweep that must close a vanished overlay (write guard) never
-        // deadlocks with its own request.
-        self.refresh_drifted_overlays().await;
+    /// A value that changes when the text a request was read from may have:
+    /// the version of the document it names, or the workspace's generation
+    /// for a call-hierarchy item, whose file need not be open.
+    async fn text_mark(&self, params: Option<&Value>) -> Option<u64> {
+        let params = params?;
+        if params.get("item").is_some() {
+            return Some(content_generation());
+        }
+        let uri = params.pointer("/textDocument/uri")?.as_str()?;
+        let cache = self.document_cache.read().await;
+        cache.docs.get(uri).map(|state| u64::from(state.version))
+    }
 
+    /// Send one request and wait for its answer.
+    async fn exchange<T: serde::de::DeserializeOwned>(
+        &self,
+        method: &str,
+        params: Option<Value>,
+    ) -> Result<T, LspError> {
         // Held for the full dispatch window: a concurrent sweep's
         // `didClose` (write guard) waits until no request is in flight.
         let _dispatch = self.dispatch_gate.read().await;
@@ -2106,6 +2155,97 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["from"]["name"], "caller");
         client.shutdown().await.unwrap();
+    }
+
+    /// A request the server drops is asked again while the document it names
+    /// stands, whatever else opened meanwhile, and handed back once that
+    /// document changed: its position was read from text the server no longer
+    /// holds.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_dropped_request_is_asked_again_until_its_own_document_changes() {
+        async fn next_request(server: &mut Transport) -> RequestId {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    if let Message::Request(request) = server.read_message().await.unwrap() {
+                        return request.id;
+                    }
+                }
+            })
+            .await
+            .expect("the request was not asked again")
+        }
+        async fn answer(client: &LspClient, id: RequestId, answer: Result<Value, i32>) {
+            let (result, error) = match answer {
+                Ok(result) => (Some(result), None),
+                Err(code) => {
+                    let message = "content modified".to_string();
+                    let data = None;
+                    (
+                        None,
+                        Some(ResponseError {
+                            code,
+                            message,
+                            data,
+                        }),
+                    )
+                }
+            };
+            let response = Response {
+                jsonrpc: "2.0".to_string(),
+                id: Some(id),
+                result,
+                error,
+            };
+            client.handle_message(Message::Response(response)).await;
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let named_path = root.path().join("named.py");
+        let other_path = root.path().join("other.py");
+        std::fs::write(&named_path, "a = 1\n").unwrap();
+        std::fs::write(&other_path, "b = 1\n").unwrap();
+        let (named, other) = (path_to_uri(&named_path), path_to_uri(&other_path));
+
+        let client = test_client();
+        let mut echo = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        *client.stdin.lock().await = echo.stdin.take();
+        let mut server = Transport::new(echo.stdout.take().unwrap());
+        client.sync_document(&named, "a = 1\n").await.unwrap();
+        let ask = || {
+            let client = Arc::clone(&client);
+            let params = serde_json::json!({ "textDocument": { "uri": named } });
+            tokio::spawn(crate::infra::deadline::scope(
+                Duration::from_secs(10),
+                async move {
+                    client
+                        .request::<Value>("textDocument/references", Some(params))
+                        .await
+                },
+            ))
+        };
+
+        let request = ask();
+        for _ in 0..4 {
+            let id = next_request(&mut server).await;
+            client.sync_document(&other, "b = 1\n").await.unwrap();
+            answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
+        }
+        let id = next_request(&mut server).await;
+        answer(&client, id, Ok(serde_json::json!([]))).await;
+        assert_eq!(request.await.unwrap().unwrap(), serde_json::json!([]));
+
+        let request = ask();
+        let id = next_request(&mut server).await;
+        std::fs::write(&named_path, "\na = 1\n").unwrap();
+        answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
+        let error = request.await.unwrap().unwrap_err();
+        assert_eq!(error.error_code(), error_codes::CONTENT_MODIFIED);
     }
 
     /// Every content change advances the workspace generation, so caches
