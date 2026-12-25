@@ -3,21 +3,22 @@ name: symora
 metadata:
   version: 0.43.0
 description: Finds declarations, references and callers, measures what a change reaches, and edits or renames code by declaration, through the symora CLI. Use when locating code, tracing who uses it, reviewing a diff, or editing or renaming a known declaration.
-allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora map *), Bash(symora def *), Bash(symora refs *), Bash(symora typedef *), Bash(symora implementations *), Bash(symora callers *), Bash(symora callees *), Bash(symora hover *), Bash(symora context *), Bash(symora impact *), Bash(symora diff-impact *), Bash(symora diagnostics *), Bash(symora edit *), Bash(symora rename *), Bash(symora doctor *), Bash(symora daemon restart --project*)
+allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora def *), Bash(symora refs *), Bash(symora typedef *), Bash(symora implementations *), Bash(symora callers *), Bash(symora callees *), Bash(symora hover *), Bash(symora context *), Bash(symora impact *), Bash(symora diff-impact *), Bash(symora diagnostics *), Bash(symora edit *), Bash(symora rename *), Bash(symora doctor *), Bash(symora daemon restart --project*)
 ---
 
 # Symora
 
-Every answer is JSON that states its own limits: read its `hints`, `next_commands` and the markers below before concluding from a count. An error's `hint` is its next step, and `symora <command> --help` lists the options.
+An answer states its own limits: read its `hints`, `next_commands` and the markers below before concluding from a count. It is JSON, except that `symbols --body` and `search symbols --body` print the source itself, each declaration under a `==> file:line:column name_path (kind) <==` line, so they need no parser. An error's `hint` is its next step, and `symora <command> --help` lists the options.
 
 ## Choose a command
 
 ```bash
-symora search symbols AuthService --body         # a name, file unknown
-symora symbols src/auth.py --depth 1 --refs      # a known file, with reference counts
-symora context src/auth.py:42 --all              # callers, callees, types and tests of one declaration
+symora symbols src/auth.py --symbol AuthService/login --body   # one declaration's source
+symora search symbols AuthService --body                       # the same, file unknown
+symora symbols src/auth.py --depth 1 --refs                    # a file's declarations and their reference counts
 symora refs src/auth.py:42
-symora diff-impact "$(git merge-base main HEAD)" --callers
+symora context src/auth.py:42 --all                            # callers, callees, types and tests of one declaration
+symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches; test_files are the tests to run
 ```
 
 - `search symbols` finds declarations by name in the files as they are now, so a zero with neither `incomplete` nor `coverage_gaps` means none has that name. Use `rg` for any other text.

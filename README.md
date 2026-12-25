@@ -40,11 +40,12 @@ symora search symbols AuthService
 | --- | --- |
 | 이 이름은 어디에 선언돼 있나? | `symora search symbols <이름>` |
 | 이 파일에는 무엇이 있나? | `symora symbols <파일>` |
+| 이 선언의 소스는? | `symora symbols <파일> --symbol <경로> --body` |
 | 이 심볼은 무엇을 하고 무엇과 이어지나? | `symora context <위치> --all` |
 | 누가 참조하나? | `symora refs <위치>` |
 | 누가 호출하나? | `symora callers <위치>` |
 | 바꾸면 어디까지 영향을 주나? | `symora impact <위치>` |
-| 내 변경은 어디까지 영향을 주나? | `symora diff-impact` |
+| 내 변경은 어디까지 영향을 주고, 어떤 테스트를 돌려야 하나? | `symora diff-impact` |
 | 선언 하나만 바꾸려면? | `symora edit replace-body <파일> --symbol <경로>` |
 | 이름을 모두 바꾸려면? | `symora rename <위치> <새 이름>` |
 
@@ -55,8 +56,7 @@ symora search symbols AuthService
 
 | 분류 | 명령 |
 | --- | --- |
-| 찾기 | `search symbols` |
-| 개요 | `map summary` `map file` `symbols` |
+| 찾기 | `search symbols` `symbols` |
 | 탐색 | `def` `typedef` `implementations` `hover` `refs` `callers` `callees` |
 | 분석 | `context` `impact` `diff-impact` `diagnostics` |
 | 편집 | `edit`(`replace-body` `insert-before` `insert-after` `delete` `pattern`) `rename` |
@@ -66,7 +66,7 @@ symora search symbols AuthService
 
 | 옵션 | 동작 |
 | --- | --- |
-| `--format pretty\|compact` | 들여쓴 JSON 또는 한 줄 JSON. 기본은 터미널이면 `pretty`, 파이프면 `compact` |
+| `--format pretty\|compact` | 들여쓴 JSON 또는 한 줄 JSON. 기본은 터미널이면 `pretty`, 파이프면 `compact`이고, `symbols`와 `search symbols`의 `--body`는 소스를 텍스트로 출력 |
 | `--deterministic` | language server에 묻지 않고 파일과 내장 문법으로만 답함 |
 | `--check-version <조건>` | 바이너리 버전이 SemVer 조건에 맞지 않으면 실행을 거부 |
 | `-q` · `-v` | 오류만 출력 · 디버그 로그를 stderr에 출력 |
@@ -169,11 +169,11 @@ flowchart LR
 | 엔진 | 주로 쓰는 명령 | language server |
 | --- | --- | --- |
 | language server | `refs` `callers` `callees` `context` `impact` `diff-impact` `rename` `def` `hover` `diagnostics` | 필요 |
-| tree-sitter | `search symbols` `symbols` `map` `edit` | 없어도 됨 |
+| tree-sitter | `search symbols` `symbols` `edit` | 없어도 됨 |
 
 - **만들어 둘 인덱스가 없습니다.** 이름 검색은 지금의 파일을 읽으므로 방금 쓴 선언도 찾습니다.
 - **daemon은 자동으로 뜹니다.** language server를 계속 띄워 두므로 두 번째 호출부터 빠릅니다. daemon을 띄울 수 없는 환경에서는 명령이 직접 실행합니다.
-- **서버가 없어도 선언은 읽습니다.** `symbols`와 `map file`은 서버가 답하지 않으면 내장 문법으로 읽고, 어느 쪽인지 `backend`에 적습니다(`document` 또는 `ast`).
+- **서버가 없어도 선언은 읽습니다.** `symbols`는 서버가 답하지 않으면 내장 문법으로 읽고, 어느 쪽인지 `backend`에 적습니다(`document` 또는 `ast`). 선언 하나의 소스를 읽거나 바꿀 때는 처음부터 내장 문법으로 읽으므로 서버를 기다리지 않습니다.
 - **모르는 것을 지어내지 않습니다.** 서버에 없는 기능은 `unsupported`로 알리고, 다른 근거로 만든 결과에는 표지를 붙입니다.
 
 ### 지원 언어
@@ -189,7 +189,7 @@ flowchart LR
 
 ## 결과 읽기
 
-목록은 모두 `count`(찾은 수), `showing`(출력한 수), `items`로 이루어집니다. 결과에 한계가 있으면 아래 표지가 붙고, 없으면 붙지 않습니다.
+`--body`로 읽은 소스는 `==> 파일:줄:열 경로 (종류) <==` 줄 아래에 파일에 적힌 그대로 나옵니다. 그 밖의 목록은 모두 `count`(찾은 수), `showing`(출력한 수), `items`로 이루어진 JSON입니다. 결과에 한계가 있으면 아래 표지가 붙고, 없으면 붙지 않습니다.
 
 | 표지 | 뜻 | 할 일 |
 | --- | --- | --- |

@@ -306,6 +306,7 @@ async fn search_source(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
         .collect();
     publish(
         app,
+        search.source,
         with_coverage_disclosure(
             finish_symbol_search(rows, found.count, search, app.test_scope(), &shortfall),
             &shortfall,
@@ -524,7 +525,7 @@ async fn search_servers(app: &App, search: &SymbolSearch<'_>) -> Result<()> {
         &bounds,
     );
     place_in_source(app, &mut section.items, search.source).await;
-    publish(app, section);
+    publish(app, search.source, section);
     Ok(())
 }
 
@@ -651,7 +652,7 @@ fn finish_symbol_search(
     .with_coverage_gaps(shortfall.iter().map(CoverageGap::from).collect())
 }
 
-fn publish(app: &App, section: Section<SymbolResultOutput>) {
+fn publish(app: &App, source: SymbolSource, section: Section<SymbolResultOutput>) {
     let body_paths: Vec<String> = section
         .items
         .iter()
@@ -659,7 +660,10 @@ fn publish(app: &App, section: Section<SymbolResultOutput>) {
         .filter(|(_, row)| row.body.is_some())
         .map(|(index, _)| format!("/items/{index}/body"))
         .collect();
-    app.output.print_source(section, &body_paths, None);
+    match source {
+        SymbolSource::Body => app.output.print_declarations(section, &body_paths, None),
+        _ => app.output.print_success(section),
+    }
 }
 
 /// Place each workspace row at its declaration among those its file makes, as

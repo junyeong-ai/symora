@@ -40,11 +40,12 @@ symora search symbols AuthService
 | --- | --- |
 | Where is this name declared? | `symora search symbols <name>` |
 | What is in this file? | `symora symbols <file>` |
+| What is this declaration's source? | `symora symbols <file> --symbol <path> --body` |
 | What does this symbol do, and what does it touch? | `symora context <loc> --all` |
 | Who references it? | `symora refs <loc>` |
 | Who calls it? | `symora callers <loc>` |
 | What does a change to it reach? | `symora impact <loc>` |
-| What does my current diff reach? | `symora diff-impact` |
+| What does my current diff reach, and which tests should run? | `symora diff-impact` |
 | How do I replace one declaration? | `symora edit replace-body <file> --symbol <path>` |
 | How do I rename it everywhere? | `symora rename <loc> <new-name>` |
 
@@ -55,8 +56,7 @@ symora search symbols AuthService
 
 | Group | Commands |
 | --- | --- |
-| Find | `search symbols` |
-| Overview | `map summary` `map file` `symbols` |
+| Find | `search symbols` `symbols` |
 | Navigate | `def` `typedef` `implementations` `hover` `refs` `callers` `callees` |
 | Analyse | `context` `impact` `diff-impact` `diagnostics` |
 | Edit | `edit` (`replace-body` `insert-before` `insert-after` `delete` `pattern`) `rename` |
@@ -66,7 +66,7 @@ symora search symbols AuthService
 
 | Option | Effect |
 | --- | --- |
-| `--format pretty\|compact` | Indented or single-line JSON. Defaults to `pretty` on a terminal, `compact` in a pipe |
+| `--format pretty\|compact` | Indented or single-line JSON. Defaults to `pretty` on a terminal and `compact` in a pipe, while `--body` of `symbols` and `search symbols` prints the source as text |
 | `--deterministic` | Answer from the files and the built-in grammars, without asking a language server |
 | `--check-version <req>` | Refuse to run unless the binary satisfies the SemVer requirement |
 | `-q` · `-v` | Print errors only · log debug detail to stderr |
@@ -169,11 +169,11 @@ flowchart LR
 | Engine | Main commands | Language server |
 | --- | --- | --- |
 | language server | `refs` `callers` `callees` `context` `impact` `diff-impact` `rename` `def` `hover` `diagnostics` | Required |
-| tree-sitter | `search symbols` `symbols` `map` `edit` | Not required |
+| tree-sitter | `search symbols` `symbols` `edit` | Not required |
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast. Where no daemon can run, commands do the work themselves.
-- **Declarations need no server.** When a server does not answer, `symbols` and `map file` read the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`).
+- **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
 
 ### Languages
@@ -189,7 +189,7 @@ flowchart LR
 
 ## Reading results
 
-Every list has `count` (found), `showing` (printed) and `items`. A limit on the answer adds one of these markers; no marker means no such limit.
+Source read with `--body` is printed as the file writes it, under a `==> file:line:column path (kind) <==` line. Every other list is JSON with `count` (found), `showing` (printed) and `items`. A limit on the answer adds one of these markers; no marker means no such limit.
 
 | Marker | Meaning | What to do |
 | --- | --- | --- |

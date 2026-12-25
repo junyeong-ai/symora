@@ -234,9 +234,13 @@ pub enum BodyOmission {
     ResponseSize,
 }
 
+/// How to read source [`fit_source_bodies`] left out.
+const OMITTED_SOURCE_HINT: &str = "Source marked body_omitted: response_size had no room in output.max_response_chars: read it in its file, or a type's members one by one with symora symbols --symbol=\"<symbol>/*\" --body -- <file>";
+
 /// Omit the fewest source bodies, largest first, that bring the response
-/// within `max_chars`, each leaving `body_omitted: response_size`; where none
-/// do, omit them all and leave the rest to list fitting.
+/// within `max_chars`, each leaving `body_omitted: response_size`, and one hint
+/// for all of them how to read one; where none do, omit them all and leave the
+/// rest to list fitting.
 ///
 /// Omitting a body shrinks the response for as long as the body costs no less
 /// than the marker it leaves, so in that order the size falls with each one,
@@ -283,6 +287,14 @@ pub fn fit_source_bodies(
             }
         }
         recount_bodies(&mut fitted);
+        if let Some(hints) = fitted.as_object_mut().and_then(|response| {
+            response
+                .entry("hints")
+                .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+                .as_array_mut()
+        }) {
+            hints.push(OMITTED_SOURCE_HINT.into());
+        }
         fitted
     };
     let shrinking = bodies.iter().take_while(|(_, saved)| *saved >= 0).count();
@@ -781,6 +793,7 @@ mod tests {
                 item.insert("body_omitted".into(), "response_size".into());
             }
             value["symbols"]["bodies_included"] = (105 - count).into();
+            value["hints"] = serde_json::json!([OMITTED_SOURCE_HINT]);
             measure(&value)
         };
         let omitted = |budget: usize| {

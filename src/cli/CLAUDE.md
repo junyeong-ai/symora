@@ -2,7 +2,7 @@
 
 A command that goes around one of these answers about another symbol, miscounts or overwrites work, and nothing downstream can tell:
 
-- **What a location means.** `anchor_of` reads it, and `utils::symbol_nav` reads it for a declaration edit. `PathPattern` reads `--symbol` and `[kind]`. Ask a server about a declaration a file lists only through `FileSymbols::served_as`: the grammar's position may be another declaration to the server, and then the count is `unavailable`.
+- **What a location means.** `anchor_of` reads it, and `utils::symbol_nav` reads it for a declaration edit. `PathPattern` reads `--symbol` and `[kind]`. Ask a server about a declaration a file lists only through `FileSymbols::served_as`: the grammar's position may be another declaration to the server, and then the count is `unavailable`. Read a path for its source through `declared_source`, so the lines an agent reads are the lines its edit replaces.
 - **What a search covers.** Apply the paths `resolve_search_paths` gives to each source, each qualifier and each follow-up it suggests; a source left unconfined inflates the count.
 - **Writing source.** Every write goes through `commands/edit/`: `write_file` under `lock_edits`, or `apply_workspace_edits`.
 

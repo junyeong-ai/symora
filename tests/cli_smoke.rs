@@ -55,7 +55,7 @@ fn run(args: &[&str]) -> std::process::Output {
 /// that breaks the command then reads as the property holding.
 #[cfg(unix)]
 fn json_ok(dir: &std::path::Path, args: &[&str]) -> serde_json::Value {
-    let out = run_in(dir, args);
+    let out = run_in(dir, &in_json(args));
     assert!(
         out.status.success(),
         "{args:?} failed: {}{}",
@@ -65,6 +65,15 @@ fn json_ok(dir: &std::path::Path, args: &[&str]) -> serde_json::Value {
     let value = common::parse_response(&out.stdout).expect("JSON on stdout");
     common::assert_qualifiers_lead(&value);
     value
+}
+
+/// `args` with a JSON format, which a command that prints source as text
+/// needs to be told.
+fn in_json<'a>(args: &[&'a str]) -> Vec<&'a str> {
+    match args.contains(&"--format") {
+        true => args.to_vec(),
+        false => [&["--format", "compact"], args].concat(),
+    }
 }
 
 #[cfg(unix)]
@@ -6063,6 +6072,34 @@ fn a_workspace_search_cut_to_its_limit_keeps_the_match_the_ranking_leads_with() 
     assert!(output.status.success(), "{answer}");
     assert_eq!(answer["count"], 2, "{answer}");
     assert_eq!(answer["items"][0]["file"], "svc.go", "{answer}");
+}
+
+/// A declaration's source is printed as the file writes it, by either command
+/// that reads one, and as JSON where a format is asked for. A failure is JSON
+/// in any case.
+#[cfg(unix)]
+#[test]
+fn a_declarations_source_is_printed_as_the_file_writes_it() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    std::fs::write(dir.join("a.py"), "def one():\n    return \"1\"\n").unwrap();
+    let read = ["symbols", "a.py", "--symbol", "one", "--body"];
+    for args in [&read[..], &["search", "symbols", "one", "--body"]] {
+        let out = run_in(dir, args);
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "==> a.py:1:5 one (function) <==\ndef one():\n    return \"1\"\n",
+            "{args:?}"
+        );
+        let json = json_ok(dir, args);
+        assert_eq!(
+            json["items"][0]["body"], "def one():\n    return \"1\"",
+            "{json}"
+        );
+    }
+    let missing = run_in(dir, &["symbols", "b.py", "--symbol", "one", "--body"]);
+    let error = common::parse_response(&missing.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "not_found", "{error}");
 }
 
 /// Reading a declaration's source and replacing it by its path take the

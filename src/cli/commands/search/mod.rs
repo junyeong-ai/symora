@@ -49,7 +49,8 @@ pub enum SearchCommand {
         #[arg(long)]
         workspace_symbols: bool,
 
-        /// Attach each result's complete definition
+        /// Print each result's whole source, as text unless --format asks for
+        /// JSON
         #[arg(long, conflicts_with = "signature")]
         body: bool,
 

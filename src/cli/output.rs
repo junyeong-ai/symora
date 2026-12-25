@@ -7,20 +7,20 @@ use serde::Serialize;
 use super::errors::OutputError;
 use super::response::NARROW_THE_QUERY;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[clap(rename_all = "lowercase")]
 pub enum OutputFormat {
     /// Indented JSON.
-    #[default]
     Pretty,
     /// Single-line JSON.
     Compact,
 }
 
 impl OutputFormat {
-    /// The format when none is requested: indented for a person at a
-    /// terminal, one line for a program reading the output through a pipe.
-    pub fn for_stdout() -> Self {
+    /// The JSON written where no format is requested: indented for a person
+    /// at a terminal, one line for a program reading the output through a
+    /// pipe.
+    fn for_stdout() -> Self {
         use std::io::IsTerminal;
 
         if std::io::stdout().is_terminal() {
@@ -33,11 +33,15 @@ impl OutputFormat {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct OutputOptions {
-    pub format: OutputFormat,
+    /// The JSON format asked for, if one was.
+    pub format: Option<OutputFormat>,
     pub quiet: bool,
 }
 
-/// Where the formatted JSON line is written: stdout, or a buffer a test reads.
+/// How a response becomes what is written.
+type Render<'a> = &'a dyn Fn(&OutputContext, &serde_json::Value) -> String;
+
+/// Where a formatted response is written: stdout, or a buffer a test reads.
 pub trait OutputSink: Send + Sync {
     fn write_line(&self, line: &str);
 }
@@ -164,21 +168,37 @@ impl OutputContext {
     }
 
     pub fn print_success<T: Serialize>(&self, data: T) {
-        self.print_response(data, &[], NARROW_THE_QUERY, None);
+        self.print_response(data, &[], NARROW_THE_QUERY, None, &Self::json);
     }
 
     /// `print_success` for a response that carries source bodies at
     /// `body_paths`, and items whose own lists `relist` says how to list
     /// whole where the size target cuts them.
     pub fn print_source<T: Serialize>(&self, data: T, body_paths: &[String], relist: Option<&str>) {
-        self.print_response(data, body_paths, NARROW_THE_QUERY, relist);
+        self.print_response(data, body_paths, NARROW_THE_QUERY, relist, &Self::json);
+    }
+
+    /// `print_source` for a symbol list whose reader asked for the source
+    /// itself: as text ([`source_text`](super::source_text)), unless a JSON
+    /// format was asked for.
+    pub fn print_declarations<T: Serialize>(
+        &self,
+        data: T,
+        body_paths: &[String],
+        relist: Option<&str>,
+    ) {
+        let render: Render = match self.options.format {
+            None => &|_, response| super::source_text::render(response),
+            Some(_) => &Self::json,
+        };
+        self.print_response(data, body_paths, NARROW_THE_QUERY, relist, render);
     }
 
     /// `print_success` for a response its reader narrows by other means than
     /// its query, which `narrowing` names for the size-limit hint: a
     /// `diff-impact` narrows to fewer files with `--path`.
     pub fn print_narrowable<T: Serialize>(&self, data: T, narrowing: &str, relist: Option<&str>) {
-        self.print_response(data, &[], narrowing, relist);
+        self.print_response(data, &[], narrowing, relist, &Self::json);
     }
 
     fn print_response<T: Serialize>(
@@ -187,6 +207,7 @@ impl OutputContext {
         body_paths: &[String],
         narrowing: &str,
         relist: Option<&str>,
+        render: Render,
     ) {
         if self.options.quiet {
             return;
@@ -203,12 +224,17 @@ impl OutputContext {
         // failures remain visible in the fixed response envelope.
         self.inject_config_errors(&mut response);
         if self.max_response_chars > 0 {
-            // Measure compact JSON so display format does not change the items.
-            let measure = |value: &serde_json::Value| -> usize {
-                serde_json::to_string(value)
-                    .map(|s| s.chars().count())
-                    .unwrap_or(usize::MAX)
+            // Measure compact JSON so its display format does not change the
+            // items; text is measured as itself.
+            let compact = Self {
+                options: OutputOptions {
+                    format: Some(OutputFormat::Compact),
+                    ..self.options
+                },
+                ..self.clone()
             };
+            let measure =
+                |value: &serde_json::Value| -> usize { render(&compact, value).chars().count() };
             crate::cli::response::fit_source_bodies(
                 &mut response,
                 body_paths,
@@ -226,7 +252,7 @@ impl OutputContext {
             }
         }
         crate::cli::response::order_items_last(&mut response);
-        self.emit(&response);
+        self.sink.write_line(&render(self, &response));
     }
 
     pub fn print_error<E: Into<OutputError>>(&self, error: E) {
@@ -239,7 +265,7 @@ impl OutputContext {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let mut response = serde_json::json!({ "error": err });
         self.inject_config_errors(&mut response);
-        self.emit(&response);
+        self.sink.write_line(&self.json(&response));
     }
 
     /// Surface captured whole-config load failures as a top-level
@@ -271,16 +297,12 @@ impl OutputContext {
         self.errored.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn emit(&self, value: &serde_json::Value) {
-        let serialized = match self.options.format {
+    fn json(&self, value: &serde_json::Value) -> String {
+        match self.options.format.unwrap_or_else(OutputFormat::for_stdout) {
             OutputFormat::Pretty => serde_json::to_string_pretty(value),
             OutputFormat::Compact => serde_json::to_string(value),
-        };
-
-        match serialized {
-            Ok(json) => self.sink.write_line(&json),
-            Err(e) => eprintln!("Failed to serialize output: {e}"),
         }
+        .expect("a JSON value serializes")
     }
 }
 
@@ -301,11 +323,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn output_format_default_is_pretty() {
-        assert_eq!(OutputFormat::default(), OutputFormat::Pretty);
-    }
-
     /// A reader that sees only the head of a response keeps what qualifies
     /// it: configuration failures lead, and a section's items follow every
     /// marker, the size fitter's own included.
@@ -315,7 +332,7 @@ mod tests {
         let ctx = OutputContext::with_sink(
             PathBuf::from("/project"),
             OutputOptions {
-                format: OutputFormat::Compact,
+                format: Some(OutputFormat::Compact),
                 ..Default::default()
             },
             Arc::new(buf.clone()),
@@ -351,7 +368,7 @@ mod tests {
         let ctx = OutputContext::with_sink(
             PathBuf::from("/project"),
             OutputOptions {
-                format: OutputFormat::Compact,
+                format: Some(OutputFormat::Compact),
                 ..Default::default()
             },
             Arc::new(buf.clone()),
@@ -367,7 +384,7 @@ mod tests {
         let ctx = OutputContext::with_sink(
             PathBuf::from("/project"),
             OutputOptions {
-                format: OutputFormat::Compact,
+                format: Some(OutputFormat::Compact),
                 ..Default::default()
             },
             Arc::new(buf.clone()),
@@ -392,7 +409,7 @@ mod tests {
         let ctx = OutputContext::with_sink(
             PathBuf::from("/project"),
             OutputOptions {
-                format: OutputFormat::Compact,
+                format: Some(OutputFormat::Compact),
                 ..Default::default()
             },
             Arc::new(buf.clone()),

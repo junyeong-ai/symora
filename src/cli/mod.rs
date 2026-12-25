@@ -9,6 +9,7 @@ pub mod location;
 pub mod output;
 pub mod python_members;
 pub mod response;
+mod source_text;
 pub mod supertypes;
 pub mod symbol_discovery;
 pub mod utils;
@@ -42,7 +43,7 @@ const LONG_ABOUT: &str = r#"
 Symora - Symbol-centric code intelligence CLI for AI coding agents
 
 Answers navigation, impact, and edit questions from language servers and
-tree-sitter grammars, as JSON on stdout.
+tree-sitter grammars, as JSON on stdout; `--body` prints the source as text.
 
 CHOOSE A QUERY:
   Known file or symbol:   symbols <file> [--symbol <path>]
@@ -62,7 +63,8 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 
-    /// Output format [default: pretty on a terminal, compact otherwise]
+    /// JSON format [default: pretty on a terminal, compact otherwise; the
+    /// source as text for `symbols --body` and `search symbols --body`]
     #[arg(long, value_enum, global = true, help_heading = GLOBAL)]
     pub format: Option<OutputFormat>,
 

@@ -143,9 +143,7 @@ fn usage_error(error: &clap::Error) -> symora::cli::OutputError {
 /// Run the command; true when it reported a failure.
 async fn async_main(mut cli: Cli) -> anyhow::Result<bool> {
     let output_options = OutputOptions {
-        format: cli
-            .format
-            .unwrap_or_else(symora::cli::OutputFormat::for_stdout),
+        format: cli.format,
         quiet: cli.quiet,
     };
 

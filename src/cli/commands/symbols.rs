@@ -28,7 +28,7 @@ pub struct SymbolsArgs {
     #[arg(short, long)]
     pub symbol: Option<String>,
 
-    /// Include symbol body
+    /// Print each symbol's whole source, as text unless --format asks for JSON
     #[arg(short, long, conflicts_with = "signature")]
     pub body: bool,
 
@@ -192,17 +192,20 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
             }
             let body_paths = SymbolOutput::body_paths(&items);
             let relist = children_relist(&items, &rerun, &file);
-            ctx.print_source(
-                FileSymbolsOutput {
-                    backend: answer.backend,
-                    symbols: with_cap(
-                        Section::with_total(items, total).with_hints(hints),
-                        Cap::Option("--limit"),
-                    ),
-                },
-                &body_paths,
-                relist.as_deref(),
-            );
+            let output = FileSymbolsOutput {
+                backend: answer.backend,
+                symbols: with_cap(
+                    Section::with_total(items, total).with_hints(hints),
+                    Cap::Option("--limit"),
+                ),
+            };
+            // Counts are data beside the source, and stay with it in JSON.
+            match source {
+                SymbolSource::Body if !args.refs => {
+                    ctx.print_declarations(output, &body_paths, relist.as_deref())
+                }
+                _ => ctx.print_source(output, &body_paths, relist.as_deref()),
+            }
         }
         Err(e) => ctx.print_error(e),
     }

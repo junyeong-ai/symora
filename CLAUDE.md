@@ -1,13 +1,13 @@
 # Symora — Agent Guide
 
-Symora is a code-intelligence CLI (`symora …`) that AI agents drive from a shell, and every command answers in JSON. It keeps no copy of the source: grammars and language servers read the files as they are.
+Symora is a code-intelligence CLI (`symora …`) that AI agents drive from a shell.
 
 ## Invariants
 
 Source comments cite these by number, so keep the numbers.
 
 1. **Positions are transcoded.** CLI input and JSON output use 1-indexed lines and 1-indexed Unicode-scalar columns. A language server and a grammar each count columns in a unit of their own, and every position crossing to or from one is converted.
-2. **JSON output is the public API.** Renaming or removing a field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on.
+2. **Output is the public API.** Renaming or removing a JSON field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on. Source asked for by itself is printed as text, which states whatever qualifies the answer in JSON.
 3. **Daemon and in-process runs mean the same.** Configuration, deadlines, fallbacks and error mapping agree across the two. Startup and retries spend one budget, and a daemon request carries what remains of it. That deadline never stops a source write midway: a write finishes or reports what it applied.
 4. **No plausible substitute.** Where a server lacks a capability or a source could not be read, the response says so. A fallback that can return wrong data is worse than `unsupported`.
 
