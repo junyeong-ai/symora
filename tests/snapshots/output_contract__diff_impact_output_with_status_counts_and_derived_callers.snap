@@ -14,11 +14,6 @@ expression: out
     "not_callable": 1,
     "references_derived": 1
   },
-  "coverage": {
-    "with_tests": 1,
-    "without_tests": 1,
-    "ratio": 0.5
-  },
   "unmeasured_files": [
     "README.md"
   ],
@@ -26,6 +21,13 @@ expression: out
     "--path leaves out 1 of the 3 files the diff changes, which this answer does not measure; another --path measures them.",
     "Documentation and configuration files are not read as symbols: README.md. Read their diff for what changed."
   ],
+  "test_files": {
+    "count": 1,
+    "showing": 1,
+    "items": [
+      "tests/api.rs"
+    ]
+  },
   "changes": {
     "count": 3,
     "showing": 3,

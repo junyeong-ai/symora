@@ -297,11 +297,14 @@ fn with_reference_counts(
 ) -> SymbolOutput {
     if let Some(count) = counts.get(&(item.location.line, item.location.column)) {
         if let ReferenceCount::Measured {
-            total, test, prod, ..
+            total,
+            test_refs,
+            prod,
+            ..
         } = count
         {
             item.refs = Some(*total);
-            item.test_refs = Some(*test);
+            item.test_refs = Some(test_refs.len());
             item.prod_refs = Some(*prod);
         }
         item.refs_status = count.status_within(within);

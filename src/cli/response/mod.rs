@@ -20,7 +20,7 @@ mod symbol;
 
 pub use analysis::{
     AffectedFileOutput, INDEXING_DEGRADED, ImpactOutput, NOT_CALLABLE, REFERENCES_DERIVED,
-    RefOutput, ReferenceCount, RefsOutput, TargetOutput, TestCoverageOutput, TestOutput, share,
+    RefOutput, ReferenceCount, RefsOutput, TargetOutput, TestOutput, share, test_files,
 };
 pub use editing::{
     CallerFileDiagnostics, CallerVerification, EditDiagnostics, EditOutput, FileChangeOutput,
@@ -1042,7 +1042,7 @@ mod tests {
 
     #[test]
     fn fit_ignores_non_section_values() {
-        // TestCoverageOutput-like: count + files, no showing/items.
+        // A count beside a list of another name: no showing/items.
         let mut coverage = serde_json::json!({
             "count": 3,
             "files": ["tests/a.rs", "tests/b.rs", "tests/c.rs"],

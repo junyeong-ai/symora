@@ -1,16 +1,17 @@
 //! Outputs for the analysis commands (`impact`, `context`, `usage`,
 //! `diff_impact`). Pure fact data — no heuristic judgements live here.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::Serialize;
 
 use super::disclosure::{CoverageReason, RowFailure};
 use super::{LocationOutput, PositionOutput, Section};
-use crate::cli::LocationAnalysis;
 use crate::cli::analysis::Anchor;
+use crate::cli::{LocationAnalysis, OutputContext};
 use crate::error::LspError;
-use crate::models::symbol::Symbol;
+use crate::models::symbol::{Location, Symbol};
 use crate::services::test_scope::TestScope;
 
 /// Target symbol info (unified across `impact`, `context`, etc.).
@@ -167,7 +168,7 @@ pub fn share(part: usize, whole: usize) -> Option<f64> {
 pub enum ReferenceCount {
     Measured {
         total: usize,
-        test: usize,
+        test_refs: Vec<Location>,
         prod: usize,
         degraded: bool,
     },
@@ -192,7 +193,7 @@ impl ReferenceCount {
                 let classified = analysis.classify(test_scope);
                 Self::Measured {
                     total: classified.total,
-                    test: classified.test,
+                    test_refs: classified.test_refs.into_iter().cloned().collect(),
                     prod: classified.prod,
                     degraded: analysis.indexing().is_some(),
                 }
@@ -267,11 +268,25 @@ pub struct TestOutput {
     pub call_site: PositionOutput,
 }
 
-#[derive(Debug, Serialize)]
-pub struct TestCoverageOutput {
-    pub count: usize,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub files: Vec<String>,
+/// The files whose test code holds `test_refs`, the most referring first: what
+/// a test runner is pointed at. A file of production code is among them where
+/// a test region of it holds one.
+pub fn test_files<'a>(
+    test_refs: impl IntoIterator<Item = &'a Location>,
+    root: &Path,
+) -> Section<String> {
+    let mut refs: BTreeMap<&Path, usize> = BTreeMap::new();
+    for reference in test_refs {
+        *refs.entry(&reference.file).or_insert(0) += 1;
+    }
+    let mut files: Vec<(&Path, usize)> = refs.into_iter().collect();
+    files.sort_by_key(|(_, refs)| std::cmp::Reverse(*refs));
+    Section::new(
+        files
+            .into_iter()
+            .map(|(file, _)| OutputContext::format_path(file, root))
+            .collect(),
+    )
 }
 
 #[derive(Debug, Serialize)]
@@ -292,7 +307,6 @@ pub struct ImpactOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coverage_gaps: Vec<super::CoverageGap>,
     pub refs: RefOutput,
-    pub coverage: TestCoverageOutput,
     /// Direct and transitive caller counts by depth. Absent only when the
     /// LSP failed to start a call hierarchy at all.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -305,6 +319,8 @@ pub struct ImpactOutput {
     /// truncated file list) or concentrated in one file — never boilerplate.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub next_commands: Vec<String>,
+    /// The files whose test code references the target ([`test_files`]).
+    pub test_files: Section<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<AffectedFileOutput>,
 }
@@ -334,6 +350,22 @@ mod tests {
         assert_eq!(emitted(3, 3), "1.0");
         assert_eq!(emitted(0, 4), "0.0");
         assert_eq!(share(0, 0), None, "a share of nothing is not zero");
+    }
+
+    #[test]
+    fn a_test_file_is_listed_once_with_the_most_referring_first() {
+        let at = |file: &str, line| Location::point(PathBuf::from(file), line, 1);
+        let references = [
+            at("/repo/tests/b.rs", 3),
+            at("/repo/tests/a.rs", 3),
+            at("/repo/tests/c.rs", 3),
+            at("/repo/tests/c.rs", 9),
+        ];
+
+        let files = test_files(&references, Path::new("/repo"));
+
+        assert_eq!(files.count, 3);
+        assert_eq!(files.items, ["tests/c.rs", "tests/a.rs", "tests/b.rs"]);
     }
 
     fn analysis(
@@ -373,7 +405,7 @@ mod tests {
     fn a_member_reason_qualifies_a_taken_count_only() {
         let measured = |degraded| ReferenceCount::Measured {
             total: 1,
-            test: 0,
+            test_refs: Vec::new(),
             prod: 1,
             degraded,
         };

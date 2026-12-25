@@ -18,12 +18,6 @@ expression: out
     "modules": 2,
     "is_exported": true
   },
-  "coverage": {
-    "count": 3,
-    "files": [
-      "tests/api.rs"
-    ]
-  },
   "blast_radius": {
     "direct_callers": 4,
     "transitive_callers": 9,
@@ -47,6 +41,13 @@ expression: out
   "next_commands": [
     "symora impact src/main.rs:12:4 --depth 2"
   ],
+  "test_files": {
+    "count": 1,
+    "showing": 1,
+    "items": [
+      "tests/api.rs"
+    ]
+  },
   "files": [
     {
       "file": "src/handler.rs",

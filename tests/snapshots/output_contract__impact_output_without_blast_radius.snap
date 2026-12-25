@@ -15,7 +15,9 @@ expression: out
     "test": 0,
     "prod": 0
   },
-  "coverage": {
-    "count": 0
+  "test_files": {
+    "count": 0,
+    "showing": 0,
+    "items": []
   }
 }

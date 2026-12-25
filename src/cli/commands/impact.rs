@@ -8,9 +8,7 @@ use crate::cli::blast_radius::{self, BlastRadius, DispatchStatus};
 use crate::cli::call_graph::WalkConfig;
 use crate::cli::python_members::{Qualifier, qualifier};
 use crate::cli::response::disclosure::LowerBound;
-use crate::cli::response::{
-    AffectedFileOutput, ImpactOutput, RefOutput, TargetOutput, TestCoverageOutput,
-};
+use crate::cli::response::{AffectedFileOutput, ImpactOutput, RefOutput, TargetOutput, test_files};
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::symbol_discovery::is_single_file_concentration;
 use crate::cli::utils::shell_arg;
@@ -69,14 +67,6 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
             rank_affected_files(&mut affected_files);
             let total_files = affected_files.len();
             affected_files.truncate(limit);
-
-            let test_files: Vec<String> = classified
-                .test_refs
-                .iter()
-                .map(|r| ctx.relative_path(&r.file))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
 
             let target = TargetOutput::from_analysis(&analysis, root);
 
@@ -151,10 +141,7 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
                     indexing: analysis.indexing(),
                     incomplete: analysis.omits_input(root),
                 },
-                coverage: TestCoverageOutput {
-                    count: classified.test,
-                    files: test_files,
-                },
+                test_files: test_files(classified.test_refs.iter().copied(), root),
                 files: affected_files,
                 blast_radius,
                 next_commands,

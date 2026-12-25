@@ -15,7 +15,7 @@ use crate::cli::response::disclosure::{
 };
 use crate::cli::response::{
     CallHierarchyOutput, INDEXING_DEGRADED, LocationOutput, NOT_CALLABLE, REFERENCES_DERIVED,
-    ReferenceCount, Section, share,
+    ReferenceCount, Section, test_files,
 };
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
@@ -88,7 +88,7 @@ pub struct DiffImpactOutput {
     pub total_references: Option<usize>,
     /// How many added and modified rows carry each `refs_status`: rows whose
     /// count is a lower bound ("indexing_degraded") or was not taken (the
-    /// other reasons), which make `total_references` and `coverage` lower
+    /// other reasons), which make `total_references` and `test_files` lower
     /// bounds. Every status is counted, so one row a server cannot answer
     /// does not stand for the rows it did. Omitted when every count is
     /// authoritative.
@@ -99,7 +99,6 @@ pub struct DiffImpactOutput {
     /// is the server's authoritative answer, and without `--callers`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub callers_status_counts: BTreeMap<&'static str, usize>,
-    pub coverage: DiffCoverage,
     /// Files whose changes could not be measured in full: nothing could read
     /// the symbols of their changed lines (removed lines are read by the
     /// grammar compiled into symora alone), they hold documentation or
@@ -127,19 +126,12 @@ pub struct DiffImpactOutput {
     pub incomplete: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
-    pub changes: Section<ChangedSymbolImpact>,
-}
-
-/// Test coverage summary for diff analysis (aggregate over all changed symbols)
-#[derive(Debug, Serialize)]
-pub struct DiffCoverage {
-    pub with_tests: usize,
-    pub without_tests: usize,
-    /// Tested fraction of the *measurable* (Added/Modified) symbols. Omitted
-    /// when nothing was measurable (an empty or pure-deletion diff), so a ratio
-    /// is never asserted over zero measurements as a vacuous 1.0.
+    /// The files whose test code references an added or modified symbol
+    /// ([`test_files`]). Omitted with `total_references`: where nothing was
+    /// counted, no list says what tests the change.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ratio: Option<f64>,
+    pub test_files: Option<Section<String>>,
+    pub changes: Section<ChangedSymbolImpact>,
 }
 
 /// Changed symbol impact data (pure fact). Added/Modified rows carry the
@@ -379,6 +371,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
 
     let HunkAnalysis {
         mut changes,
+        test_refs,
         unmeasured: unreadable,
         unfinished,
         hints: row_hints,
@@ -429,19 +422,10 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         );
     }
 
-    // Coverage is measured only over rows that have reference counts
-    // (Added/Modified). Deleted rows carry no refs — counting them as
-    // "without tests" would pollute the ratio with symbols that have no live
-    // references to test.
-    let measurable = changes.iter().filter(|c| c.refs.is_some()).count();
-    let total_refs = (measurable > 0).then(|| changes.iter().filter_map(|c| c.refs).sum());
+    let counted = changes.iter().any(|c| c.refs.is_some());
+    let total_references = counted.then(|| changes.iter().filter_map(|c| c.refs).sum());
     let refs_status_counts = status_counts(changes.iter().map(|c| c.refs_status));
     let callers_status_counts = status_counts(changes.iter().map(|c| c.callers_status));
-    let with_tests = changes
-        .iter()
-        .filter(|c| c.test_refs.is_some_and(|t| t > 0))
-        .count();
-    let without_tests = measurable.saturating_sub(with_tests);
     let relist = callers_relist(&changes, args.call_hierarchy);
     let rerun = budget_rerun(&changes, &args);
 
@@ -449,14 +433,10 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         revision: args.revision,
         changed_files_count,
         excluded_files_count,
-        total_references: total_refs,
+        total_references,
         refs_status_counts,
         callers_status_counts,
-        coverage: DiffCoverage {
-            with_tests,
-            without_tests,
-            ratio: share(with_tests, measurable),
-        },
+        test_files: counted.then(|| test_files(&test_refs, root)),
         changes: Section::new(changes).with_next_commands(rerun.into_iter().collect()),
         unmeasured_files: unmeasured
             .iter()
@@ -852,6 +832,8 @@ fn surplus(
 /// lines could not be assigned.
 struct HunkAnalysis {
     changes: Vec<ChangedSymbolImpact>,
+    /// The references test code makes to the counted symbols.
+    test_refs: Vec<Location>,
     /// The files whose lines' declarations could not be read, each once,
     /// with why.
     unmeasured: Vec<(PathBuf, Unmeasured)>,
@@ -970,6 +952,8 @@ impl CallerSource {
 /// A row once its references were asked: what is still to be read off them.
 struct Measured {
     impact: ChangedSymbolImpact,
+    /// The references its count reads as test code's.
+    test_refs: Vec<Location>,
     /// The callers the server named, where derived ones join them, and the
     /// status its answer has alone.
     named: Option<(Vec<CallHierarchyItem>, Option<&'static str>)>,
@@ -1037,6 +1021,7 @@ async fn analyze_hunks(
             match row {
                 Row::Settled(impact) => Measured {
                     impact,
+                    test_refs: Vec::new(),
                     named: None,
                     derive_from: None,
                     constructions: None,
@@ -1156,6 +1141,10 @@ async fn analyze_hunks(
         failed(|row| row.callers_failure.as_ref()),
     ));
     HunkAnalysis {
+        test_refs: measured
+            .iter_mut()
+            .flat_map(|row| std::mem::take(&mut row.test_refs))
+            .collect(),
         changes: measured.into_iter().map(|row| row.impact).collect(),
         unmeasured,
         unfinished,
@@ -1479,8 +1468,11 @@ async fn analyze_symbol_impact(
     let refs_status = count.status();
     let (refs, test_refs, prod_refs, refs_failure) = match count {
         ReferenceCount::Measured {
-            total, test, prod, ..
-        } => (Some(total), Some(test), Some(prod), None),
+            total,
+            test_refs,
+            prod,
+            ..
+        } => (Some(total), Some(test_refs), Some(prod), None),
         ReferenceCount::Missing { failure, .. } => (None, None, None, failure),
     };
     Measured {
@@ -1490,13 +1482,14 @@ async fn analyze_symbol_impact(
             location: LocationOutput::from_path(file, sym.location.line, sym.location.column, root),
             change_type,
             refs,
-            test_refs,
+            test_refs: test_refs.as_ref().map(Vec::len),
             prod_refs,
             refs_status,
             callers,
             callers_status,
             deletion: None,
         },
+        test_refs: test_refs.unwrap_or_default(),
         named,
         derive_from,
         constructions,

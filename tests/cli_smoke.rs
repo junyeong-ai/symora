@@ -2140,6 +2140,33 @@ fn the_summary_counts_the_rows_of_each_reference_status() {
     assert!(page.get("refs_status").is_none(), "{page}");
 }
 
+/// The files whose tests reference a changed symbol are what a test runner is
+/// pointed at; a diff no reference was counted for says nothing of them.
+#[cfg(unix)]
+#[test]
+fn a_diff_names_the_test_files_that_reference_what_it_changes() {
+    let source = "def one():\n    return 1\n";
+    let test = "from a import one\n\n\ndef test_one():\n    assert one()\n";
+    let Some(dir) = reference_served_repo(&[
+        ("a.py", source, "def one():\n    return 2\n"),
+        ("test_a.py", test, test),
+        ("use.py", test, test),
+    ]) else {
+        return;
+    };
+    let page = diff_impact_in_process(dir.path(), &[]);
+    assert_eq!(
+        page["test_files"]["items"],
+        serde_json::json!(["test_a.py"]),
+        "{page}"
+    );
+
+    std::fs::write(dir.path().join("a.py"), "").unwrap();
+    let removed = diff_impact_in_process(dir.path(), &[]);
+    assert_eq!(removed["changes"]["count"], 1, "{removed}");
+    assert!(removed.get("test_files").is_none(), "{removed}");
+}
+
 /// A source the reference fixture serves: `target` is a function, `Shape` a
 /// class, both changed; `b.py` imports both at module level, calls `target`
 /// from `use`, passes it as a value from `keep`, and builds a `Shape` in

@@ -19,7 +19,7 @@ use serde_json::json;
 use symora::cli::blast_radius::{BlastRadius, DepthBucket};
 use symora::cli::commands::diagnostics::{DiagnosticsOutput, EnhancedDiagnostic};
 use symora::cli::commands::diff_impact::{
-    ChangeType, ChangedSymbolImpact, DeletionResolution, DiffCoverage, DiffImpactOutput,
+    ChangeType, ChangedSymbolImpact, DeletionResolution, DiffImpactOutput,
 };
 use symora::cli::errors::{ErrorCode, OutputError};
 use symora::cli::response::disclosure::{Cap, with_cap};
@@ -27,7 +27,7 @@ use symora::cli::response::{
     AffectedFileOutput, CallHierarchyOutput, CoverageGap, DefinitionOutput, DiagnosticOutput,
     EditOutput, FileChangeOutput, HoverOutput, ImpactOutput, LineRange, LocationOutput,
     NARROW_THE_QUERY, PositionOutput, RefOutput, Section, ServerStatusOutput, SymbolOutput,
-    TargetOutput, TestCoverageOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
+    TargetOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
 };
 use symora::models::diagnostic::DiagnosticsStatus;
 use symora::models::lsp::{CallHierarchyItem, IndexingDegradation};
@@ -701,18 +701,6 @@ fn test_output_basic() {
 }
 
 #[test]
-fn test_coverage_output_with_files() {
-    let out = TestCoverageOutput {
-        count: 3,
-        files: vec![
-            "tests/integration.rs".to_string(),
-            "tests/api.rs".to_string(),
-        ],
-    };
-    assert_json_snapshot!(out);
-}
-
-#[test]
 fn affected_file_output() {
     let out = AffectedFileOutput {
         file: "src/handler.rs".to_string(),
@@ -745,10 +733,7 @@ fn impact_output_full() {
             indexing: None,
             incomplete: false,
         },
-        coverage: TestCoverageOutput {
-            count: 3,
-            files: vec!["tests/api.rs".to_string()],
-        },
+        test_files: Section::new(vec!["tests/api.rs".to_string()]),
         files: vec![AffectedFileOutput {
             file: "src/handler.rs".to_string(),
             is_test: false,
@@ -818,11 +803,6 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
         total_references: Some(4),
         refs_status_counts: BTreeMap::from([("indexing_degraded", 1)]),
         callers_status_counts: BTreeMap::from([("not_callable", 1), ("references_derived", 1)]),
-        coverage: DiffCoverage {
-            with_tests: 1,
-            without_tests: 1,
-            ratio: Some(0.5),
-        },
         unmeasured_files: vec!["README.md".to_string()],
         incomplete: false,
         hints: vec![
@@ -833,6 +813,7 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
              their diff for what changed."
                 .to_string(),
         ],
+        test_files: Some(Section::new(vec!["tests/api.rs".to_string()])),
         changes: Section::new(vec![
             ChangedSymbolImpact {
                 refs: Some(3),
@@ -885,10 +866,7 @@ fn impact_output_without_blast_radius() {
             indexing: None,
             incomplete: false,
         },
-        coverage: TestCoverageOutput {
-            count: 0,
-            files: vec![],
-        },
+        test_files: Section::new(Vec::new()),
         files: vec![],
         blast_radius: None,
         next_commands: vec![],
