@@ -1,78 +1,122 @@
-//! The entries of a Python module's `__all__`. Each names a global of the
-//! module in a string, which its server (ty 1.5.0) gives neither among the
-//! global's references nor in its rename, so what renames or removes the
-//! global alone leaves `from module import *` failing.
-//!
-//! A module that takes the name through a star import writes it nowhere but
-//! in its `__all__`, so nothing there says which declaration the entry names,
-//! and it is not read.
+//! What a Python module exports by name, as the syntax tree reads it. An entry
+//! of `__all__` names a global of the module in a string, which its server (ty
+//! 1.5.0) gives neither among the global's references nor in its rename, so what
+//! renames or removes the global alone leaves `from module import *` failing.
 
-use tree_sitter::Node;
+use tree_sitter::{Node, Tree};
 
 use super::LineStarts;
+use super::call_sites::scalar_start;
 use super::supertypes::{WrittenName, parse};
 use crate::models::symbol::Language;
 
-/// The `__all__` entries of `content`, a Python file, naming a global bound
-/// at one of `positions` (1-indexed line and Unicode-scalar column): by its
-/// `def`, `class`, `type` or assignment, or by importing it from another module.
-/// A position that binds no global, as a method's does, has none.
-pub fn python_exports(
-    content: &str,
-    positions: impl IntoIterator<Item = (u32, u32)>,
-) -> Vec<WrittenName> {
-    if !content.contains("__all__") {
-        return Vec::new();
+/// A module's globals and what it lists of them.
+pub struct PythonModule<'a> {
+    content: &'a str,
+    tree: Tree,
+}
+
+impl<'a> PythonModule<'a> {
+    pub fn read(content: &'a str) -> Option<Self> {
+        let tree = parse(content, Language::Python)?;
+        Some(Self { content, tree })
     }
-    let Some(tree) = parse(content, Language::Python) else {
-        return Vec::new();
-    };
-    let lines = LineStarts::new(content);
-    let globals: Vec<&str> = positions
-        .into_iter()
-        .filter_map(|(line, column)| lines.byte(line, column))
-        .filter_map(|at| {
-            tree.root_node()
-                .named_descendant_for_byte_range(at, at + 1)
-                .filter(|name| name.kind() == "identifier" && binds_global(*name))
-        })
-        .map(|name| &content[name.byte_range()])
-        .collect();
-    if globals.is_empty() {
-        return Vec::new();
+
+    /// The globals bound at `positions` (1-indexed line and Unicode-scalar
+    /// column): by a `def`, `class`, `type` or assignment, or by importing one
+    /// from another module. A position that binds none, as a method's does, has
+    /// none.
+    pub fn globals_at(&self, positions: impl IntoIterator<Item = (u32, u32)>) -> Vec<&'a str> {
+        let lines = LineStarts::new(self.content);
+        positions
+            .into_iter()
+            .filter_map(|(line, column)| lines.byte(line, column))
+            .filter_map(|at| {
+                self.tree
+                    .root_node()
+                    .named_descendant_for_byte_range(at, at + 1)
+                    .filter(|name| name.kind() == "identifier" && binds_global(*name))
+            })
+            .map(|name| &self.content[name.byte_range()])
+            .collect()
     }
-    let mut entries = Vec::new();
-    let mut pending = vec![tree.root_node()];
-    while let Some(node) = pending.pop() {
-        let listed = match node.kind() {
-            "function_definition" | "class_definition" => continue,
-            "assignment" | "augmented_assignment" => node
-                .child_by_field_name("left")
-                .filter(|left| &content[left.byte_range()] == "__all__")
-                .and_then(|_| node.child_by_field_name("right")),
-            "call" => node
-                .child_by_field_name("function")
-                .filter(|method| {
-                    ["__all__.extend", "__all__.append"].contains(&&content[method.byte_range()])
-                })
-                .and_then(|_| node.child_by_field_name("arguments")),
-            _ => None,
-        };
-        match listed {
-            Some(listed) => entries.extend(
-                strings_in(listed)
-                    .into_iter()
-                    .filter(|text| globals.contains(&&content[text.byte_range()]))
-                    .map(|text| WrittenName::of(content, text)),
-            ),
-            None => {
-                let mut cursor = node.walk();
-                pending.extend(node.named_children(&mut cursor));
+
+    pub fn binds(&self, name: &str) -> bool {
+        let mut nodes = vec![self.tree.root_node()];
+        while let Some(node) = nodes.pop() {
+            let is_name = node.kind() == "identifier" && &self.content[node.byte_range()] == name;
+            if is_name && binds_global(node) {
+                return true;
             }
+            let mut cursor = node.walk();
+            nodes.extend(node.named_children(&mut cursor));
+        }
+        false
+    }
+
+    /// Where each `from … import *` names its module, by the last word of it.
+    pub fn star_imports(&self) -> Vec<(u32, u32)> {
+        let mut modules = Vec::new();
+        self.each_statement(|node| {
+            let mut cursor = node.walk();
+            let is_star = node.kind() == "import_from_statement"
+                && node
+                    .named_children(&mut cursor)
+                    .any(|child| child.kind() == "wildcard_import");
+            let module = node.child_by_field_name("module_name").filter(|_| is_star);
+            let last = module.map(|mut module| {
+                let mut cursor = module.walk();
+                while let Some(part) = module.named_children(&mut cursor).last() {
+                    module = part;
+                }
+                module
+            });
+            modules.extend(last.map(|name| scalar_start(self.content, name)));
+        });
+        modules.sort();
+        modules
+    }
+
+    /// The `__all__` entries naming one of `globals`.
+    pub fn exports(&self, globals: &[&str]) -> Vec<WrittenName> {
+        let text = |node: Node| &self.content[node.byte_range()];
+        let mut entries = Vec::new();
+        self.each_statement(|node| {
+            let listed = match node.kind() {
+                "assignment" | "augmented_assignment" => node
+                    .child_by_field_name("left")
+                    .filter(|left| text(*left) == "__all__")
+                    .and_then(|_| node.child_by_field_name("right")),
+                "call" => node
+                    .child_by_field_name("function")
+                    .filter(|method| ["__all__.extend", "__all__.append"].contains(&text(*method)))
+                    .and_then(|_| node.child_by_field_name("arguments")),
+                _ => None,
+            };
+            let named = listed.into_iter().flat_map(strings_in);
+            entries.extend(
+                named
+                    .filter(|entry| globals.contains(&text(*entry)))
+                    .map(|entry| WrittenName::of(self.content, entry)),
+            );
+        });
+        entries.sort_by_key(|entry| (entry.line, entry.column));
+        entries
+    }
+
+    /// Visit each node of the code the module itself runs, which no function's
+    /// or class's body is.
+    fn each_statement(&self, mut visit: impl FnMut(Node<'_>)) {
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if matches!(node.kind(), "function_definition" | "class_definition") {
+                continue;
+            }
+            visit(node);
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
         }
     }
-    entries.sort_by_key(|entry| (entry.line, entry.column));
-    entries
 }
 
 /// Whether an identifier is where a module binds one of its globals.
@@ -138,7 +182,11 @@ mod tests {
             .find(|(_, line)| *line == at)
             .unwrap();
         let column = line[..line.rfind(name).unwrap()].chars().count();
-        python_exports(content, [(row as u32 + 1, column as u32 + 1)])
+        let module = PythonModule::read(content).unwrap();
+        let globals = module.globals_at([(row as u32 + 1, column as u32 + 1)]);
+        assert_eq!(module.binds(name), !globals.is_empty(), "{at}");
+        module
+            .exports(&globals)
             .into_iter()
             .map(|entry| {
                 assert_eq!(entry.name, name);
@@ -199,6 +247,22 @@ def local():
             assert!(!listed(other, "run"), "{other}");
         }
         let renamed = "__all__ = [\"run\"]\nfrom core import run as start\n";
-        assert!(python_exports(renamed, [(2, 18)]).is_empty());
+        let module = PythonModule::read(renamed).unwrap();
+        assert!(module.globals_at([(2, 18)]).is_empty());
+    }
+
+    #[test]
+    fn a_star_import_is_asked_about_at_the_last_word_of_its_module() {
+        let content = "\
+é = 1; from pkg.core import *
+try:
+    from .near import *
+except ImportError:
+    from core import run
+def local():
+    from other import *
+";
+        let module = PythonModule::read(content).unwrap();
+        assert_eq!(module.star_imports(), [(1, 17), (3, 11)]);
     }
 }

@@ -21,7 +21,7 @@ use crate::cli::response::disclosure::name_some;
 use crate::cli::supertypes::{Supertypes, is_private_to_its_class};
 use crate::cli::utils::{find_named_at_position, holder_of, shell_arg};
 use crate::error::LspError;
-use crate::infra::ast;
+use crate::infra::ast::{self, WrittenName};
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 use crate::services::lsp::LspService;
@@ -32,7 +32,7 @@ pub struct Family {
     /// The other declarations, each in the project's source.
     pub members: Vec<Location>,
     /// The uses of any of them through `super()`.
-    pub super_uses: Vec<Location>,
+    pub super_uses: Vec<(PathBuf, WrittenName)>,
     /// What a rename of them all leaves with the old name, as hints say it.
     pub kept: Vec<String>,
 }
@@ -119,7 +119,7 @@ pub async fn family_of(
             let (line, column) = (used.member.line, used.member.column);
             match lsp.goto_definition(file, line, column).await?.data {
                 Some(of) if seen.contains(&place(&of.location)) => {
-                    super_uses.push(Location::point(file.clone(), line, column));
+                    super_uses.push((file.clone(), used.member));
                 }
                 Some(_) => {}
                 None => {

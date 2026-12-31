@@ -8,20 +8,19 @@
 //! this boundary are 1-indexed *character* counts (the AST layer's byte
 //! columns are converted before they reach the core).
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
 
 use crate::app::App;
+use crate::cli::exports::exports_of;
 use crate::cli::left_out::left_out_hints;
 use crate::cli::python_members::qualifier;
 use crate::cli::response::disclosure::{Cap, name_some, with_cap};
 use crate::cli::response::{LineRange, Section};
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::{shell_arg, text_search};
-use crate::infra::ast::python_exports;
 use crate::models::lsp::IndexingDegradation;
 use crate::models::symbol::{Language, Location, Symbol};
 use crate::services::source_scan::{is_identifier_char, spells_identifier};
@@ -693,7 +692,23 @@ async fn check_dangling_references(
         true => 0,
         false => deleted.end - deleted.start + 1,
     };
-    let exports = exports_of(file, &symbol, &refs.data);
+    let exports = match Language::from_path(file) {
+        Language::Python => {
+            let places = std::iter::once(&symbol.location).chain(&refs.data).cloned();
+            exports_of(app.lsp.as_ref(), app.root(), places).await
+        }
+        _ => Ok(Vec::new()),
+    };
+    let exports: Vec<Location> = match exports {
+        Ok(exports) => exports
+            .into_iter()
+            .map(|(file, entry)| Location::point(file, entry.line, entry.column))
+            .collect(),
+        Err(e) => {
+            tracing::warn!("Export lookup for delete's reference check failed: {e}");
+            return ReferenceCheck::Unverifiable("unavailable");
+        }
+    };
     let dangling: Vec<LocationOutput> = refs
         .data
         .iter()
@@ -773,31 +788,6 @@ async fn check_dangling_references(
             .collect(),
         uncounted,
     }
-}
-
-/// The `__all__` entries that name `symbol`, declared in `file`: in its own
-/// module, and in each one of `refs` that imports it and exports it again.
-/// A file that cannot be read adds none, and the reference that named it is
-/// counted already.
-fn exports_of(file: &Path, symbol: &Symbol, refs: &[Location]) -> Vec<Location> {
-    if Language::from_path(file) != Language::Python {
-        return Vec::new();
-    }
-    let mut bound: BTreeMap<&Path, Vec<(u32, u32)>> = BTreeMap::new();
-    for (file, at) in std::iter::once((file, &symbol.location))
-        .chain(refs.iter().map(|at| (at.file.as_path(), at)))
-    {
-        bound.entry(file).or_default().push((at.line, at.column));
-    }
-    bound
-        .into_iter()
-        .filter_map(|(file, at)| Some((file, at, std::fs::read_to_string(file).ok()?)))
-        .flat_map(|(file, at, content)| {
-            python_exports(&content, at)
-                .into_iter()
-                .map(|entry| Location::point(file.to_path_buf(), entry.line, entry.column))
-        })
-        .collect()
 }
 
 /// The no-references precondition, fail-closed: the ONLY state that
