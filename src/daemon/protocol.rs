@@ -144,6 +144,7 @@ pub const BUILD_ID: &str = env!("SYMORA_BUILD_ID");
 pub mod methods {
     pub const FIND_SYMBOLS: &str = "find_symbols";
     pub const FIND_REFERENCES: &str = "find_references";
+    pub const USES_LEFT_OUT: &str = "uses_left_out";
     pub const GOTO_DEFINITION: &str = "goto_definition";
     pub const GOTO_TYPE_DEFINITION: &str = "goto_type_definition";
     pub const FIND_IMPLEMENTATIONS: &str = "find_implementations";
@@ -177,7 +178,7 @@ pub mod methods {
 
     pub fn to_lsp_method(daemon_method: &str) -> Option<&'static str> {
         match daemon_method {
-            FIND_REFERENCES => Some("textDocument/references"),
+            FIND_REFERENCES | USES_LEFT_OUT => Some("textDocument/references"),
             GOTO_DEFINITION => Some("textDocument/definition"),
             GOTO_TYPE_DEFINITION => Some("textDocument/typeDefinition"),
             FIND_IMPLEMENTATIONS => Some("textDocument/implementation"),

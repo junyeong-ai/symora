@@ -763,6 +763,14 @@ mod tests {
         ) -> Result<Vec<crate::models::symbol::Symbol>, LspError> {
             self.symbols.clone().ok_or_else(self.failure)
         }
+        async fn uses_left_out(
+            &self,
+            _file: &std::path::Path,
+            _line: u32,
+            _column: u32,
+        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
+            unreachable!()
+        }
         async fn goto_definition(
             &self,
             _file: &Path,

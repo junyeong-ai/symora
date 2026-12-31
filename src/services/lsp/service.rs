@@ -8,15 +8,15 @@ use super::LspService;
 use super::cache::{SymbolCache, WorkspaceSymbolCache};
 use crate::error::LspError;
 use crate::infra::lsp::watch::FileWatch;
-use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, WorkspaceScope};
+use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, ProjectScope};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
     CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, IndexingDegradation,
-    PrepareRenameResult, RenameResult, path_to_uri,
+    LeftOut, PrepareRenameResult, RenameResult, path_to_uri,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 
-use super::{hierarchy, info, navigation, rename, symbols};
+use super::{hierarchy, info, navigation, projects, rename, symbols};
 
 pub struct DefaultLspService {
     pub(super) manager: Arc<LspManager>,
@@ -144,6 +144,15 @@ impl LspService for DefaultLspService {
         navigation::find_references(self, file, line, column).await
     }
 
+    async fn uses_left_out(
+        &self,
+        file: &Path,
+        line: u32,
+        column: u32,
+    ) -> Result<Vec<LeftOut>, LspError> {
+        projects::uses_left_out(self, file, line, column).await
+    }
+
     async fn goto_definition(
         &self,
         file: &Path,
@@ -268,7 +277,11 @@ pub(super) async fn ensure_indexed(
     use super::helpers::find_project_entry;
     use crate::infra::lsp::client::IndexingState;
 
-    let linked = client.link_projects(file, WorkspaceScope::Own).await?;
+    let given = client.give_projects(file, ProjectScope::Own).await?;
+    let is_short = !given.left_out.is_empty();
+    let linked = given
+        .waited
+        .max(is_short.then_some(IndexingDegradation::Partial));
     let state = client.indexing_state();
     if state.is_usable() {
         return Ok(state.degradation().max(linked));

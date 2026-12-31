@@ -115,6 +115,7 @@ pub async fn execute(args: RefsArgs, app: &App) -> Result<()> {
                     analysis.anchor().input.column,
                 ));
             }
+            hints.extend(analysis.left_out_hints(app.lsp.as_ref(), root).await);
             hints.extend(analysis.member_reach_hint());
             hints.extend(
                 Supertypes::new(app.lsp.as_ref(), root)

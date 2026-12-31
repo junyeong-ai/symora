@@ -156,6 +156,12 @@ impl CargoWorkspaces {
 }
 
 impl CargoWorkspace {
+    pub fn package_directories(&self) -> impl Iterator<Item = PathBuf> {
+        self.packages
+            .iter()
+            .map(|package| package.directory.clone())
+    }
+
     /// Whether `manifest` is the workspace's own or one of its packages'.
     pub fn holds(&self, manifest: &Path) -> bool {
         self.manifest == manifest

@@ -45,7 +45,7 @@ An absent marker is false.
 | `truncated` | Fewer shown than counted; the count is exact. |
 | `incomplete`, `coverage_gaps`, `refs_status: indexing_degraded` | The count is a lower bound. |
 | `indexing: unconfirmed` | The server cannot say whether it read the whole workspace, so a zero is not "none". Only rust-analyzer and ty can, so retrying does not clear it elsewhere. |
-| `indexing: partial` | More projects or files may hold a use than the server can be given at once, so the count is a lower bound and a rename is refused. Search the name with `rg` for the rest. A `tsconfig.json` or `jsconfig.json` that includes the files lifts it for TypeScript and JavaScript. |
+| `indexing: partial` | Files that may hold a use are not counted, so the count is a lower bound and a rename is refused. A hint names them and what to do. |
 | `indexing: timed_out` | Retry once the server is warm. |
 | `callers_status: references_derived` | Read off references, so a use as a value counts as a call. |
 | `degraded_column` | Check the position in the source before editing there. |

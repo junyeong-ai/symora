@@ -74,7 +74,7 @@ jobs:
         run: cargo hack check --rust-version --all-targets --locked
 
   lang-fixtures:
-    name: Real language servers (ty, tsc, rust-analyzer)
+    name: Real language servers
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -110,6 +110,13 @@ jobs:
         run: |
           uv sync --frozen
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install gopls and clangd
+        run: |
+          go install golang.org/x/tools/gopls@v0.25.0
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends clangd
 
       - name: Run real-server tests
         run: cargo nextest run --test lang_fixtures --test parity --run-ignored ignored-only

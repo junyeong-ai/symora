@@ -13,7 +13,7 @@ use crate::daemon::wire::{
 use crate::error::LspError;
 use crate::models::diagnostic::{Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticsReport};
 use crate::models::lsp::{
-    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, Position,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, LeftOut, Position,
     PrepareRenameResult, Range, RenameResult,
 };
 use crate::models::symbol::{Language, Location, Symbol};
@@ -84,6 +84,15 @@ impl LspService for DaemonLspService {
             response.references.into_iter().map(Into::into).collect(),
             response.indexing,
         ))
+    }
+
+    async fn uses_left_out(
+        &self,
+        file: &Path,
+        line: u32,
+        column: u32,
+    ) -> Result<Vec<LeftOut>, LspError> {
+        parse(self.client.uses_left_out(file, line, column).await?)
     }
 
     async fn goto_definition(

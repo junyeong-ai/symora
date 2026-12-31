@@ -11,7 +11,7 @@ use crate::models::lsp::{CallHierarchyItem, Indexed, path_to_uri};
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{REFERENCES, hold_uses};
+use super::projects::{UsesOf, give_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn incoming_calls(
@@ -64,9 +64,9 @@ async fn call_hierarchy(
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
                 let loaded = match incoming {
-                    true => {
-                        hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?
-                    }
+                    true => give_uses(&client, max_file_size, UsesOf::references(&file, position))
+                        .await?
+                        .degradation(),
                     // The file's own project resolves what it calls.
                     false => None,
                 };

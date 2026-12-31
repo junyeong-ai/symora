@@ -21,7 +21,7 @@ cargo test
 
 After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other. Check an example or an output claim in prose against the binary. The binary embeds the skill and tests check it, so a change to the skill runs `cargo test` too.
 
-A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, then:
+A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, gopls and clangd, then:
 
 ```bash
 (cd tests/fixtures/python/monorepo && uv sync --frozen)
@@ -30,7 +30,7 @@ PATH="$PWD/tests/fixtures/python/monorepo/.venv/bin:$PWD/tests/fixtures/typescri
   cargo test --test lang_fixtures --test parity -- --include-ignored
 ```
 
-Put `node`'s own directory on `PATH` ahead of a version manager's shim: the tests hide the shim's global configuration, so it cannot start `node` and tsc never answers.
+Put the own directories of `cargo`, `node` and `go` on `PATH` ahead of a version manager's shims: the tests hide the shims' global configuration, so they start nothing and the servers never answer.
 
 Write a test so that it can fail, and inject the defect once to see it:
 

@@ -24,8 +24,12 @@ use crate::models::symbol::Language;
 
 mod capabilities;
 mod cargo_projects;
+mod clang_builds;
 mod diagnostic_pull;
+mod given_projects;
+mod go_workspace;
 mod indexing;
+mod package_imports;
 mod process;
 mod tsc_projects;
 
@@ -34,9 +38,10 @@ use diagnostic_pull::{DIAGNOSTIC_METHOD, PullProviders};
 use indexing::{IndexingStatus, reads_the_workspace_to_answer};
 use process::ServerProcess;
 
-pub use cargo_projects::WorkspaceScope;
 pub use diagnostic_pull::DiagnosticPull;
+pub use given_projects::{GivenProjects, ProjectScope};
 pub use indexing::{IndexingEvent, IndexingQuery, IndexingState};
+pub use package_imports::{PackageImport, WorkspacePackage};
 
 type PendingRequest = oneshot::Sender<Response>;
 
@@ -406,8 +411,11 @@ pub struct LspClient {
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
+    clang_builds: clang_builds::ClangBuilds,
     held_projects: tsc_projects::HeldProjects,
+    joined_modules: go_workspace::JoinedModules,
     linked_projects: cargo_projects::LinkedProjects,
+    package_imports: package_imports::PackageImports,
     /// Kept only for a language whose server is offered pull diagnostics.
     pull_providers: std::sync::Mutex<PullProviders>,
     /// What the server is answered when it asks for its configuration.
@@ -463,8 +471,11 @@ impl LspClient {
             file_watching,
             watched_files: std::sync::Mutex::new(WatchRegistry::default()),
             watched_backlog: Arc::default(),
+            clang_builds: clang_builds::ClangBuilds::default(),
             held_projects: tsc_projects::HeldProjects::default(),
+            joined_modules: go_workspace::JoinedModules::default(),
             linked_projects: cargo_projects::LinkedProjects::default(),
+            package_imports: package_imports::PackageImports::default(),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
         })
@@ -1040,6 +1051,7 @@ impl LspClient {
                             tracing::debug!("Cached {} diagnostics for {}", count, uri);
                         }
                     }
+                    "$/progress" => self.clang_builds.observe_progress(&params),
                     "experimental/serverStatus" => self.observe_server_status(&params),
                     "window/logMessage" | "window/showMessage" => {
                         if let Some(msg) = params.get("message").and_then(|m| m.as_str()) {
@@ -1674,8 +1686,11 @@ impl LspClient {
     /// They join its [`Backlog`], so the caller never waits on the server and
     /// no budget of anyone's cuts them off while it lives.
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
+        self.clang_builds.note(changes);
         self.held_projects.note(changes);
+        self.joined_modules.note(changes);
         self.linked_projects.note(changes);
+        self.package_imports.note(changes);
         let events = self
             .watched_files
             .lock()

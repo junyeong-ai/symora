@@ -8,7 +8,7 @@ use crate::models::lsp::{Indexed, PrepareRenameResult, RenameResult, path_to_uri
 use super::converters::*;
 use super::helpers::*;
 use super::position::encoded_offset_to_byte;
-use super::projects::{REFERENCES, hold_uses};
+use super::projects::{UsesOf, give_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn prepare_rename(
@@ -136,8 +136,9 @@ pub(super) async fn rename(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded =
-                    hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?;
+                let loaded = give_uses(&client, max_file_size, UsesOf::references(&file, position))
+                    .await?
+                    .degradation();
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
                 let params = serde_json::json!({

@@ -24,9 +24,8 @@ pub struct Position {
 pub enum IndexingDegradation {
     /// Workspace readiness was not confirmed throughout the query.
     Unconfirmed,
-    /// The server was not given every project or file that may hold an answer,
-    /// there being more than it is given at once. Results are a lower bound
-    /// that no retry raises.
+    /// Files that may hold an answer were not searched for it ([`LeftOut`]).
+    /// Results are a lower bound that no retry raises.
     Partial,
     /// The workspace-indexing wait hit its budget; results are a lower
     /// bound. Retrying after the server warms up may return more.
@@ -54,6 +53,28 @@ pub struct Indexed<T> {
     /// `Some` when the query ran under degraded workspace indexing —
     /// `data` is then a lower bound, not a complete enumeration.
     pub indexing: Option<IndexingDegradation>,
+}
+
+/// Files that spell a symbol's name and that an answer about its uses does
+/// not cover.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LeftOut {
+    pub files: Vec<std::path::PathBuf>,
+    pub cause: LeftOutCause,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeftOutCause {
+    /// The server was not given them or their project.
+    NotGiven,
+    /// They import the package by a name that leads to nothing from there.
+    Unresolved { package: String },
+    /// They import a declaration the package was built to, and the server
+    /// counts their uses there.
+    Built {
+        declaration: crate::models::symbol::Location,
+    },
 }
 
 impl<T> Indexed<T> {

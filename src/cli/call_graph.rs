@@ -472,6 +472,14 @@ pub(crate) mod test_support {
         ) -> Result<Indexed<Vec<Location>>, LspError> {
             unreachable!()
         }
+        async fn uses_left_out(
+            &self,
+            _file: &Path,
+            _line: u32,
+            _column: u32,
+        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
+            unreachable!()
+        }
         async fn goto_definition(
             &self,
             _file: &Path,

@@ -278,13 +278,14 @@ async fn fetch_context(
     let uncounted = Supertypes::new(lsp, root)
         .hints_of(&analysis, Given::ReferencesAndCallers)
         .await;
+    let left_out = analysis.left_out_hints(lsp, root).await;
     ContextOutput {
         target,
         coverage_gaps: Vec::new(),
         refs: refs_summary,
-        hints: analysis
-            .member_reach_hint()
+        hints: left_out
             .into_iter()
+            .chain(analysis.member_reach_hint())
             .chain(uncounted)
             .chain(analysis.anchor().outside_project_hint(root, "references"))
             .collect(),
@@ -793,6 +794,14 @@ mod tests {
             _line: u32,
             _column: u32,
         ) -> Result<crate::models::lsp::Indexed<Vec<Location>>, LspError> {
+            unreachable!()
+        }
+        async fn uses_left_out(
+            &self,
+            _file: &Path,
+            _line: u32,
+            _column: u32,
+        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
             unreachable!()
         }
         async fn goto_definition(

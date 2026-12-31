@@ -5,6 +5,7 @@ pub mod deadline;
 pub mod fd_limit;
 pub mod file_filter;
 pub mod file_lock;
+pub mod go_modules;
 pub mod lsp;
 pub mod retry;
 pub mod signal;

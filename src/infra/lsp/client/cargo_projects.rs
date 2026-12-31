@@ -19,7 +19,7 @@ use std::time::Duration;
 use serde_json::Value;
 
 use super::diagnostic_pull::PROJECT_METHOD;
-use super::{IndexingEvent, LspClient};
+use super::{GivenProjects, IndexingEvent, LspClient, ProjectScope};
 use crate::error::LspError;
 use crate::infra::cargo_workspaces::{CargoWorkspace, CargoWorkspaces, MANIFEST, manifests};
 use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER, ServerConfiguration};
@@ -35,15 +35,6 @@ const LINKED_PROJECTS: &str = "linkedProjects";
 /// How long the server is given to load a linked workspace before it is asked
 /// again whether it has.
 const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-
-/// The workspaces a question about a file reads.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkspaceScope {
-    /// The file's own.
-    Own,
-    /// Every one that can use what the file declares.
-    Using,
-}
 
 #[derive(Default)]
 pub(super) struct LinkedProjects {
@@ -104,30 +95,29 @@ fn found_from(root: &Path) -> Vec<PathBuf> {
 
 impl LspClient {
     /// Have rust-analyzer load the workspaces of `scope` around `file`, and
-    /// wait for it. Returns the degradation of an answer that
-    /// does not have them all; `None` for any other server.
-    pub async fn link_projects(
+    /// wait for it.
+    pub(super) async fn link_projects(
         &self,
         file: &Path,
-        scope: WorkspaceScope,
-    ) -> Result<Option<IndexingDegradation>, LspError> {
+        scope: ProjectScope,
+    ) -> Result<GivenProjects, LspError> {
         let mut links = self.linked_projects.links.lock().await;
         let Some(links) = self.read_links(&mut links).await? else {
-            return Ok(None);
+            return Ok(GivenProjects::default());
         };
         let workspaces = Arc::clone(&links.workspaces);
         let read = match scope {
-            WorkspaceScope::Own => workspaces.of(file).into_iter().collect(),
-            WorkspaceScope::Using => workspaces.using(file),
+            ProjectScope::Own => workspaces.of(file).into_iter().collect(),
+            ProjectScope::Using => workspaces.using(file),
         };
-        let mut left_out = false;
+        let mut left_out = Vec::new();
         let mut added = false;
         for workspace in read {
             if links.has(workspace) {
                 continue;
             }
             if links.linked.len() == MAX_LINKED_WORKSPACES {
-                left_out = true;
+                left_out.extend(workspace.package_directories());
                 continue;
             }
             links.linked.push(workspace.manifest.clone());
@@ -137,8 +127,10 @@ impl LspClient {
         if added {
             self.send_links(links).await?;
         }
-        let loaded = self.await_linked(links).await?;
-        Ok(loaded.max(left_out.then_some(IndexingDegradation::Partial)))
+        Ok(GivenProjects {
+            waited: self.await_linked(links).await?,
+            left_out,
+        })
     }
 
     /// The directories of the packages rust-analyzer does not load.
@@ -151,8 +143,7 @@ impl LspClient {
             .workspaces
             .iter()
             .filter(|workspace| !links.has(workspace))
-            .flat_map(|workspace| &workspace.packages)
-            .map(|package| package.directory.clone())
+            .flat_map(CargoWorkspace::package_directories)
             .collect())
     }
 

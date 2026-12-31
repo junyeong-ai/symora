@@ -5,6 +5,7 @@ pub mod commands;
 pub mod errors;
 pub mod file_symbols;
 pub mod input_error;
+pub mod left_out;
 pub mod location;
 pub mod output;
 pub mod python_members;

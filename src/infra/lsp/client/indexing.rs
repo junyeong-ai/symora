@@ -9,8 +9,9 @@
 //! lib.rs), so its first answer is read from the whole workspace
 //! ([`reads_the_workspace_to_answer`]). Any other server's answers stay
 //! unconfirmed, tsc's among them though it is made to hold every project
-//! (`tsc_projects`): one that imports a package through built declarations with no
-//! declaration map uses those, and nothing it answers says so.
+//! (`tsc_projects`) and asked where each package name leads
+//! (`package_imports`): an import can also reach built code by its path, and
+//! nothing tsc answers says so.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -142,10 +143,12 @@ impl LspClient {
 
     pub fn indexing_query(&self, waited: Option<IndexingDegradation>) -> IndexingQuery<'_> {
         let initial = self.indexing_status();
-        let degradation = if initial.state == IndexingState::Ready {
-            None
-        } else {
-            waited.or(initial.state.degradation())
+        // A server that has become ready since makes up for a wait, and not for
+        // the files it was not given.
+        let is_short = |degradation: &_| *degradation == IndexingDegradation::Partial;
+        let degradation = match initial.state {
+            IndexingState::Ready => waited.filter(is_short),
+            state => waited.or(state.degradation()),
         };
         IndexingQuery {
             client: self,
@@ -409,6 +412,13 @@ mod tests {
             Some(IndexingDegradation::Unconfirmed)
         );
         assert!(client.indexing_query(None).finish(()).indexing.is_none());
+        for (waited, stands) in [
+            (IndexingDegradation::TimedOut, false),
+            (IndexingDegradation::Partial, true),
+        ] {
+            let marked = client.indexing_query(Some(waited)).finish(()).indexing;
+            assert_eq!(marked, stands.then_some(waited));
+        }
 
         let interrupted = client.indexing_query(None);
         client.apply_indexing_event(IndexingEvent::ServerBusy);

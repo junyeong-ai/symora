@@ -174,7 +174,7 @@ flowchart LR
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast. Where no daemon can run, commands do the work themselves.
-- **A repository of several projects is read together.** The TypeScript and Rust servers read only the project of an open file, or the root's workspace. Symora has them read each package with a `tsconfig.json` of its own and each crate outside the root workspace that a question reaches, so references there are found and renamed too. The server's memory grows with the projects it reads.
+- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. References there are found and renamed too. The server's memory grows with the projects it reads.
 - **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
 
@@ -198,7 +198,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
-| `indexing: "partial"` | More projects or files may use the name than the server can be given at once, so it did not read them all and `count` is a lower bound | Search the name with `rg` for the rest. For TypeScript and JavaScript, a `tsconfig.json` or `jsconfig.json` that includes the files clears it |
+| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed or leads to its built declarations and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 

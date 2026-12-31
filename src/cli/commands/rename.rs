@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
+use crate::cli::left_out::left_out_hints;
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
 use crate::cli::utils::find_named_at_position;
@@ -93,8 +94,11 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         ctx.print_error(member.refusal("Rename"));
         return Ok(());
     }
+    let at = (&*loc.file, loc.line, loc.column);
+    let left_out = left_out_hints(app.lsp.as_ref(), app.root(), at, answer.indexing).await;
     if let Some(refusal) = refuse_partial_rename(
         answer.indexing,
+        &left_out,
         args.preview.dry_run,
         args.accept_unconfirmed,
     ) {
@@ -156,7 +160,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                         },
                         indexing: answer.indexing,
                         coverage_gaps: member.iter().map(Qualifier::coverage_gap).collect(),
-                        hints: member.into_iter().map(|q| q.hint).collect(),
+                        hints: member.into_iter().map(|q| q.hint).chain(left_out).collect(),
                     };
                     ctx.print_success(response);
                 }
@@ -223,6 +227,7 @@ fn rename_exports(changes: &mut [FileChangeWithEdits], new_name: &str) {
 /// reviewed the preview.
 fn refuse_partial_rename(
     indexing: Option<IndexingDegradation>,
+    left_out: &[String],
     dry_run: bool,
     accept_unconfirmed: bool,
 ) -> Option<OutputError> {
@@ -231,17 +236,18 @@ fn refuse_partial_rename(
         IndexingDegradation::TimedOut => {
             "Use `--dry-run` to inspect the edits. The readiness wait exhausted its budget; \
              retrying may help when the language server subsequently confirms readiness."
+                .to_string()
         }
-        IndexingDegradation::Partial => {
-            "More projects or files may use the name than the language server can be given at \
-             once. For TypeScript and JavaScript, include the files in a tsconfig.json or \
-             jsconfig.json and retry; otherwise rename them by hand."
-        }
+        IndexingDegradation::Partial => format!(
+            "The edits would leave files with the old name. {}",
+            left_out.join(". ")
+        ),
         IndexingDegradation::Unconfirmed if accept_unconfirmed => return None,
         IndexingDegradation::Unconfirmed => {
             "Use `--dry-run` to inspect the edits, then apply them with `--accept-unconfirmed`. \
              The language server has not confirmed workspace readiness; retrying alone does \
              not establish completeness."
+                .to_string()
         }
     };
     Some(
@@ -265,8 +271,7 @@ fn rename_message(dry_run: bool, indexing: Option<IndexingDegradation>) -> Optio
              them with --accept-unconfirmed.",
         ),
         (true, Some(IndexingDegradation::Partial)) => Some(
-            "Preview only. The language server was not given every file that may use the name, so \
-             the edits are short and application is refused.",
+            "Preview only. The edits leave out the files hints name, so application is refused.",
         ),
         (true, Some(IndexingDegradation::TimedOut)) => Some(
             "Preview only. The readiness wait timed out; application is refused until a retry \
@@ -355,21 +360,22 @@ mod tests {
             IndexingDegradation::Partial,
             IndexingDegradation::Unconfirmed,
         ] {
-            let error = refuse_partial_rename(Some(degradation), false, false).unwrap();
+            let error = refuse_partial_rename(Some(degradation), &[], false, false).unwrap();
             assert_eq!(error.code, ErrorCode::PreconditionFailed);
             assert!(error.message.contains(degradation.as_str()));
-            assert!(refuse_partial_rename(Some(degradation), true, false).is_none());
+            assert!(refuse_partial_rename(Some(degradation), &[], true, false).is_none());
         }
         assert!(
-            refuse_partial_rename(Some(IndexingDegradation::Unconfirmed), false, true).is_none()
+            refuse_partial_rename(Some(IndexingDegradation::Unconfirmed), &[], false, true)
+                .is_none()
         );
         for degradation in [IndexingDegradation::TimedOut, IndexingDegradation::Partial] {
             assert!(
-                refuse_partial_rename(Some(degradation), false, true).is_some(),
+                refuse_partial_rename(Some(degradation), &[], false, true).is_some(),
                 "an edit set known to be short is never accepted: {degradation:?}"
             );
         }
-        assert!(refuse_partial_rename(None, false, false).is_none());
-        assert!(refuse_partial_rename(None, true, false).is_none());
+        assert!(refuse_partial_rename(None, &[], false, false).is_none());
+        assert!(refuse_partial_rename(None, &[], true, false).is_none());
     }
 }

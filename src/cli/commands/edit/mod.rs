@@ -15,6 +15,7 @@ use anyhow::Result;
 use clap::{Args, Subcommand};
 
 use crate::app::App;
+use crate::cli::left_out::left_out_hints;
 use crate::cli::python_members::qualifier;
 use crate::cli::response::disclosure::{Cap, name_some, with_cap};
 use crate::cli::response::{LineRange, Section};
@@ -734,7 +735,10 @@ async fn check_dangling_references(
     }
     let supertypes = Supertypes::new(app.lsp.as_ref(), app.output.root());
     let above = supertypes.uncounted(file, &symbol, Given::References).await;
-    let uncounted = supertypes.hints(&[above]);
+    let root = app.output.root();
+    let at = (file, symbol.location.line, symbol.location.column);
+    let mut uncounted = left_out_hints(app.lsp.as_ref(), root, at, indexing).await;
+    uncounted.extend(supertypes.hints(&[above]));
     section.hints.extend(uncounted.iter().cloned());
     let refs_command = format!(
         "symora refs -- {}",
@@ -894,12 +898,10 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
                          language server confirms readiness. Otherwise check `{refs_command}` \
                          yourself and rerun without --expect-no-references."
                     ),
-                    IndexingDegradation::Partial =>
-                        "More projects or files may use it than the language server can be \
-                         given at once. For TypeScript and JavaScript, include the files in a \
-                         tsconfig.json or jsconfig.json and retry; otherwise search the name \
-                         yourself and rerun without --expect-no-references."
-                            .to_string(),
+                    IndexingDegradation::Partial => format!(
+                        "{}. Check those yourself and rerun without --expect-no-references.",
+                        uncounted.join(". ")
+                    ),
                     IndexingDegradation::Unconfirmed => format!(
                         "The language server has not confirmed workspace readiness, and \
                          retrying alone does not establish completeness. Check \

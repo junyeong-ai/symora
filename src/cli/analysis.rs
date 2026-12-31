@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::ParsedLocation;
+use crate::cli::left_out::left_out_hints;
 use crate::cli::response::disclosure::OutsideCallables;
 use crate::cli::utils::{
     AnchorResolution, RefsClassification, SymbolResolution, Unresolved, ambiguity_hint,
@@ -444,6 +445,12 @@ impl LocationAnalysis {
         }
         let declaring = self.declaring_type.as_ref()?;
         Some(member_reach(name, declaring))
+    }
+
+    /// What keeps files out of the reference set.
+    pub async fn left_out_hints(&self, lsp: &dyn LspService, root: &Path) -> Vec<String> {
+        let at = (&*self.anchor.file, self.anchor.line, self.anchor.column);
+        left_out_hints(lsp, root, at, self.indexing).await
     }
 
     /// Where the anchor runs although no reference names it: see
@@ -1053,6 +1060,14 @@ pub(crate) mod tests {
                 .get(file)
                 .cloned()
                 .ok_or_else(|| LspError::server_error_friendly(-1, "no symbols".to_string()))
+        }
+        async fn uses_left_out(
+            &self,
+            _file: &Path,
+            _line: u32,
+            _column: u32,
+        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
+            unreachable!()
         }
         async fn goto_definition(
             &self,

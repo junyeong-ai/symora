@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::error::LspError;
 use crate::infra::lsp::protocol::{Hover, TextDocumentIdentifier, TextDocumentPositionParams};
-use crate::infra::lsp::{LspClient, LspFeature, WorkspaceScope};
+use crate::infra::lsp::{LspClient, LspFeature, ProjectScope};
 use crate::models::diagnostic::{Diagnostic, DiagnosticsReport, DiagnosticsStatus};
 use crate::models::lsp::{HoverInfo, Indexed, path_to_uri};
 
@@ -94,7 +94,7 @@ pub(super) async fn diagnostics(
             async move {
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
-                client.link_projects(&file, WorkspaceScope::Own).await?;
+                client.give_projects(&file, ProjectScope::Own).await?;
                 let version = client.sync_document_for_diagnostics(&uri, &content).await?;
                 // Snapshot AFTER the sync: for servers that omit publish
                 // versions, only arrivals strictly after the didChange went

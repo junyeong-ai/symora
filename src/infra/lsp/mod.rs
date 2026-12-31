@@ -11,8 +11,8 @@ pub mod watch;
 
 pub use capabilities::{LspFeature, SupportLevel, get_alternative_suggestion, get_support_level};
 pub use client::{
-    DiagnosticPull, IndexingEvent, IndexingState, LspClient, WorkspaceScope, content_generation,
-    note_workspace_content_changed,
+    DiagnosticPull, IndexingEvent, IndexingState, LspClient, PackageImport, ProjectScope,
+    WorkspacePackage, content_generation, note_workspace_content_changed,
 };
 pub use health::HealthMonitor;
 pub use manager::LspManager;

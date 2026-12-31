@@ -53,6 +53,10 @@ struct Held {
 }
 
 impl HeldProjects {
+    pub(super) fn changes(&self) -> u64 {
+        self.changes.load(Ordering::Acquire)
+    }
+
     pub(super) fn outdate(&self) {
         self.changes.fetch_add(1, Ordering::AcqRel);
     }
@@ -73,7 +77,7 @@ impl HeldProjects {
 
 /// The extensions of the files a tsc server reads, whichever of its two
 /// languages it serves.
-fn source_extensions() -> Vec<&'static str> {
+pub(super) fn source_extensions() -> Vec<&'static str> {
     [Language::TypeScript, Language::JavaScript]
         .iter()
         .flat_map(|language| language.extensions().iter().copied())
@@ -125,7 +129,7 @@ impl LspClient {
     pub async fn hold_projects(&self) -> Result<Arc<Vec<PathBuf>>, LspError> {
         let mut last = self.held_projects.last.lock().await;
         self.refresh_drifted_overlays().await;
-        let changes = self.held_projects.changes.load(Ordering::Acquire);
+        let changes = self.held_projects.changes();
         if let Some(held) = last.as_ref()
             && held.at == changes
             && self.file_watching
@@ -227,9 +231,12 @@ impl LspClient {
         Ok(true)
     }
 
-    /// Whether the server still holds every one of `uris` open.
-    pub async fn holds_open(&self, uris: &[String]) -> bool {
+    /// The files among `uris` the server no longer holds open.
+    pub async fn closed_among(&self, uris: &[String]) -> Vec<PathBuf> {
         let cache = self.document_cache.read().await;
-        uris.iter().all(|uri| cache.docs.contains_key(uri))
+        uris.iter()
+            .filter(|uri| !cache.docs.contains_key(*uri))
+            .map(|uri| uri_to_path(uri))
+            .collect()
     }
 }

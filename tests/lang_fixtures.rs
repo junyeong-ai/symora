@@ -3,7 +3,7 @@
 //! These exercise the full stack — server resolution, venv discovery,
 //! workspace configuration, session lifetime — against a real ty on a
 //! committed two-package uv workspace whose every assertion crosses the
-//! package boundary, a real tsc and a real rust-analyzer. The defect class
+//! package boundary, and a real tsc, rust-analyzer, gopls and clangd. The defect class
 //! they guard (server detection, settings delivery, protocol handling) is
 //! invisible to hermetic tests.
 //!
@@ -161,9 +161,22 @@ fn rust_analyzer_on_path() -> bool {
         || skip("rust-analyzer does not run here — `rustup component add rust-analyzer`")
 }
 
+fn gopls_on_path() -> bool {
+    runs_with("gopls", "version")
+        || skip("gopls does not run here — `go install golang.org/x/tools/gopls@latest`")
+}
+
+fn clangd_on_path() -> bool {
+    runs("clangd") || skip("clangd does not run here — install LLVM's")
+}
+
 fn runs(server: &str) -> bool {
+    runs_with(server, "--version")
+}
+
+fn runs_with(server: &str, version: &str) -> bool {
     Command::new(server)
-        .arg("--version")
+        .arg(version)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -185,6 +198,19 @@ fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
         std::fs::write(path, content).unwrap();
     }
     dir
+}
+
+/// The files the entries of `list` are in, each once.
+fn files(page: &Value, list: &str) -> Vec<String> {
+    let mut files: Vec<String> = page[list]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {list} in {page}"))
+        .iter()
+        .map(|item| item["file"].as_str().unwrap().to_string())
+        .collect();
+    files.sort();
+    files.dedup();
+    files
 }
 
 fn errors(page: &Value) -> usize {
@@ -1012,17 +1038,6 @@ fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
         "tsc_finds_the_uses_in_projects_nothing_has_opened",
         repo.path(),
     );
-    let files = |page: &Value, list: &str| {
-        let mut files: Vec<String> = page[list]
-            .as_array()
-            .unwrap_or_else(|| panic!("no {list} in {page}"))
-            .iter()
-            .map(|item| item["file"].as_str().unwrap().to_string())
-            .collect();
-        files.dedup();
-        files.sort();
-        files
-    };
 
     let renamed = session.ask(&["rename", "core/src/index.ts:1:17", "size", "--dry-run"]);
     assert_eq!(
@@ -1096,6 +1111,167 @@ fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
     }
     let refused = session.ask(&["rename", "core.js:1:17", "usual", "--accept-unconfirmed"]);
     assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+}
+
+/// A package is imported by a name that leads to its source only once it is
+/// installed, and then only through a declaration map. Short of that the files
+/// that use a symbol are named, and with them where a built package has their
+/// uses counted.
+#[cfg(unix)]
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source() {
+    if !tsc_on_path() {
+        return;
+    }
+    let config = "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"src\"]}\n";
+    let repo = repository(&[
+        (".gitignore", "node_modules\ndist\n"),
+        (
+            "core/package.json",
+            "{\"name\": \"@acme/core\", \"type\": \"module\", \"exports\": \"./dist/index.js\"}\n",
+        ),
+        ("core/tsconfig.json", config),
+        (
+            "core/src/index.ts",
+            "export function area() {}\nfunction inner() {}\ninner();\n",
+        ),
+        (
+            "app/package.json",
+            "{\"name\": \"app\", \"type\": \"module\"}\n",
+        ),
+        ("app/tsconfig.json", config),
+        (
+            "app/src/a.ts",
+            "import { area } from \"@acme/core\";\narea();\n",
+        ),
+        (
+            "app/src/b.ts",
+            "import type { gone } from \"@acme/core\";\nimport \"@acme/core/x.css\";\n\
+             // area\nfunction area() {}\narea();\nfunction inner() {}\n",
+        ),
+    ]);
+    let session = Session::new(
+        "tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source",
+        repo.path(),
+    );
+    let hints_of = |page: &Value| page["hints"].to_string();
+
+    let uninstalled = session.ask(&["refs", "core/src/index.ts:1"]);
+    assert_eq!(uninstalled["indexing"], "partial", "{uninstalled}");
+    let hints = hints_of(&uninstalled);
+    assert!(
+        hints.contains("1 file(s)") && hints.contains("app/src/a.ts"),
+        "{uninstalled}"
+    );
+    let refused = session.ask(&["rename", "core/src/index.ts:1:17", "surface"]);
+    let hint = refused["error"]["hint"].to_string();
+    assert!(hint.contains("app/src/a.ts"), "{refused}");
+    let inner = session.ask(&["refs", "core/src/index.ts:2"]);
+    assert_eq!(inner["indexing"], "unconfirmed", "{inner}");
+
+    std::fs::create_dir_all(repo.path().join("core/dist")).unwrap();
+    std::fs::write(
+        repo.path().join("core/dist/index.d.ts"),
+        "export declare function area(): void;\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.path().join("node_modules/@acme")).unwrap();
+    std::os::unix::fs::symlink(
+        repo.path().join("core"),
+        repo.path().join("node_modules/@acme/core"),
+    )
+    .unwrap();
+    let built = session.settled(
+        &["refs", "core/src/index.ts:1"],
+        |page| hints_of(page).contains("symora refs -- 'core/dist/index.d.ts:1:25'"),
+        "an install is followed",
+    );
+    assert_eq!(built["indexing"], "partial", "{built}");
+    let there = session.ask(&["refs", "core/dist/index.d.ts:1:25"]);
+    assert_eq!(files(&there, "items"), ["app/src/a.ts"], "{there}");
+}
+
+/// Modules tied by a `replace` answer as one: a use, an implementation and a
+/// rename cross them, and a module that cannot be joined is named.
+#[test]
+#[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn gopls_answers_across_the_modules_that_replace_one_another() {
+    if !gopls_on_path() {
+        return;
+    }
+    let user = |name: &str| {
+        format!(
+            "module example.com/{name}\n\ngo 1.21\n\nrequire example.com/core v0.0.0\n\n\
+             replace example.com/core => ../core\n"
+        )
+    };
+    let main = "package main\n\nimport \"example.com/core\"\n\nfunc main() { core.Area() }\n";
+    let repo = repository(&[
+        ("core/go.mod", "module example.com/core\n\ngo 1.21\n"),
+        ("core/area.go", "package core\n\nfunc Area() {}\n"),
+        ("app/go.mod", &user("app")),
+        ("app/main.go", main),
+        ("tool/go.mod", &user("tool")),
+        ("tool/main.go", main),
+        (
+            "tool/vendor/modules.txt",
+            "# example.com/core v0.0.0 => ../core\n",
+        ),
+    ]);
+    let session = Session::new(
+        "gopls_answers_across_the_modules_that_replace_one_another",
+        repo.path(),
+    );
+    let refs = session.ask(&["refs", "core/area.go:3"]);
+    assert_eq!(files(&refs, "items"), ["app/main.go"], "{refs}");
+    assert_eq!(refs["indexing"], "partial", "{refs}");
+    assert!(refs["hints"].to_string().contains("tool/main.go"), "{refs}");
+
+    std::fs::remove_dir_all(repo.path().join("tool/vendor")).unwrap();
+    let renamed = session.ask(&[
+        "rename",
+        "core/area.go:3:6",
+        "Surface",
+        "--accept-unconfirmed",
+    ]);
+    assert_eq!(renamed["affected_files"], 3, "{renamed}");
+    for file in ["app/main.go", "tool/main.go"] {
+        let content = std::fs::read_to_string(repo.path().join(file)).unwrap();
+        assert!(content.contains("core.Surface()"), "{file}: {content}");
+    }
+}
+
+/// The first answer about a header no build is found for has the uses in every
+/// build of the tree.
+#[test]
+#[ignore = "requires clangd; run: cargo test --test lang_fixtures -- --ignored"]
+fn clangd_answers_from_every_build_of_the_tree() {
+    if !clangd_on_path() {
+        return;
+    }
+    let source = "#include \"../common/area.h\"\nint use() { return area(); }\n";
+    let repo = repository(&[
+        ("common/area.h", "int area();\n"),
+        ("a/use.cpp", source),
+        ("b/use.cpp", source),
+    ]);
+    for (build, database) in [
+        ("a", "a/compile_commands.json"),
+        ("b", "b/build/compile_commands.json"),
+    ] {
+        let directory = repo.path().join(build).canonicalize().unwrap();
+        let file = directory.join("use.cpp");
+        let commands = serde_json::json!([{
+            "directory": directory, "file": file, "arguments": ["c++", "-c", file],
+        }]);
+        let database = repo.path().join(database);
+        std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+        std::fs::write(database, commands.to_string()).unwrap();
+    }
+    let session = Session::new("clangd_answers_from_every_build_of_the_tree", repo.path());
+    let refs = session.ask(&["refs", "common/area.h:1"]);
+    assert_eq!(files(&refs, "items"), ["a/use.cpp", "b/use.cpp"], "{refs}");
 }
 
 /// tsc serves a workspace whose root `tsconfig.json` references its packages:

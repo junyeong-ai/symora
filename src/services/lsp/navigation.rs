@@ -12,7 +12,7 @@ use crate::models::symbol::Location;
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{IMPLEMENTATIONS, REFERENCES, hold_uses};
+use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn find_references(
@@ -37,8 +37,9 @@ pub(super) async fn find_references(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded =
-                    hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?;
+                let loaded = give_uses(&client, max_file_size, UsesOf::references(&file, position))
+                    .await?
+                    .degradation();
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
 
@@ -242,16 +243,14 @@ pub(super) async fn find_implementations(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded = hold_uses(
-                    &client,
-                    max_file_size,
-                    &file,
+                let of = UsesOf {
+                    file: &file,
                     position,
                     // A type that extends an implementation spells that one's
                     // name rather than the symbol's.
-                    &[REFERENCES, IMPLEMENTATIONS],
-                )
-                .await?;
+                    questions: &[REFERENCES, IMPLEMENTATIONS],
+                };
+                let loaded = give_uses(&client, max_file_size, of).await?.degradation();
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
 
