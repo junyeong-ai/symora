@@ -70,12 +70,8 @@ fn run_in_fixture(args: &[String]) -> Value {
         .stderr(Stdio::null())
         .output()
         .expect("run symora");
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let line = stdout
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or_else(|| panic!("no output for {args:?}"));
-    serde_json::from_str(line).unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"))
+    common::parse_response(&output.stdout)
+        .unwrap_or_else(|e| panic!("invalid JSON for {args:?}: {e}"))
 }
 
 /// The commands one test runs in a project, answered by a daemon of its own,

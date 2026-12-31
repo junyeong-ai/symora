@@ -63,8 +63,9 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Commands,
 
-    /// JSON format [default: pretty on a terminal, compact otherwise; the
-    /// source as text for `symbols --body` and `search symbols --body`]
+    /// JSON format: pretty is indented, compact puts each field and list item
+    /// on a line [default: pretty on a terminal, compact otherwise; the source
+    /// as text for `symbols --body` and `search symbols --body`]
     #[arg(long, value_enum, global = true, help_heading = GLOBAL)]
     pub format: Option<OutputFormat>,
 
