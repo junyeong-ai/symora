@@ -10,6 +10,7 @@ expression: radius
   "callers_truncated": true,
   "indexing": "timed_out",
   "incomplete": true,
+  "test_caller_ratio": 0.14,
   "callers_by_depth": [
     {
       "depth": 1,
@@ -29,6 +30,5 @@ expression: radius
       "test": 0,
       "prod": 2
     }
-  ],
-  "test_caller_ratio": 0.14
+  ]
 }
