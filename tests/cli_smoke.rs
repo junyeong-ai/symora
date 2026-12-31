@@ -1623,9 +1623,7 @@ fn a_statement_declaring_several_names_is_each_ones_declaration() {
 
     std::fs::write(repo.join("p.go"), source.replace("\t2,", "\t3,")).unwrap();
     let page = json_ok(repo, &["diff-impact"]);
-    let mut rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let mut rows: Vec<String> = diff_rows(&page)
         .iter()
         .map(|change| format!("{} {}", change["name"], change["change_type"]))
         .collect();
@@ -1827,9 +1825,7 @@ fn a_deletion_takes_none_of_the_caps_room() {
             repo,
             &["--deterministic", "diff-impact", "--max-symbols", max],
         );
-        let mut rows: Vec<String> = page["changes"]["items"]
-            .as_array()
-            .expect("changes")
+        let mut rows: Vec<String> = diff_rows(&page)
             .iter()
             .map(|row| format!("{} {}", row["name"].as_str().unwrap(), row["change_type"]))
             .collect();
@@ -1844,7 +1840,7 @@ fn a_deletion_takes_none_of_the_caps_room() {
         1,
         "one deletion is listed beside the one changed symbol the cap admits: {capped}"
     );
-    assert_eq!(capped["changes"]["count"], 2, "{capped}");
+    assert_eq!(rows.len(), 2, "{capped}");
     assert_eq!(capped["incomplete"].as_bool(), Some(true), "{capped}");
     assert_eq!(
         capped["unmeasured_files"]["items"],
@@ -2134,7 +2130,7 @@ fn a_diff_names_the_test_files_that_reference_what_it_changes() {
 
     std::fs::write(dir.path().join("a.py"), "").unwrap();
     let removed = diff_impact_in_process(dir.path(), &[]);
-    assert_eq!(removed["changes"]["count"], 1, "{removed}");
+    assert_eq!(removed["deleted"]["count"], 1, "{removed}");
     assert!(removed.get("test_files").is_none(), "{removed}");
 }
 
@@ -2161,9 +2157,7 @@ fn repo_with_changed_callables() -> Option<tempfile::TempDir> {
 /// callers' names with each call site's line.
 #[cfg(unix)]
 fn callers_by_row(page: &serde_json::Value) -> Vec<(String, Option<String>, Vec<(String, u64)>)> {
-    page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    diff_rows(page)
         .iter()
         .map(|row| {
             let items = row["callers"]["items"]
@@ -2392,13 +2386,13 @@ fn a_row_a_query_failed_for_names_the_failure() {
 }
 
 /// The rows are the shared list, so a response past `output.max_response_chars`
-/// is cut to fit like any other: the names of the files it did not measure
-/// first, then a row's callers, the detail one `callers` query lists again,
+/// is cut to fit like any other: the files it did not measure and the
+/// deletions first, which have no caller to list, then a row's callers, the detail one `callers` query lists again,
 /// before the rows, which take their counts with them. The size hint names
 /// that query at a row's position, which, run, lists every caller.
 #[cfg(unix)]
 #[test]
-fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_rows() {
+fn a_response_past_its_size_target_keeps_the_rows_then_their_callers() {
     let changed = |value: u32| {
         (0..6)
             .map(|n| format!("def changed_{n}():\n    return {value}\n\n\n"))
@@ -2418,7 +2412,10 @@ fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_row
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let (before, after) = (changed(1), changed(2));
+    let removed: String = (0..20)
+        .map(|n| format!("def removed_{n}():\n    return 1\n\n\n"))
+        .collect();
+    let (before, after) = (changed(1) + &removed, changed(2));
     let documents: Vec<String> = (0..40).map(|n| format!("document_{n}.md")).collect();
     let mut files: Vec<(&str, &str, &str)> =
         vec![("a.py", &before, &after), ("b.py", &imports, &imports)];
@@ -2444,12 +2441,8 @@ fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_row
     };
     // The hint names the ceiling and the way a diff is asked for in parts.
     let sized = |page: &serde_json::Value| {
-        page["changes"]["hints"].as_array().is_some_and(|hints| {
-            hints.iter().any(|hint| {
-                let hint = hint.as_str().unwrap();
-                hint.contains("max_response_chars") && hint.contains("narrow the diff with --path")
-            })
-        })
+        let page = page.to_string();
+        page.contains("max_response_chars") && page.contains("narrow the diff with --path")
     };
     let (whole, whole_chars) = analyse(0, &["--callers"]);
     let (_, rows_chars) = analyse(0, &[]);
@@ -2462,13 +2455,19 @@ fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_row
         "{whole}"
     );
     assert_eq!(whole["unmeasured_files"]["showing"], 40, "{whole}");
+    assert_eq!(whole["deleted"]["showing"], 20, "{whole}");
+    let chars_of = |list: &str| whole[list]["items"].to_string().chars().count();
+    let unlisted = whole_chars - chars_of("unmeasured_files") - chars_of("deleted");
 
-    let (page, _) = analyse(whole_chars, &["--callers"]);
-    assert_eq!(page["unmeasured_files"]["count"], 40, "{page}");
-    assert_eq!(page["unmeasured_files"]["truncated"], true, "{page}");
+    // Room for the rows and their callers, once the lists that have none go.
+    let (page, _) = analyse(unlisted + 700, &["--callers"]);
+    for (list, count) in [("unmeasured_files", 40), ("deleted", 20)] {
+        assert_eq!(page[list]["count"], count, "{page}");
+        assert_eq!(page[list]["truncated"], true, "{page}");
+    }
     assert_eq!(page["changes"]["items"], whole["changes"]["items"]);
 
-    let ceiling = (whole_chars + rows_chars) / 2;
+    let ceiling = unlisted - 700;
     let (page, chars) = analyse(ceiling, &["--callers"]);
     assert!(chars <= ceiling, "{chars} > {ceiling}: {page}");
     assert_eq!(page["changes"]["count"], 6, "{page}");
@@ -2510,7 +2509,8 @@ fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_row
     assert_eq!(listed["count"], 6, "{listed}");
     assert_eq!(listed["items"].as_array().unwrap().len(), 6, "{listed}");
 
-    let ceiling = rows_chars / 2;
+    // Room for the rows alone, some of which the size hint then takes.
+    let ceiling = rows_chars - chars_of("unmeasured_files") - chars_of("deleted");
     let (page, chars) = analyse(ceiling, &[]);
     assert!(chars <= ceiling, "{chars} > {ceiling}: {page}");
     assert_eq!(page["changes"]["count"], 6, "{page}");
@@ -3317,9 +3317,7 @@ fn which_lines_changed_does_not_depend_on_the_users_diff_algorithm() {
         if let Some((key, _)) = setting {
             git(repo, &["config", "--unset", key]);
         }
-        let mut rows: Vec<(String, String)> = page["changes"]["items"]
-            .as_array()
-            .expect("changes")
+        let mut rows: Vec<(String, String)> = diff_rows(&page)
             .iter()
             .map(|change| {
                 (
@@ -3375,16 +3373,9 @@ fn a_rename_is_measured_the_same_whatever_the_rename_setting() {
             .collect::<String>()
     };
     let rows = |page: &serde_json::Value| {
-        let mut rows: Vec<String> = page["changes"]["items"]
-            .as_array()
-            .expect("changes")
+        let mut rows: Vec<String> = diff_rows(page)
             .iter()
-            .map(|c| {
-                format!(
-                    "{} {} {} {}",
-                    c["name"], c["change_type"], c["deletion"], c["file"]
-                )
-            })
+            .map(|c| format!("{} {} {}", c["name"], c["change_type"], c["file"]))
             .collect();
         rows.sort_unstable();
         rows
@@ -3423,10 +3414,10 @@ fn a_rename_is_measured_the_same_whatever_the_rename_setting() {
 
     let baseline = rows(&json_ok(repo, &["--deterministic", "diff-impact"]));
     for row in [
-        r#""gone" "deleted" "resolved" "old.py""#,
-        r#""edit" "modified" null "new.py""#,
-        r#""a" "added" null "copy.py""#,
-        r#""extra" "added" null "copy.py""#,
+        r#""gone" "deleted" "old.py""#,
+        r#""edit" "modified" "new.py""#,
+        r#""a" "added" "copy.py""#,
+        r#""extra" "added" "copy.py""#,
     ] {
         assert!(baseline.iter().any(|r| r == row), "{row} in {baseline:#?}");
     }
@@ -3487,9 +3478,7 @@ fn a_file_name_git_quotes_is_measured_under_its_own_name() {
     std::fs::write(repo.join("back\\slash.py"), "def keep():\n    return 1\n").unwrap();
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
-    let rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let rows: Vec<String> = diff_rows(&page)
         .iter()
         .map(|c| format!("{} {} {}", c["name"], c["change_type"], c["file"]))
         .collect();
@@ -3529,18 +3518,16 @@ fn a_file_name_that_is_not_utf8_is_measured() {
     .unwrap();
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
-    let rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let rows: Vec<String> = diff_rows(&page)
         .iter()
-        .map(|c| format!("{} {} {}", c["name"], c["change_type"], c["deletion"]))
+        .map(|c| format!("{} {} {}", c["name"], c["change_type"], c["name_status"]))
         .collect();
     assert!(
         rows.contains(&r#""f" "modified" null"#.to_string()),
         "{page}"
     );
     assert!(
-        rows.contains(&r#""gone" "deleted" "resolved""#.to_string()),
+        rows.contains(&r#""gone" "deleted" null"#.to_string()),
         "{page}"
     );
     assert!(page["unmeasured_files"].is_null(), "{page}");
@@ -3655,12 +3642,8 @@ fn every_unmeasured_file_has_a_hint_naming_its_cause() {
             .output()
             .expect("git");
         let changed = String::from_utf8(out.stdout).unwrap();
-        let rows: Vec<&str> = page["changes"]["items"]
-            .as_array()
-            .expect("changes")
-            .iter()
-            .filter_map(|row| row["file"].as_str())
-            .collect();
+        let rows = diff_rows(page);
+        let rows: Vec<&str> = rows.iter().filter_map(|row| row["file"].as_str()).collect();
         let unmeasured: Vec<&str> = page["unmeasured_files"]["items"]
             .as_array()
             .map(|files| files.iter().filter_map(|file| file.as_str()).collect())
@@ -3698,11 +3681,8 @@ fn every_unmeasured_file_has_a_hint_naming_its_cause() {
         assert!(outside_hint.contains(name), "{name}: {page}");
     }
     assert!(
-        page["changes"]["items"]
-            .as_array()
-            .expect("changes")
-            .iter()
-            .any(|row| row["file"] == "unimported.py" && row["deletion"] == "no_symbol_in_range"),
+        diff_rows(&page).iter()
+            .any(|row| row["file"] == "unimported.py" && row["name_status"] == "no_symbol_in_range"),
         "{page}"
     );
 
@@ -3807,9 +3787,7 @@ fn a_change_type_is_whether_each_revision_declares_it() {
     std::fs::write(repo.join("new.py"), format!("{beta}\n\n{alpha}")).unwrap();
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
-    let rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let rows: Vec<String> = diff_rows(&page)
         .iter()
         .map(|c| {
             format!(
@@ -3902,9 +3880,7 @@ fn a_declaration_replaced_in_place_is_deleted_only_when_it_is_gone() {
     .unwrap();
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
-    let deleted: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let deleted: Vec<String> = diff_rows(&page)
         .iter()
         .filter(|c| c["change_type"] == "deleted")
         .map(|c| format!("{} {} {}", c["name"], c["file"], c["line"]))
@@ -3969,9 +3945,7 @@ fn of_same_named_declarations_the_one_not_declared_again_is_deleted() {
     .unwrap();
 
     let page = json_ok(repo, &["diff-impact"]);
-    let mut deleted: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let mut deleted: Vec<String> = diff_rows(&page)
         .iter()
         .filter(|c| c["change_type"] == "deleted")
         .map(|c| format!("{} {} {}", c["name"], c["file"], c["line"]))
@@ -4014,9 +3988,7 @@ fn a_local_the_grammar_reads_is_never_reported_deleted() {
     .unwrap();
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
-    let rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    let rows: Vec<String> = diff_rows(&page)
         .iter()
         .map(|c| format!("{} {}", c["name"], c["change_type"]))
         .collect();
@@ -4636,9 +4608,7 @@ fn an_annotation_removed_from_a_type_modifies_that_type() {
 }
 
 fn named_rows(page: &serde_json::Value) -> Vec<(String, String)> {
-    page["changes"]["items"]
-        .as_array()
-        .expect("changes")
+    diff_rows(page)
         .iter()
         .map(|c| {
             (
@@ -4675,9 +4645,7 @@ fn a_base_that_is_not_text_leaves_its_file_unmeasured() {
 
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
     assert!(
-        page["changes"]["items"]
-            .as_array()
-            .expect("changes")
+        diff_rows(&page)
             .iter()
             .all(|c| c["change_type"] != "deleted"),
         "{page}"
@@ -4878,11 +4846,7 @@ fn a_diff_range_is_refused_with_the_revisions_that_express_it() {
 
     let single = json_ok(repo.path(), &["--deterministic", "diff-impact", "HEAD~1"]);
     assert!(
-        single["changes"]["items"]
-            .as_array()
-            .expect("changes")
-            .iter()
-            .any(|c| c["name"] == "gone" && c["deletion"] == "resolved"),
+        single["deleted"]["items"][0]["name"] == "gone",
         "a single revision reads the deletion from its own tree: {single}"
     );
 }
@@ -4902,13 +4866,8 @@ fn a_diff_run_from_a_subdirectory_measures_that_subdirectory() {
         page["changed_files_count"], 1,
         "top.py lies outside the project: {page}"
     );
-    let gone = page["changes"]["items"]
-        .as_array()
-        .expect("changes")
-        .iter()
-        .find(|c| c["name"] == "gone")
-        .unwrap_or_else(|| panic!("the deletion is found: {page}"));
-    assert_eq!(gone["deletion"], "resolved", "{page}");
+    let gone = &page["deleted"]["items"][0];
+    assert_eq!(gone["name"], "gone", "{page}");
     assert_eq!(gone["file"], "m.py", "{page}");
 }
 
@@ -5026,9 +4985,7 @@ fn a_base_off_the_branch_says_what_else_the_diff_takes_back() {
 /// file)`, sorted.
 #[cfg(unix)]
 fn rows_of(page: &serde_json::Value) -> Vec<String> {
-    let mut rows: Vec<String> = page["changes"]["items"]
-        .as_array()
-        .unwrap_or_else(|| panic!("changes: {page}"))
+    let mut rows: Vec<String> = diff_rows(page)
         .iter()
         .map(|c| {
             format!(
@@ -5301,6 +5258,18 @@ fn a_path_that_names_nothing_in_the_project_is_refused() {
             .is_some_and(|message| !message.contains("pkg")),
         "a path that matches is not named among those that do not: {refused}"
     );
+}
+
+/// A `diff-impact`'s deletions, as rows whose `change_type` is "deleted", and
+/// the rows of its `changes`.
+fn diff_rows(page: &serde_json::Value) -> Vec<serde_json::Value> {
+    let deleted = page["deleted"]["items"].as_array().into_iter().flatten();
+    let deleted = deleted.cloned().map(|mut row| {
+        row["change_type"] = "deleted".into();
+        row
+    });
+    let changes = page["changes"]["items"].as_array().expect("changes");
+    deleted.chain(changes.iter().cloned()).collect()
 }
 
 fn git(dir: &std::path::Path, args: &[&str]) {

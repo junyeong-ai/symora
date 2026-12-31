@@ -33,8 +33,8 @@ expression: out
     ]
   },
   "changes": {
-    "count": 3,
-    "showing": 3,
+    "count": 2,
+    "showing": 2,
     "items": [
       {
         "name": "process",
@@ -80,15 +80,19 @@ expression: out
         "prod_refs": 1,
         "refs_status": "indexing_degraded",
         "callers_status": "not_callable"
-      },
+      }
+    ]
+  },
+  "deleted": {
+    "count": 1,
+    "showing": 1,
+    "items": [
       {
         "name": "retired",
         "kind": "function",
         "file": "src/main.rs",
         "line": 40,
-        "column": 5,
-        "change_type": "deleted",
-        "deletion": "resolved"
+        "column": 5
       }
     ]
   }
