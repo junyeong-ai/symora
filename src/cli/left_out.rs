@@ -77,6 +77,12 @@ fn hint_of<'a>(
              there, so their uses are not counted: {named}. Install or build the workspace's \
              packages and ask again, or search the name in them with `rg`"
         ),
+        LeftOutCause::Copied { package, directory } => format!(
+            "{count} file(s) use the name and import `{package}`, which resolves to another copy \
+             of it there ({}), so their uses are not counted: {named}. Install the workspace's \
+             packages in this tree and ask again, or search the name in them with `rg`",
+            directory.display()
+        ),
         LeftOutCause::Built { declaration } => {
             let at = LocationOutput::from_location(declaration, root);
             let at = format!("{}:{}:{}", at.file, at.line, at.column);

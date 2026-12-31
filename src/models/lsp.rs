@@ -72,6 +72,8 @@ pub enum LeftOutCause {
     NotGiven,
     /// They import the package by a name that leads to nothing from there.
     Unresolved { package: String },
+    /// They import the package by a name that leads to another copy of it.
+    Copied { package: String, directory: PathBuf },
     /// They import a declaration the package was built to, and the server
     /// counts their uses there.
     Built {
