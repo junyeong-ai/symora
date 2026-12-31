@@ -1164,6 +1164,11 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
         hints.contains("1 file(s)") && hints.contains("app/src/a.ts"),
         "{uninstalled}"
     );
+    let implementing = session.ask(&["implementations", "core/src/index.ts:1"]);
+    assert!(
+        hints_of(&implementing).contains("app/src/a.ts"),
+        "{implementing}"
+    );
     let refused = session.ask(&["rename", "core/src/index.ts:1:17", "surface"]);
     let hint = refused["error"]["hint"].to_string();
     assert!(hint.contains("app/src/a.ts"), "{refused}");

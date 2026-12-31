@@ -198,7 +198,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
-| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed or leads to its built declarations and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do |
+| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed or leads to its built declarations and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do. Without one, search the name with `rg` |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 

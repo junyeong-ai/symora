@@ -983,6 +983,8 @@ struct CallerFiles {
     files: Vec<PathBuf>,
     total: usize,
     indexing: Option<IndexingDegradation>,
+    /// What keeps files out of `files`.
+    left_out: Vec<String>,
     status: Option<&'static str>,
 }
 
@@ -1001,6 +1003,7 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
         files: Vec::new(),
         total: 0,
         indexing: None,
+        left_out: Vec::new(),
         status: Some(status),
     };
     if get_support_level(Language::from_path(file), LspFeature::FindReferences)
@@ -1016,11 +1019,8 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
             return empty("unavailable");
         }
     };
-    let refs = match app
-        .lsp
-        .find_references(file, symbol.location.line, symbol.location.column)
-        .await
-    {
+    let at = (file, symbol.location.line, symbol.location.column);
+    let refs = match app.lsp.find_references(at.0, at.1, at.2).await {
         Ok(refs) => refs,
         Err(e) => {
             tracing::warn!("verify-callers reference lookup failed: {e}");
@@ -1028,6 +1028,7 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
         }
     };
     let indexing = refs.indexing;
+    let left_out = left_out_hints(app.lsp.as_ref(), app.root(), at, indexing).await;
     // Compare candidates by canonical form: the edited file's path is canonical,
     // but a server-returned reference URI may be spelled differently (symlinked
     // root, case-folded FS), and an exact-string compare would then list the
@@ -1050,6 +1051,7 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
         files,
         total,
         indexing,
+        left_out,
         status: None,
     }
 }
@@ -1081,7 +1083,9 @@ async fn verify_caller_files(
     );
     CallerVerification {
         callers: with_cap(
-            Section::with_total(items, callers.total).with_indexing(callers.indexing),
+            Section::with_total(items, callers.total)
+                .with_hints(callers.left_out)
+                .with_indexing(callers.indexing),
             rest,
         ),
         status: callers.status,

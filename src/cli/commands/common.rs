@@ -6,6 +6,7 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::cli::analysis::{Anchor, anchor_at, anchor_on_line, resolve_anchor};
+use crate::cli::left_out::left_out_hints;
 use crate::cli::output::OutputContext;
 use crate::cli::response::Section;
 use crate::cli::response::disclosure::{Cap, with_cap};
@@ -455,10 +456,15 @@ where
                 .collect();
             let member = crate::cli::python_members::qualifier(app, &anchor.file);
             let mut hints: Vec<String> = member.iter().map(|q| q.hint.clone()).collect();
-            hints.extend(match reach {
-                Reach::Inbound => anchor.inbound_hints(ctx.root(), subject),
-                Reach::Outbound => anchor.anchor_hints(ctx.root(), subject),
-            });
+            match reach {
+                Reach::Inbound => {
+                    let at = (&*anchor.file, anchor.line, anchor.column);
+                    let lsp = app.lsp.as_ref();
+                    hints.extend(left_out_hints(lsp, ctx.root(), at, result.indexing).await);
+                    hints.extend(anchor.inbound_hints(ctx.root(), subject));
+                }
+                Reach::Outbound => hints.extend(anchor.anchor_hints(ctx.root(), subject)),
+            }
             ctx.print_success(with_cap(
                 Section::with_total(output, total)
                     .with_hints(hints)
