@@ -22,6 +22,7 @@ expression: out
     "direct_callers": 4,
     "transitive_callers": 9,
     "depth": 2,
+    "test_caller_ratio": 0.33,
     "callers_by_depth": [
       {
         "depth": 1,
@@ -35,8 +36,7 @@ expression: out
         "test": 2,
         "prod": 3
       }
-    ],
-    "test_caller_ratio": 0.33
+    ]
   },
   "next_commands": [
     "symora impact src/main.rs:12:4 --depth 2"

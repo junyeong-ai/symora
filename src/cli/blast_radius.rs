@@ -50,13 +50,13 @@ pub struct BlastRadius {
     /// response's hints ([`crate::cli::supertypes`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dynamic_dispatch: Option<DynamicDispatch>,
-    pub callers_by_depth: Vec<DepthBucket>,
-    /// What share of the callers above are test code. Absent when there are
-    /// none: a share of nothing is not zero, and `impact`'s `coverage` counts
-    /// the test REFERENCES to this symbol, which a caller graph does not see —
+    /// What share of the callers counted here are test code. Absent when there
+    /// are none: a share of nothing is not zero, and `impact`'s `refs` counts
+    /// the test references to this symbol, which a caller graph does not see —
     /// a type is referenced but never called.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_caller_ratio: Option<f64>,
+    pub callers_by_depth: Vec<DepthBucket>,
 }
 
 #[derive(Debug, Clone, Serialize)]
