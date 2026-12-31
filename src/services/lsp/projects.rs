@@ -78,7 +78,7 @@ pub(super) async fn hold_uses(
         }
         known.extend(names);
         let spells = move |text: &str| unseen.iter().any(|name| spells_identifier(text, name));
-        let spelling = files_whose_text(&beyond, max_file_size, spells).await;
+        let spelling = files_whose_text(&beyond, spells).await;
         if !loader.load(spelling).await? {
             break;
         }
@@ -105,26 +105,25 @@ pub(super) async fn hold_declarations(
         let sources = FileFilter::for_paths(client.root(), unlinked)
             .discover_files(Language::Rust.extensions())
             .files;
-        let spelling = files_whose_text(&sources, max_file_size, spells).await;
+        let spelling = files_whose_text(&sources, spells).await;
         return Ok((!spelling.is_empty()).then_some(IndexingDegradation::Partial));
     }
     let beyond = client.hold_projects().await?;
     let mut loader = Loader::new(client, max_file_size);
-    let spelling = files_whose_text(&beyond, max_file_size, spells).await;
+    let spelling = files_whose_text(&beyond, spells).await;
     loader.load(spelling).await?;
     Ok(loader.shortfall().await)
 }
 
-/// Those of `files` whose text `matches`, and those over the size cap, whose
-/// text may.
+/// Those of `files` whose text `matches`. The size cap is left to the
+/// [`Loader`]: a file over it is a gap in the answer only where it matches.
 async fn files_whose_text(
     files: &[PathBuf],
-    max_file_size: u64,
     matches: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
     let scan = scan(
         files.to_vec(),
-        max_file_size,
+        u64::MAX,
         crate::infra::deadline::current(),
         move |matching: &mut Vec<PathBuf>, file, text| {
             if matches(text) {
@@ -134,7 +133,6 @@ async fn files_whose_text(
     )
     .await;
     let mut matching: Vec<PathBuf> = scan.gathered.into_iter().flatten().collect();
-    matching.extend(scan.oversized);
     matching.sort();
     matching
 }

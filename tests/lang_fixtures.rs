@@ -1055,18 +1055,26 @@ fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
 }
 
 /// More files that no project includes than tsc is given at once: those that
-/// spell the name are found, and where they are too many the answer says it is
-/// short and no rename is applied from it.
+/// spell the name are found, and where they are too many, or one is over the
+/// size cap, the answer says it is short and no rename is applied from it.
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
     if !tsc_on_path() {
         return;
     }
-    let repo = repository(&[(
-        "core.js",
-        "export function common() {}\nexport function rare() {}\n",
-    )]);
+    let bulky = format!(
+        "import {{ bulky }} from \"./core.js\";\nbulky(\"{}\");\n",
+        "x".repeat(1 << 20)
+    );
+    let repo = repository(&[
+        (
+            "core.js",
+            "export function common() {}\nexport function rare() {}\nexport function bulky() {}\n",
+        ),
+        ("bulky.js", &bulky),
+        (".symora/config.toml", "[search]\nmax_file_size_mb = 1\n"),
+    ]);
     for file in 0..120 {
         let name = if file == 119 { "rare" } else { "common" };
         std::fs::write(
@@ -1082,8 +1090,10 @@ fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
     let rare = session.ask(&["refs", "core.js:2"]);
     assert_eq!(rare["count"], 2, "{rare}");
     assert_eq!(rare["indexing"], "unconfirmed", "{rare}");
-    let common = session.ask(&["refs", "core.js:1"]);
-    assert_eq!(common["indexing"], "partial", "{common}");
+    for line in [1, 3] {
+        let short = session.ask(&["refs", &format!("core.js:{line}")]);
+        assert_eq!(short["indexing"], "partial", "{short}");
+    }
     let refused = session.ask(&["rename", "core.js:1:17", "usual", "--accept-unconfirmed"]);
     assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
 }
