@@ -789,17 +789,20 @@ impl LspClient {
         }
     }
 
-    /// A value that changes when the text a request was read from may have:
-    /// the version of the document it names, or the workspace's generation
-    /// for a call-hierarchy item, whose file need not be open.
+    /// The fingerprint of the text a request was read from: the document it
+    /// names, or the file of its call-hierarchy item, which need not be open.
     async fn text_mark(&self, params: Option<&Value>) -> Option<u64> {
         let params = params?;
-        if params.get("item").is_some() {
-            return Some(content_generation());
+        let uri = ["/textDocument/uri", "/item/uri"]
+            .iter()
+            .find_map(|at| params.pointer(at))?
+            .as_str()?;
+        if let Some(state) = self.document_cache.read().await.docs.get(uri) {
+            return Some(state.content_hash);
         }
-        let uri = params.pointer("/textDocument/uri")?.as_str()?;
-        let cache = self.document_cache.read().await;
-        cache.docs.get(uri).map(|state| u64::from(state.version))
+        let path = crate::models::lsp::uri_to_path(uri);
+        let content = tokio::fs::read_to_string(path).await.ok()?;
+        Some(crate::infra::hash_content(&content))
     }
 
     /// Send one request and wait for its answer.
@@ -2222,13 +2225,13 @@ mod tests {
         client.shutdown().await.unwrap();
     }
 
-    /// A request the server drops is asked again while the document it names
-    /// stands, whatever else opened meanwhile, and handed back once that
-    /// document changed: its position was read from text the server no longer
-    /// holds.
+    /// A request the server drops is asked again while the file it names
+    /// stands, open or not and whatever else changed meanwhile, and handed
+    /// back once that file changed: its position was read from text that is
+    /// gone.
     #[cfg(unix)]
     #[tokio::test]
-    async fn a_dropped_request_is_asked_again_until_its_own_document_changes() {
+    async fn a_dropped_request_is_asked_again_until_its_own_file_changes() {
         async fn next_request(server: &mut Transport) -> RequestId {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
@@ -2267,10 +2270,12 @@ mod tests {
 
         let root = tempfile::tempdir().unwrap();
         let named_path = root.path().join("named.py");
-        let other_path = root.path().join("other.py");
+        let closed_path = root.path().join("closed.py");
         std::fs::write(&named_path, "a = 1\n").unwrap();
-        std::fs::write(&other_path, "b = 1\n").unwrap();
-        let (named, other) = (path_to_uri(&named_path), path_to_uri(&other_path));
+        std::fs::write(&closed_path, "a = 1\n").unwrap();
+        let other_path = root.path().join("other.py");
+        let [named, closed, other] =
+            [&named_path, &closed_path, &other_path].map(|path| path_to_uri(path));
 
         let client = test_client();
         let mut echo = Command::new("cat")
@@ -2282,35 +2287,45 @@ mod tests {
         *client.stdin.lock().await = echo.stdin.take();
         let mut server = Transport::new(echo.stdout.take().unwrap());
         client.sync_document(&named, "a = 1\n").await.unwrap();
-        let ask = || {
+        let ask = |method: &'static str, params: Value| {
             let client = Arc::clone(&client);
-            let params = serde_json::json!({ "textDocument": { "uri": named } });
             tokio::spawn(crate::infra::deadline::scope(
                 Duration::from_secs(10),
-                async move {
-                    client
-                        .request::<Value>("textDocument/references", Some(params))
-                        .await
-                },
+                async move { client.request::<Value>(method, Some(params)).await },
             ))
         };
 
-        let request = ask();
-        for _ in 0..4 {
+        for (method, params, path) in [
+            (
+                "textDocument/references",
+                serde_json::json!({ "textDocument": { "uri": named } }),
+                &named_path,
+            ),
+            (
+                "callHierarchy/incomingCalls",
+                serde_json::json!({ "item": { "uri": closed } }),
+                &closed_path,
+            ),
+        ] {
+            let request = ask(method, params.clone());
+            for change in 0..4 {
+                let id = next_request(&mut server).await;
+                let content = format!("b = {change}\n");
+                std::fs::write(&other_path, &content).unwrap();
+                client.sync_document(&other, &content).await.unwrap();
+                answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
+            }
             let id = next_request(&mut server).await;
-            client.sync_document(&other, "b = 1\n").await.unwrap();
-            answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
-        }
-        let id = next_request(&mut server).await;
-        answer(&client, id, Ok(serde_json::json!([]))).await;
-        assert_eq!(request.await.unwrap().unwrap(), serde_json::json!([]));
+            answer(&client, id, Ok(serde_json::json!([]))).await;
+            assert_eq!(request.await.unwrap().unwrap(), serde_json::json!([]));
 
-        let request = ask();
-        let id = next_request(&mut server).await;
-        std::fs::write(&named_path, "\na = 1\n").unwrap();
-        answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
-        let error = request.await.unwrap().unwrap_err();
-        assert_eq!(error.error_code(), error_codes::CONTENT_MODIFIED);
+            let request = ask(method, params);
+            let id = next_request(&mut server).await;
+            std::fs::write(path, "\na = 1\n").unwrap();
+            answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
+            let error = request.await.unwrap().unwrap_err();
+            assert_eq!(error.error_code(), error_codes::CONTENT_MODIFIED);
+        }
     }
 
     /// Every content change advances the workspace generation, so caches
