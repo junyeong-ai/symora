@@ -2,12 +2,12 @@
 //! traversal core (`cli::call_graph`):
 //!
 //! - direct (default): the anchor's immediate callees — single hop.
-//! - `--depth N`: the downward *reachable set* to depth N, with honest
-//!   lower-bound markers. This is the capability plain call hierarchy lacks:
-//!   "what does this transitively call?".
-//! - `--to <loc>`: the shortest call *chain* from the anchor to a target —
-//!   "how does this function reach that one?" — answering with the ordered
-//!   frames, or a typed reachability verdict that never overclaims.
+//! - `--depth N`: every callable reached within N hops, "what does this
+//!   transitively call?".
+//! - `--to <loc>`: the shortest call *chain* from the anchor to a target,
+//!   "how does this function reach that one?". Each of its hops is a call the
+//!   server resolved, so a chain found stands; finding none is no proof that
+//!   there is none, since every server's call graph leaves calls out.
 //!
 //! Upward (incoming) transitive reachability is deliberately NOT offered
 //! here: `impact` already walks the incoming graph depth-bounded with the
@@ -30,9 +30,9 @@ use crate::cli::response::{
 };
 use crate::cli::utils::shell_arg;
 use crate::cli::{LocationArg, ParsedLocation};
-use crate::constants::defaults::CALL_GRAPH_MAX_DEPTH;
 use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions, IndexingDegradation};
 use crate::models::symbol::Symbol;
+use crate::services::lsp::helpers::is_project_source;
 
 #[derive(Args, Debug)]
 pub struct CalleesArgs {
@@ -43,15 +43,14 @@ pub struct CalleesArgs {
     #[arg(long)]
     pub limit: Option<usize>,
 
-    /// Transitive callee depth (capped at the impact max). Above 1, returns
-    /// the downward reachable set instead of just the direct callees. Omitted
-    /// = direct callees only.
+    /// List every callable reached within this many hops, the project's own
+    /// first, instead of the direct callees. With --to, how many hops to look
+    /// for a chain within [default: as many as the calls go]
     #[arg(long)]
     pub depth: Option<u32>,
 
     /// Shortest call chain FROM the anchor TO this target (`file:line[:col]`):
-    /// "how does this function reach that one?". Searches to `--depth` (or the
-    /// impact max when unset).
+    /// "how does this function reach that one?"
     #[arg(long)]
     pub to: Option<String>,
 }
@@ -87,64 +86,35 @@ struct CalleesReachOutput {
     section: Section<CallHierarchyOutput>,
 }
 
-/// Whether the anchor reaches the target through resolved outgoing calls.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum Reachability {
-    /// A call chain was found; `chain` carries it.
-    Found,
-    /// No chain within the searched bound — `max_depth_reached` /
-    /// `callees_truncated` / `indexing` say why; a deeper or wider search may
-    /// still find one.
-    NotReachedWithinBound,
-    /// The reachable callee set was fully explored and the target is not in
-    /// it: no path through statically-resolved calls. Dynamic dispatch
-    /// (trait/virtual calls) is not folded in, so this remains a lower bound,
-    /// never an absolute "unreachable".
-    NoStaticPath,
-}
-
 /// Shortest-call-chain answer for a `--to` query.
 #[derive(Debug, Serialize)]
 struct CalleesPathOutput {
     /// The (resolved) target the chain was sought to.
     target: LocationOutput,
-    reachability: Reachability,
-    /// Present (and always true) only when `reachability` is `no_static_path`:
-    /// the static call graph was fully explored without a path, but dynamic
-    /// dispatch (trait/virtual/callback calls) is not folded in, so the target
-    /// may still be reachable at runtime. Makes the lower-bound nature of the
-    /// negative machine-branchable instead of leaving an agent to read
-    /// `no_static_path` as an absolute "unreachable".
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    dynamic_dispatch_possible: bool,
+    /// Whether a chain of calls the server resolved leads there. `false` says
+    /// only that none was found: the markers and hints say what cut the search
+    /// short or what no search sees.
+    found: bool,
     /// Depth actually reached.
     depth: u32,
+    /// `--depth` ended the search with callees still unexplored.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     max_depth_reached: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     callees_truncated: bool,
-    /// A hop's callee query failed and was treated as empty, so a would-be
-    /// `no_static_path` is a possible missed path: the verdict degrades to
-    /// `not_reached_within_bound` and this flag discloses why.
+    /// A hop's callee query failed and was treated as empty.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     failed_hops: bool,
-    /// The search stopped short of the whole reachable graph:
-    /// `max_depth_reached`, `callees_truncated` or `failed_hops`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    incomplete: bool,
     /// The `--to` target did not resolve to a verified symbol: "not_a_symbol" or
     /// "unavailable" (omitted when resolved), or resolved to one that is no
     /// function, method or constructor and no chain was found to it:
-    /// "not_callable". The verdict about it is then never an authoritative
-    /// negative — it is forced to the non-absolute `not_reached_within_bound`.
-    /// Same `*_status` vocabulary as `anchor_status`.
+    /// "not_callable". Same `*_status` vocabulary as `anchor_status`.
     #[serde(skip_serializing_if = "Option::is_none")]
     target_status: Option<&'static str>,
     /// The anchor (from-position) did not resolve to a verified symbol:
     /// "not_a_symbol" or "unavailable" (omitted when resolved), or is no
     /// function, method or constructor and no chain was found from it:
-    /// "not_callable". The verdict is then never an authoritative negative.
+    /// "not_callable".
     #[serde(skip_serializing_if = "Option::is_none")]
     anchor_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -152,13 +122,13 @@ struct CalleesPathOutput {
     /// An endpoint lies in a workspace member the Python server resolves
     /// elsewhere (`member_shadowed`) or is not known to resolve here
     /// (`member_unresolved`): calls crossing into it may reach another
-    /// checkout's copy, so the verdict is never `no_static_path`.
+    /// checkout's copy.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     coverage_gaps: Vec<CoverageGap>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     hints: Vec<String>,
-    /// The ordered frames from the first hop through the target — present
-    /// only when `reachability` is `found`.
+    /// The ordered frames from the first hop through the target, where one was
+    /// found.
     #[serde(skip_serializing_if = "Option::is_none")]
     chain: Option<Vec<CallHierarchyOutput>>,
 }
@@ -167,18 +137,13 @@ pub async fn execute(args: CalleesArgs, app: &App) -> Result<()> {
     let limit = args.limit.unwrap_or(app.config().lsp.calls_limit);
 
     if let Some(to) = args.to {
-        let depth = args
-            .depth
-            .unwrap_or(CALL_GRAPH_MAX_DEPTH)
-            .clamp(1, CALL_GRAPH_MAX_DEPTH);
+        let depth = args.depth.map(|depth| depth.max(1));
         return execute_path(app, args.loc, &to, depth).await;
     }
 
     match args.depth {
-        Some(depth) if depth > 1 => {
-            execute_reach(app, args.loc, depth.clamp(1, CALL_GRAPH_MAX_DEPTH), limit).await
-        }
-        // Direct callees — the original single-hop behaviour, unchanged.
+        Some(depth) if depth > 1 => execute_reach(app, args.loc, depth, limit).await,
+        // Direct callees, a single hop.
         _ => {
             execute_list(
                 app,
@@ -226,16 +191,20 @@ async fn execute_reach(app: &App, loc: LocationArg, depth: u32, limit: usize) ->
 
     let walk = call_graph::walk(
         app.lsp.as_ref(),
+        ctx.root(),
         (anchor.file.clone(), anchor.line, anchor.column),
         Direction::Outgoing,
         &WalkConfig {
-            max_depth: depth,
+            max_depth: Some(depth),
             ..Default::default()
         },
     )
     .await;
 
-    let reachable: Vec<CallHierarchyItem> = walk.levels.iter().flatten().cloned().collect();
+    // The project's own callables lead, each part nearest first, so a cut
+    // list loses the library's before them.
+    let mut reachable: Vec<&CallHierarchyItem> = walk.levels.iter().flatten().collect();
+    reachable.sort_by_key(|callee| !is_project_source(&callee.location.file, ctx.root()));
     let total = reachable.len();
     let items: Vec<CallHierarchyOutput> = reachable
         .iter()
@@ -267,7 +236,7 @@ async fn execute_reach(app: &App, loc: LocationArg, depth: u32, limit: usize) ->
     Ok(())
 }
 
-async fn execute_path(app: &App, loc: LocationArg, to: &str, depth: u32) -> Result<()> {
+async fn execute_path(app: &App, loc: LocationArg, to: &str, depth: Option<u32>) -> Result<()> {
     let ctx = &app.output;
     let loc = loc.parse()?.resolve(None)?;
     let target_loc = ParsedLocation::parse(to)?.resolve(None)?;
@@ -299,26 +268,22 @@ async fn execute_path(app: &App, loc: LocationArg, to: &str, depth: u32) -> Resu
 
     let walk = call_graph::walk(
         app.lsp.as_ref(),
+        ctx.root(),
         anchor_key.clone(),
         Direction::Outgoing,
         &WalkConfig {
             max_depth: depth,
+            until: Some(&target_key),
             ..Default::default()
         },
     )
     .await;
 
-    // Two questions, two predicates. Looking a path UP needs an exact key, so
-    // a binding qualifies: the tree does not list it, but the position names
-    // it precisely. An endpoint that is not a symbol has a phantom key that
-    // could coincidentally read as `found`, and one whose symbols could not be
-    // read was never resolved to its declaration, so a path from it would not
-    // be the path the user meant.
-    //
-    // Calling the absence of a path ABSOLUTE needs more: an endpoint that is
-    // actually a node in the graph. A binding never is, so an empty answer
-    // about one says nothing about reachability, which is why the `bounded`
-    // terms below turn on `!is_resolved()` rather than on this.
+    // Looking a path up needs an exact key, so a binding qualifies: the tree
+    // does not list it, but the position names it precisely. An endpoint that
+    // is not a symbol has a phantom key that could coincidentally be reached,
+    // and one whose symbols could not be read was never resolved to its
+    // declaration, so a path from it would not be the path the user meant.
     let chain_keys = if target.is_declaration() && anchor.is_declaration() {
         walk.path_to(&anchor_key, &target_key)
     } else {
@@ -346,101 +311,89 @@ async fn execute_path(app: &App, loc: LocationArg, to: &str, depth: u32) -> Resu
         }
     }
 
-    let (reachability, chain) = match chain_keys {
-        Some(keys) => {
-            // Resolve each frame's key back to its discovered item for names.
-            let item_by_key: HashMap<NodeKey, &CallHierarchyItem> = walk
-                .levels
-                .iter()
-                .flatten()
-                .map(|it| (key_of(it), it))
-                .collect();
-            // Every path key is a discovered node, so it must resolve in
-            // item_by_key. Use map + expect (not filter_map) so a future drift
-            // in the levels/predecessor invariant fails loudly instead of
-            // emitting a silently-gapped `found` chain.
-            let frames: Vec<CallHierarchyOutput> = keys
-                .iter()
-                .map(|k| {
-                    let it = item_by_key
-                        .get(k)
-                        .expect("path key must resolve to a discovered call-graph item");
-                    CallHierarchyOutput::callee(it, ctx.root())
-                })
-                .collect();
-            (Reachability::Found, Some(frames))
-        }
-        None => {
-            // Bounded (a deeper/wider search might find a path) versus a clean
-            // exhaustion of the statically-resolved reachable set.
-            let bounded = walk.max_depth_reached
-                || walk.truncated
-                || walk.indexing.is_some()
-                || walk.failed_hops
-                || !target.is_resolved()
-                || !anchor.is_resolved()
-                || uncallable_anchor.is_some()
-                || uncallable_target.is_some()
-                || !members.is_empty();
-            let verdict = if bounded {
-                Reachability::NotReachedWithinBound
-            } else {
-                Reachability::NoStaticPath
-            };
-            (verdict, None)
-        }
-    };
+    let chain = chain_keys.map(|keys| -> Vec<CallHierarchyOutput> {
+        // Resolve each frame's key back to its discovered item for names.
+        let item_by_key: HashMap<NodeKey, &CallHierarchyItem> = walk
+            .levels
+            .iter()
+            .flatten()
+            .chain(&walk.anchor_again)
+            .map(|it| (key_of(it), it))
+            .collect();
+        // Every path key is a discovered node, so it must resolve in
+        // item_by_key. Use map + expect (not filter_map) so a future drift in
+        // the levels/predecessor invariant fails loudly instead of emitting a
+        // silently-gapped chain.
+        keys.iter()
+            .map(|k| {
+                let it = item_by_key
+                    .get(k)
+                    .expect("path key must resolve to a discovered call-graph item");
+                CallHierarchyOutput::callee(it, ctx.root())
+            })
+            .collect()
+    });
+    let found = chain.is_some();
 
     let mut hints = Vec::from_iter(walk.timed_out_hint(app.config().lsp.timeout_secs));
     hints.extend(members.iter().map(|q| q.hint.clone()));
-    hints.extend(anchor.verdict_hints(
+    hints.extend(anchor.endpoint_hints(
         "from-position",
         ctx.root(),
         "anchor at a declaration (e.g. a `symora search symbols` result)",
     ));
-    hints.extend(target.verdict_hints(
+    hints.extend(target.endpoint_hints(
         "--to target",
         ctx.root(),
         "point --to at a declaration (e.g. a `symora search symbols` result)",
     ));
     hints.extend(uncallable_anchor.as_ref().map(uncallable_anchor_hint));
-    hints.extend(uncallable_target.as_ref().map(|symbol| {
-        let at = format!(
-            "{}:{}:{}",
-            ctx.relative_path(&target.file),
-            target.line,
-            target.column
-        );
-        uncallable_target_hint(symbol, &at)
-    }));
-
-    let dynamic_dispatch_possible = reachability == Reachability::NoStaticPath;
-    if dynamic_dispatch_possible {
-        hints.push(
-            "no_static_path is a lower bound: dynamic dispatch (trait/virtual/callback calls) is \
-             not analyzed, so the target may still be reachable at runtime"
-                .to_string(),
-        );
+    let target_at = format!(
+        "{}:{}:{}",
+        ctx.relative_path(&target.file),
+        target.line,
+        target.column
+    );
+    hints.extend(
+        uncallable_target
+            .as_ref()
+            .map(|symbol| uncallable_target_hint(symbol, &target_at)),
+    );
+    let target_status = endpoint_status(&target, uncallable_target.is_some());
+    let anchor_status = endpoint_status(&anchor, uncallable_anchor.is_some());
+    // An endpoint no call reaches is why there is no chain, and its own hint
+    // says so.
+    if !found && target_status.is_none() && anchor_status.is_none() {
+        hints.push(no_chain_hint(&target_at));
     }
 
     ctx.print_success(CalleesPathOutput {
         target: LocationOutput::from_path(&target.file, target.line, target.column, ctx.root()),
-        reachability,
-        dynamic_dispatch_possible,
+        found,
         chain,
         depth: walk.depth_reached(),
         max_depth_reached: walk.max_depth_reached,
-        callees_truncated: walk.truncated,
-        failed_hops: walk.failed_hops,
-        incomplete: walk.is_lower_bound(),
-        target_status: endpoint_status(&target, uncallable_target.is_some()),
-        anchor_status: endpoint_status(&anchor, uncallable_anchor.is_some()),
-        indexing: walk.indexing,
+        callees_truncated: walk.truncated && !found,
+        failed_hops: walk.failed_hops && !found,
+        target_status,
+        anchor_status,
+        indexing: walk.indexing.filter(|_| !found),
         coverage_gaps: members.iter().map(Qualifier::coverage_gap).collect(),
         hints,
     });
 
     Ok(())
+}
+
+/// `at` is the target's position, where its uses are asked for.
+fn no_chain_hint(at: &str) -> String {
+    format!(
+        "No chain of calls the language server resolves leads to the target, which does not show \
+         there is none: a call graph can leave out a function passed as a value, a call inside a \
+         macro, and what runs behind an interface, a property or a decorator. Every function \
+         that uses the target: symora callers --from-references -- {}",
+        shell_arg(at)
+    )
 }
 
 fn uncallable_anchor_hint(symbol: &Symbol) -> String {
@@ -511,132 +464,14 @@ mod tests {
         }
     }
 
-    fn target() -> LocationOutput {
-        LocationOutput {
-            file: "src/lib.rs".to_string(),
-            line: 99,
-            column: 1,
-            end_line: None,
-            end_column: None,
-            snippet: None,
-            degraded_column: None,
-        }
-    }
-
-    // The three reachability verdicts must serialize to the documented,
-    // mutually-distinguishable shapes — this is the public JSON contract.
-
     #[test]
-    fn found_carries_the_chain_and_omits_bound_markers() {
-        let out = CalleesPathOutput {
-            target: target(),
-            reachability: Reachability::Found,
-            dynamic_dispatch_possible: false,
-            chain: Some(vec![frame("mid", 20), frame("sink", 99)]),
-            depth: 3,
-            max_depth_reached: false,
-            callees_truncated: false,
-            failed_hops: false,
-            incomplete: false,
-            target_status: None,
-            anchor_status: None,
-            indexing: None,
-            coverage_gaps: Vec::new(),
-            hints: vec![],
-        };
-        let v = serde_json::to_value(out).unwrap();
-        assert_eq!(v["reachability"], "found");
-        assert_eq!(v["chain"].as_array().unwrap().len(), 2);
-        // Bound markers are omitted when false — no defensive parsing for the
-        // common found case.
-        assert!(v.get("max_depth_reached").is_none());
-        assert!(v.get("callees_truncated").is_none());
-        assert!(v.get("indexing").is_none());
-        assert!(v.get("hints").is_none());
-        // Dynamic-dispatch disclosure belongs only to no_static_path.
-        assert!(v.get("dynamic_dispatch_possible").is_none());
-    }
-
-    #[test]
-    fn not_reached_within_bound_omits_chain_and_shows_why() {
-        let out = CalleesPathOutput {
-            target: target(),
-            reachability: Reachability::NotReachedWithinBound,
-            dynamic_dispatch_possible: false,
-            chain: None,
-            depth: 2,
-            max_depth_reached: true,
-            callees_truncated: false,
-            failed_hops: false,
-            incomplete: true,
-            target_status: None,
-            anchor_status: None,
-            indexing: None,
-            coverage_gaps: Vec::new(),
-            hints: vec![],
-        };
-        let v = serde_json::to_value(out).unwrap();
-        assert_eq!(v["reachability"], "not_reached_within_bound");
-        assert!(v.get("chain").is_none());
-        assert_eq!(v["max_depth_reached"], true);
-        assert_eq!(v["incomplete"], true);
-    }
-
-    #[test]
-    fn no_static_path_is_a_clean_negative_without_markers() {
-        let out = CalleesPathOutput {
-            target: target(),
-            reachability: Reachability::NoStaticPath,
-            dynamic_dispatch_possible: true,
-            chain: None,
-            depth: 3,
-            max_depth_reached: false,
-            callees_truncated: false,
-            failed_hops: false,
-            incomplete: false,
-            target_status: None,
-            anchor_status: None,
-            indexing: None,
-            coverage_gaps: Vec::new(),
-            hints: vec![],
-        };
-        let v = serde_json::to_value(out).unwrap();
-        assert_eq!(v["reachability"], "no_static_path");
-        assert!(v.get("chain").is_none());
-        assert!(v.get("max_depth_reached").is_none());
-        assert!(v.get("callees_truncated").is_none());
-        // A clean negative carries no incomplete marker — that flag is what
-        // separates a true `no_static_path` from a bounded search.
-        assert!(v.get("incomplete").is_none());
-        assert!(v.get("failed_hops").is_none());
-        // The negative discloses itself as a lower bound: dynamic dispatch is
-        // not folded in, so it is never read as an absolute "unreachable".
-        assert_eq!(v["dynamic_dispatch_possible"], true);
-    }
-
-    #[test]
-    fn target_unresolved_is_disclosed_and_never_an_absolute_negative() {
-        let out = CalleesPathOutput {
-            target: target(),
-            reachability: Reachability::NotReachedWithinBound,
-            dynamic_dispatch_possible: false,
-            chain: None,
-            depth: 3,
-            max_depth_reached: false,
-            callees_truncated: false,
-            failed_hops: false,
-            incomplete: false,
-            target_status: Some("not_a_symbol"),
-            anchor_status: None,
-            indexing: None,
-            coverage_gaps: Vec::new(),
-            hints: vec!["did not resolve to a symbol".to_string()],
-        };
-        let v = serde_json::to_value(out).unwrap();
-        assert_eq!(v["target_status"], "not_a_symbol");
-        // A target that was never a symbol must never read as the absolute
-        // no_static_path — the verdict stays non-absolute.
-        assert_eq!(v["reachability"], "not_reached_within_bound");
+    fn no_chain_is_sent_to_the_targets_uses() {
+        let hint = no_chain_hint("src/e.rs:8:10");
+        assert!(
+            hint.ends_with("symora callers --from-references -- 'src/e.rs:8:10'"),
+            "{hint}"
+        );
+        crate::cli::assert_named_commands_parse(&hint);
     }
 
     #[test]

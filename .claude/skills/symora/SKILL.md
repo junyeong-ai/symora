@@ -18,6 +18,7 @@ symora search symbols AuthService --body                       # the same, file 
 symora symbols src/auth.py --depth 1 --refs                    # a file's declarations and their reference counts
 symora refs src/auth.py:42
 symora context src/auth.py:42 --all                            # callers, callees, types and tests of one declaration
+symora callees src/api.py:12 --to src/db.py:80                 # the calls that lead from one function to another
 symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches, and the tests that reference it
 ```
 

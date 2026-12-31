@@ -22,10 +22,6 @@ pub mod defaults {
     /// ranking blast radius.
     pub const IMPACT_DEFAULT_DEPTH: u32 = 1;
 
-    /// Hard cap on the depth of any call-graph walk — impact's callers,
-    /// callees' reachable set, and the call path — regardless of user input.
-    pub const CALL_GRAPH_MAX_DEPTH: u32 = 3;
-
     /// Changed declarations `diff-impact` analyses before it stops and says
     /// so. Each costs a reference query, and another with `--callers`; a
     /// review-sized diff stays under it.
@@ -36,10 +32,10 @@ pub mod defaults {
     /// walks. Stops a single hot spot (e.g., a logger) from exploding the graph.
     pub const CALL_GRAPH_MAX_NEIGHBORS_PER_NODE: usize = 100;
 
-    /// Reference counts `symbols --refs` and `diff-impact` keep in flight.
-    /// Enough to overlap round-trips on a file of methods without queueing a
-    /// file's worth of work inside a server that answers one at a time.
-    pub const REFERENCE_COUNT_CONCURRENCY: usize = 8;
+    /// Queries one command keeps in flight, where it asks a server about many
+    /// declarations: enough to overlap round-trips without queueing a file's
+    /// worth of work inside a server that answers one at a time.
+    pub const SERVER_QUERY_CONCURRENCY: usize = 8;
 
     /// Hard cap on simultaneously running language servers.
     /// Keeps memory-bound monorepos from exhausting RAM / FDs.

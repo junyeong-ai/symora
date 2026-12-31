@@ -391,13 +391,19 @@ fn definition_tier(path: &Path, project_root: &Path) -> DefinitionTier {
     }
 }
 
+/// Whether `path` is source of the project itself, rather than a dependency
+/// or a build output kept under its root or a file outside it.
+pub(crate) fn is_project_source(path: &Path, project_root: &Path) -> bool {
+    definition_tier(path, project_root) == DefinitionTier::InProjectSource
+}
+
 pub(super) fn filter_locations_within_project(
     locations: Vec<Location>,
     project_root: &Path,
 ) -> Vec<Location> {
     locations
         .into_iter()
-        .filter(|loc| definition_tier(&loc.file, project_root) == DefinitionTier::InProjectSource)
+        .filter(|loc| is_project_source(&loc.file, project_root))
         .collect()
 }
 

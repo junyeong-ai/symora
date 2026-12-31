@@ -12,7 +12,7 @@ use crate::cli::response::{ReferenceCount, Section, SymbolOutput, SymbolSource};
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::shell_arg;
 use crate::cli::{FileSymbols, OutputContext, OutputError, resolve_project_file};
-use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
+use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Symbol, SymbolFilter, SymbolKind};
 
@@ -255,7 +255,7 @@ async fn count_references(
             let count = ReferenceCount::of(&outcome, app.test_scope());
             ((key, count), uncounted)
         })
-        .buffered(REFERENCE_COUNT_CONCURRENCY)
+        .buffered(SERVER_QUERY_CONCURRENCY)
         .unzip()
         .await;
     (counts, uncounted.into_iter().flatten().collect())

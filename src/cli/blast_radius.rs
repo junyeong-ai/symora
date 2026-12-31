@@ -4,7 +4,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use crate::cli::call_graph::{self, Direction, WalkConfig};
+use crate::cli::call_graph::{self, Direction, NodeKey, WalkConfig};
 use crate::cli::response::share;
 use crate::error::LspError;
 use crate::models::symbol::SymbolKind;
@@ -95,25 +95,18 @@ pub struct DynamicDispatch {
 
 pub async fn compute(
     lsp: &dyn LspService,
-    file: &Path,
-    line: u32,
-    column: u32,
+    root: &Path,
+    anchor: &NodeKey,
     anchor_kind: Option<SymbolKind>,
     test_scope: &TestScope,
-    cfg: &WalkConfig,
+    cfg: &WalkConfig<'_>,
 ) -> Result<BlastRadius, LspError> {
     // Blast radius is the upward (incoming) call graph. The traversal,
     // fan-out cap, depth/exhaustion markers, and degradation aggregation all
     // live in the shared `call_graph::walk` core; this function adds only the
     // projection (test/prod classification and
     // dynamic-dispatch disclosure).
-    let walk = call_graph::walk(
-        lsp,
-        (file.to_path_buf(), line, column),
-        Direction::Incoming,
-        cfg,
-    )
-    .await;
+    let walk = call_graph::walk(lsp, root, anchor.clone(), Direction::Incoming, cfg).await;
 
     // A caller is classified where it is DECLARED, so a test living inside
     // the production file it exercises is counted as coverage rather than as
@@ -137,7 +130,8 @@ pub async fn compute(
         })
         .collect();
 
-    let dynamic_dispatch = detect_dynamic_dispatch(lsp, file, line, column, anchor_kind).await;
+    let dynamic_dispatch =
+        detect_dynamic_dispatch(lsp, &anchor.0, anchor.1, anchor.2, anchor_kind).await;
 
     let direct_callers = buckets.first().map(|b| b.count).unwrap_or(0);
     let transitive_callers: usize = buckets.iter().map(|b| b.count).sum();
@@ -255,9 +249,8 @@ mod tests {
         let matcher = TestScope::default();
         tokio_test::block_on(compute(
             &stub,
-            Path::new("src/lib.rs"),
-            10,
-            5,
+            Path::new(""),
+            &(PathBuf::from("src/lib.rs"), 10, 5),
             anchor_kind,
             &matcher,
             &cfg,
@@ -272,8 +265,9 @@ mod tests {
         let radius = compute_with(
             incoming,
             WalkConfig {
-                max_depth: 1,
+                max_depth: Some(1),
                 max_neighbors_per_node: 2,
+                ..Default::default()
             },
         );
         assert_eq!(radius.direct_callers, 2);
@@ -287,8 +281,9 @@ mod tests {
         let radius = compute_with(
             incoming,
             WalkConfig {
-                max_depth: 1,
+                max_depth: Some(1),
                 max_neighbors_per_node: 2,
+                ..Default::default()
             },
         );
         assert_eq!(radius.direct_callers, 2);
@@ -304,8 +299,9 @@ mod tests {
         let complete = compute_with(
             HashMap::from([((10, 5), vec![caller(20), caller(30)])]),
             WalkConfig {
-                max_depth: 2,
+                max_depth: Some(2),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert!(!complete.max_depth_reached && !complete.callers_truncated);
@@ -318,8 +314,9 @@ mod tests {
                 ((30, 1), vec![caller(40)]),
             ]),
             WalkConfig {
-                max_depth: 2,
+                max_depth: Some(2),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert!(
@@ -331,8 +328,9 @@ mod tests {
         let neighbour_bound = compute_with(
             HashMap::from([((10, 5), vec![caller(20), caller(30), caller(40)])]),
             WalkConfig {
-                max_depth: 3,
+                max_depth: Some(3),
                 max_neighbors_per_node: 2,
+                ..Default::default()
             },
         );
         assert!(
@@ -351,8 +349,9 @@ mod tests {
         let empty = compute_with(
             HashMap::new(),
             WalkConfig {
-                max_depth: 2,
+                max_depth: Some(2),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert_eq!(empty.transitive_callers, 0);
@@ -361,8 +360,9 @@ mod tests {
         let called = compute_with(
             HashMap::from([((10, 5), vec![caller(20), caller(30)])]),
             WalkConfig {
-                max_depth: 2,
+                max_depth: Some(2),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert!(
@@ -384,8 +384,9 @@ mod tests {
             Ok(vec![impl_at(40), impl_at(50)]),
             Some(SymbolKind::Method),
             WalkConfig {
-                max_depth: 1,
+                max_depth: Some(1),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         let dispatch = radius

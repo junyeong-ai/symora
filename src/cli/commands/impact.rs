@@ -12,7 +12,7 @@ use crate::cli::response::{AffectedFileOutput, ImpactOutput, RefOutput, TargetOu
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::symbol_discovery::is_single_file_concentration;
 use crate::cli::utils::shell_arg;
-use crate::constants::defaults::{CALL_GRAPH_MAX_DEPTH, IMPACT_DEFAULT_DEPTH, IMPACT_FILES_LIMIT};
+use crate::constants::defaults::{IMPACT_DEFAULT_DEPTH, IMPACT_FILES_LIMIT};
 use crate::models::lsp::FindSymbolsOptions;
 
 use super::common::anchor_of;
@@ -26,9 +26,9 @@ pub struct ImpactArgs {
     #[arg(long, default_value_t = IMPACT_FILES_LIMIT)]
     pub limit: usize,
 
-    /// Transitive caller depth (1 = direct callers only, max 3).
-    /// Each extra hop costs an LSP round-trip per caller, so prefer 1
-    /// for surveys and 2-3 only when ranking blast radius matters.
+    /// How many hops of callers to count: 1 for the direct ones alone, more
+    /// for those that reach them, each hop asking the server about every
+    /// caller the last one found
     #[arg(long, default_value_t = IMPACT_DEFAULT_DEPTH)]
     pub depth: u32,
 }
@@ -38,7 +38,7 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
     let loc = args.loc.parse()?.resolve(None)?;
     let test_scope = app.test_scope();
     let root = ctx.root();
-    let depth = args.depth.clamp(1, CALL_GRAPH_MAX_DEPTH);
+    let depth = args.depth.max(1);
     let limit = normalize_limit(args.limit);
 
     let analysis = match anchor_of(
@@ -75,13 +75,16 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
 
             let blast_radius = blast_radius::compute(
                 app.lsp.as_ref(),
-                &analysis.anchor.file,
-                analysis.anchor.line,
-                analysis.anchor.column,
+                root,
+                &(
+                    analysis.anchor.file.clone(),
+                    analysis.anchor.line,
+                    analysis.anchor.column,
+                ),
                 anchor_kind,
                 test_scope,
                 &WalkConfig {
-                    max_depth: depth,
+                    max_depth: Some(depth),
                     ..Default::default()
                 },
             )
@@ -158,19 +161,18 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
 /// Gated follow-up commands, in fixed priority order. Every gate keys off
 /// a disclosure the output already carries: `max_depth_reached` means the
 /// walk did not look past its final level, so one more depth widens a graph
-/// not known to be complete (silent at `CALL_GRAPH_MAX_DEPTH`); an `incomplete`
-/// dynamic dispatch means `find_implementations` returned a non-empty set,
-/// so the steered command enumerates exactly the unfolded implementations
-/// (`unavailable` is excluded — that lookup already failed, steering to it
-/// would dead-end); a truncated file list re-runs with the exact total, so
-/// the complete re-run can never re-fire the gate; a single-file
-/// concentration reads best through the snippeted reference list there.
+/// not known to be complete; an `incomplete` dynamic dispatch means
+/// `find_implementations` returned a non-empty set, so the steered command
+/// enumerates exactly the unfolded implementations (`unavailable` is excluded
+/// — that lookup already failed, steering to it would dead-end); a truncated
+/// file list re-runs with the exact total, so the complete re-run can never
+/// re-fire the gate; a single-file concentration reads best through the
+/// snippeted reference list there.
 /// An `impact` re-run carries the call's other flag whenever it differs
 /// from its default, so following one suggestion never silently resets
 /// the other dimension and re-fires its gate. Both flags arrive
-/// normalized (`depth` clamped to 1..=`CALL_GRAPH_MAX_DEPTH`, `limit`
-/// floored at 1 where args are read), so a carried flag is always a
-/// value worth re-running with.
+/// normalized (each floored at 1 where args are read), so a carried flag is
+/// always a value worth re-running with.
 /// `--limit 0` would empty the file list and make every re-run
 /// suggestion carry an always-truncating flag; floor it at the input
 /// boundary, like `depth`.
@@ -207,7 +209,7 @@ fn impact_next_commands(
     };
 
     let mut commands = Vec::new();
-    if blast_radius.is_some_and(|b| b.max_depth_reached) && depth < CALL_GRAPH_MAX_DEPTH {
+    if blast_radius.is_some_and(|b| b.max_depth_reached) {
         commands.push(format!(
             "symora impact --depth {}{limit_flag} -- {anchor}",
             depth + 1
@@ -264,20 +266,6 @@ mod tests {
             commands,
             vec!["symora impact --depth 2 -- 'src/main.rs:10:5'"]
         );
-    }
-
-    #[test]
-    fn depth_gate_silent_at_max() {
-        let radius = radius(true, None);
-        let commands = impact_next_commands(
-            "src/main.rs:10:5",
-            3,
-            50,
-            8,
-            CALL_GRAPH_MAX_DEPTH,
-            Some(&radius),
-        );
-        assert!(commands.is_empty());
     }
 
     #[test]

@@ -20,7 +20,7 @@ use crate::cli::response::{
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
 use crate::cli::{FileSymbols, SymbolBackend, declarations_of, declared_in, names_one};
-use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
+use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 use crate::services::symbols::{SymbolExtractor, TypeHeaders};
@@ -989,7 +989,7 @@ async fn analyze_hunks(
                 }
             }
         })
-        .buffered(REFERENCE_COUNT_CONCURRENCY)
+        .buffered(SERVER_QUERY_CONCURRENCY)
         .collect()
         .await;
 
