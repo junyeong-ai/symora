@@ -66,7 +66,7 @@ symora search symbols AuthService
 
 | Option | Effect |
 | --- | --- |
-| `--format pretty\|compact` | Indented or single-line JSON. Defaults to `pretty` on a terminal and `compact` in a pipe, while `--body` of `symbols` and `search symbols` prints the source as text |
+| `--format pretty\|compact` | Indented JSON, or JSON with a field or list item to a line. Defaults to `pretty` on a terminal and `compact` in a pipe, while `--body` of `symbols` and `search symbols` prints the source as text |
 | `--deterministic` | Answer from the files and the built-in grammars, without asking a language server |
 | `--check-version <req>` | Refuse to run unless the binary satisfies the SemVer requirement |
 | `-q` · `-v` | Print errors only · log debug detail to stderr |

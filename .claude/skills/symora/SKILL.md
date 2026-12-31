@@ -8,7 +8,7 @@ allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora def *)
 
 # Symora
 
-An answer states its own limits: read its `hints`, `next_commands` and the markers below before concluding from a count. It is JSON, except that `symbols --body` and `search symbols --body` print the source itself, each declaration under a `==> file:line:column name_path (kind) <==` line, so they need no parser. An error's `hint` is its next step, and `symora <command> --help` lists the options.
+An answer states its own limits first: read its `hints`, `next_commands` and the markers below before concluding from a count. It is JSON with a list item to a line, so shorten it with `head` or `rg`; `tail` drops the limits. `symbols --body` and `search symbols --body` print the source itself instead, each declaration under a `==> file:line:column name_path (kind) <==` line, so they need no parser. An error's `hint` is its next step, and `symora <command> --help` lists the options.
 
 ## Choose a command
 

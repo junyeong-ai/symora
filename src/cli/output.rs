@@ -12,14 +12,14 @@ use super::response::Cutting;
 pub enum OutputFormat {
     /// Indented JSON.
     Pretty,
-    /// Single-line JSON.
+    /// JSON without indentation, a field or list item to a line.
     Compact,
 }
 
 impl OutputFormat {
     /// The JSON written where no format is requested: indented for a person
-    /// at a terminal, one line for a program reading the output through a
-    /// pipe.
+    /// at a terminal, and an item to a line for an agent, which reads a pipe
+    /// through `head`, `cut` and `rg` as often as through a parser.
     fn for_stdout() -> Self {
         use std::io::IsTerminal;
 
@@ -304,11 +304,56 @@ impl OutputContext {
 
     fn json(&self, value: &serde_json::Value) -> String {
         match self.options.format.unwrap_or_else(OutputFormat::for_stdout) {
-            OutputFormat::Pretty => serde_json::to_string_pretty(value),
-            OutputFormat::Compact => serde_json::to_string(value),
+            OutputFormat::Pretty => {
+                serde_json::to_string_pretty(value).expect("a JSON value serializes")
+            }
+            OutputFormat::Compact => by_line(value),
         }
-        .expect("a JSON value serializes")
     }
+}
+
+/// JSON with each field of the response, each object in an array, however
+/// deeply nested, and each hint and suggested command starting a line, so a
+/// line tool keeps or drops a whole item. The strings and numbers of any other
+/// array share its line: a list of paths would otherwise push the items after
+/// it out of a reader's `head`.
+fn by_line(response: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, field: &str, outermost: bool, out: &mut String) {
+        match value {
+            serde_json::Value::Object(fields) => {
+                out.push('{');
+                for (index, (field, value)) in fields.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str(if outermost { ",\n" } else { "," });
+                    }
+                    out.push_str(&leaf(&field.as_str().into()));
+                    out.push(':');
+                    write(value, field, false, out);
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(items) => {
+                out.push('[');
+                for (index, item) in items.iter().enumerate() {
+                    if index > 0 {
+                        out.push(',');
+                    }
+                    if item.is_object() || matches!(field, "hints" | "next_commands") {
+                        out.push('\n');
+                    }
+                    write(item, "", false, out);
+                }
+                out.push(']');
+            }
+            _ => out.push_str(&leaf(value)),
+        }
+    }
+    fn leaf(value: &serde_json::Value) -> String {
+        serde_json::to_string(value).expect("a JSON value serializes")
+    }
+    let mut out = String::new();
+    write(response, "", true, &mut out);
+    out
 }
 
 #[cfg(test)]
@@ -364,6 +409,40 @@ mod tests {
         assert_eq!(
             keys(&response["nested"]).last().map(String::as_str),
             Some("items")
+        );
+    }
+
+    /// A line tool keeps whole items: each field, object and hint starts a
+    /// line, a list of paths shares one, and the lines are the same JSON.
+    #[test]
+    fn an_item_is_written_to_a_line() {
+        let response = serde_json::json!({
+            "count": 2,
+            "hints": ["first", "second"],
+            "files": { "count": 2, "showing": 2, "items": ["a.py", "b.py"] },
+            "changes": { "count": 2, "showing": 2, "items": [
+                { "name": "x", "callers": { "count": 1, "items": [{ "name": "a\nb" }] } },
+                { "name": "y" },
+            ] },
+        });
+        let written = by_line(&response);
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            [
+                r#"{"count":2,"#,
+                r#""hints":["#,
+                r#""first","#,
+                r#""second"],"#,
+                r#""files":{"count":2,"showing":2,"items":["a.py","b.py"]},"#,
+                r#""changes":{"count":2,"showing":2,"items":["#,
+                r#"{"name":"x","callers":{"count":1,"items":["#,
+                r#"{"name":"a\nb"}]}},"#,
+                r#"{"name":"y"}]}}"#,
+            ]
+        );
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&written).unwrap(),
+            response
         );
     }
 

@@ -66,7 +66,7 @@ symora search symbols AuthService
 
 | 옵션 | 동작 |
 | --- | --- |
-| `--format pretty\|compact` | 들여쓴 JSON 또는 한 줄 JSON. 기본은 터미널이면 `pretty`, 파이프면 `compact`이고, `symbols`와 `search symbols`의 `--body`는 소스를 텍스트로 출력 |
+| `--format pretty\|compact` | 들여쓴 JSON 또는 필드와 목록 항목을 한 줄에 하나씩 쓰는 JSON. 기본은 터미널이면 `pretty`, 파이프면 `compact`이고, `symbols`와 `search symbols`의 `--body`는 소스를 텍스트로 출력 |
 | `--deterministic` | language server에 묻지 않고 파일과 내장 문법으로만 답함 |
 | `--check-version <조건>` | 바이너리 버전이 SemVer 조건에 맞지 않으면 실행을 거부 |
 | `-q` · `-v` | 오류만 출력 · 디버그 로그를 stderr에 출력 |
