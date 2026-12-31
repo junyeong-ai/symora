@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use clap::Args;
 use serde::Serialize;
@@ -8,7 +10,11 @@ use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
 use crate::cli::utils::find_named_at_position;
 use crate::cli::{OutputError, ParsedLocation};
-use crate::models::lsp::{FindSymbolsOptions, IndexingDegradation};
+use crate::infra::ast::python_exports;
+use crate::models::lsp::{
+    FileChangeWithEdits, FindSymbolsOptions, IndexingDegradation, Position, Range, TextEdit,
+};
+use crate::models::symbol::Language;
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
@@ -110,7 +116,8 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                  declarations to target",
             ),
         ),
-        Some(result) => {
+        Some(mut result) => {
+            rename_exports(&mut result.changes, &args.new_name);
             // Apply workspace edits to files
             match apply_workspace_edits(&result.changes, &args.preview, app.root(), "rename") {
                 Ok(applied) => {
@@ -159,6 +166,47 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Rename the `__all__` entries of each Python module whose global the
+/// server's edits rename, which the server leaves as they were. A file that
+/// cannot be read has none added: applying the server's own edits to it is
+/// what reports that.
+fn rename_exports(changes: &mut [FileChangeWithEdits], new_name: &str) {
+    let mut edited: HashSet<_> = changes
+        .iter()
+        .flat_map(|change| {
+            let starts = change.edits.iter().map(|edit| &edit.range.start);
+            starts.map(|at| (change.file.clone(), at.line, at.character))
+        })
+        .collect();
+    for change in changes {
+        if Language::from_path(&change.file) != Language::Python {
+            continue;
+        }
+        let Ok(content) = std::fs::read_to_string(&change.file) else {
+            continue;
+        };
+        let renamed = change
+            .edits
+            .iter()
+            .filter(|edit| edit.new_text == new_name)
+            .map(|edit| (edit.range.start.line + 1, edit.range.start.character + 1));
+        for entry in python_exports(&content, renamed) {
+            let (line, start) = (entry.line - 1, entry.column - 1);
+            if !edited.insert((change.file.clone(), line, start)) {
+                continue;
+            }
+            let at = |character| Position { line, character };
+            change.edits.push(TextEdit {
+                range: Range {
+                    start: at(start),
+                    end: at(start + entry.name.chars().count() as u32),
+                },
+                new_text: new_name.to_string(),
+            });
+        }
+    }
 }
 
 /// A rename is the language server's reference set turned into edits, so a
@@ -249,6 +297,46 @@ async fn get_symbol_name_at_position(app: &App, loc: &ParsedLocation) -> Option<
 mod tests {
     use super::*;
     use crate::cli::errors::ErrorCode;
+
+    /// A server that renames the entry itself, or splits one file's edits
+    /// across groups, has it edited once: a second edit there would overlap.
+    #[test]
+    fn an_export_is_renamed_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("core.py");
+        std::fs::write(&file, "def run(): ...\n__all__ = [\"run\"]\n").unwrap();
+        let edit = |line, start| TextEdit {
+            range: Range {
+                start: Position {
+                    line,
+                    character: start,
+                },
+                end: Position {
+                    line,
+                    character: start + 3,
+                },
+            },
+            new_text: "go".to_string(),
+        };
+        let change = |edits| FileChangeWithEdits {
+            file: file.clone(),
+            edits,
+            expected_hash: None,
+        };
+        for mut changes in [
+            vec![change(vec![edit(0, 4)])],
+            vec![change(vec![edit(0, 4)]), change(vec![edit(0, 4)])],
+            vec![change(vec![edit(0, 4), edit(1, 12)])],
+        ] {
+            rename_exports(&mut changes, "go");
+            let entries = changes
+                .iter()
+                .flat_map(|change| &change.edits)
+                .filter(|edit| (edit.range.start.line, edit.range.start.character) == (1, 12))
+                .count();
+            assert_eq!(entries, 1);
+        }
+    }
 
     #[test]
     fn unverified_rename_edits_are_preview_only_unless_an_unconfirmed_one_is_accepted() {

@@ -23,7 +23,7 @@ pub struct WrittenName {
 }
 
 impl WrittenName {
-    fn of(content: &str, node: Node) -> Self {
+    pub(super) fn of(content: &str, node: Node) -> Self {
         let (line, column) = scalar_start(content, node);
         Self {
             name: content[node.byte_range()].to_string(),
@@ -174,7 +174,7 @@ pub fn python_protocols(content: &str) -> Vec<PythonProtocol> {
     protocols
 }
 
-fn parse(content: &str, language: Language) -> Option<Tree> {
+pub(super) fn parse(content: &str, language: Language) -> Option<Tree> {
     let grammar: Grammar = match language {
         Language::Python => tree_sitter_python::LANGUAGE.into(),
         Language::Rust => tree_sitter_rust::LANGUAGE.into(),
