@@ -8,7 +8,6 @@ use crate::infra::lsp::{LspClient, LspFeature};
 use crate::models::lsp::{
     FileChangeWithEdits, Indexed, PrepareRenameResult, RenameResult, path_to_uri, uri_to_path,
 };
-use crate::models::symbol::Location;
 
 use super::converters::*;
 use super::crates::{Elsewhere, elsewhere};
@@ -154,18 +153,17 @@ pub(super) async fn rename(
                     return Ok(indexing.finish(None));
                 }
                 let encoding = client.position_encoding().await;
-                let mut changes = changes_of(&result, encoding, &snapshots)?;
+                let mut renamed = RenameResult {
+                    changes: changes_of(&result, encoding, &snapshots)?,
+                };
                 for other in elsewhere(&client, &file, &content, (line, column)).await? {
                     // An alias is renamed where it is written alone.
-                    if !renames(&changes, &other.declared) {
+                    if !renamed.edits(&other.declared) {
                         break;
                     }
-                    let more = rename_elsewhere(&client, &other, &new_name).await?;
-                    add_changes(&mut changes, more);
+                    renamed.add(rename_elsewhere(&client, &other, &new_name).await?);
                 }
-                Ok(indexing
-                    .finish(Some(RenameResult { changes }))
-                    .leaving_out(given.left_out))
+                Ok(indexing.finish(Some(renamed)).leaving_out(given.left_out))
             }
         })
         .await
@@ -208,7 +206,7 @@ async fn rename_elsewhere(
     client: &LspClient,
     other: &Elsewhere,
     new_name: &str,
-) -> Result<Vec<FileChangeWithEdits>, LspError> {
+) -> Result<RenameResult, LspError> {
     let encoding = client.position_encoding().await;
     let uses = other.uses.iter();
     let places = uses.map(|found| (uri_to_path(&found.uri), found.range.start));
@@ -218,9 +216,11 @@ async fn rename_elsewhere(
             answer => answer?,
         };
         let snapshots = client.validate_workspace_edit(&result).await?;
-        let changes = changes_of(&result, encoding, &snapshots)?;
-        if renames(&changes, &other.declared) {
-            return Ok(changes);
+        let renamed = RenameResult {
+            changes: changes_of(&result, encoding, &snapshots)?,
+        };
+        if renamed.edits(&other.declared) {
+            return Ok(renamed);
         }
     }
     let mut edits: HashMap<&str, Vec<serde_json::Value>> = HashMap::new();
@@ -230,30 +230,7 @@ async fn rename_elsewhere(
     }
     let result = serde_json::json!({ "changes": edits });
     let snapshots = client.validate_workspace_edit(&result).await?;
-    changes_of(&result, encoding, &snapshots)
-}
-
-/// Whether `changes` rename what `declared` declares.
-fn renames(changes: &[FileChangeWithEdits], declared: &Location) -> bool {
-    let mut declaring = changes.iter().filter(|change| change.file == declared.file);
-    declaring.any(|change| {
-        let mut starts = change.edits.iter().map(|edit| &edit.range.start);
-        starts
-            .any(|start| (start.line + 1, start.character + 1) == (declared.line, declared.column))
+    Ok(RenameResult {
+        changes: changes_of(&result, encoding, &snapshots)?,
     })
-}
-
-/// Add to `changes` the edits of `more` it does not hold.
-fn add_changes(changes: &mut Vec<FileChangeWithEdits>, more: Vec<FileChangeWithEdits>) {
-    for change in more {
-        let Some(known) = changes.iter_mut().find(|known| known.file == change.file) else {
-            changes.push(change);
-            continue;
-        };
-        for edit in change.edits {
-            if !known.edits.iter().any(|known| known.range == edit.range) {
-                known.edits.push(edit);
-            }
-        }
-    }
 }

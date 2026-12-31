@@ -39,13 +39,21 @@ use crate::services::lsp::LspService;
 /// A supertype's own declaration of a member, which holds the uses made
 /// through that type.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SupertypeMember {
+pub(crate) struct SupertypeMember {
     /// The type's name and the member's, `Saver/save`.
     path: String,
-    location: Location,
+    pub(crate) location: Location,
     /// A Protocol the member's class does not name, which it satisfies as far
     /// as member names tell.
-    unnamed: bool,
+    pub(crate) unnamed: bool,
+}
+
+/// The supertypes' own declarations of a member.
+#[derive(Default)]
+pub(crate) struct Above {
+    pub(crate) members: Vec<SupertypeMember>,
+    /// What kept the supertypes from being read whole.
+    pub(crate) unread: Option<String>,
 }
 
 /// What an answer gives of a member's uses.
@@ -129,6 +137,20 @@ impl Protocols {
         protocols.unread.sort();
         protocols
     }
+
+    fn declare(&self, file: &Path, class: &Symbol) -> bool {
+        let at = (class.location.line, class.location.column);
+        self.declared.iter().any(|(path, protocol)| {
+            path == file && (protocol.class.line, protocol.class.column) == at
+        })
+    }
+}
+
+/// Whether the language gives `name` to its class alone: Python mangles one
+/// that starts with two underscores and does not end with them, so that no
+/// subclass's overrides it.
+pub(crate) fn is_private_to_its_class(language: Language, name: &str) -> bool {
+    language == Language::Python && name.starts_with("__") && !name.ends_with("__")
 }
 
 /// Reads what stands above members, the project's Protocols once for all.
@@ -158,17 +180,25 @@ impl<'a> Supertypes<'a> {
         else {
             return Uncounted::default();
         };
-        let mut above = Vec::new();
-        let unread = match self.read_above(file, member, language, &mut above).await {
-            Ok(unread) => unread,
-            Err(e) => Some(OutputError::from(e).message),
-        };
+        let at = (member.location.line, member.location.column);
+        let above = self.above(file, &member.name, at).await;
         Uncounted {
             row: format!("{} ({})", member.name, self.position(&member.location)),
             short,
-            above,
-            unread,
+            above: above.members,
+            unread: above.unread,
         }
+    }
+
+    /// Every supertype's declaration of the member `name`, declared at a
+    /// position of `file`.
+    pub(crate) async fn above(&self, file: &Path, name: &str, at: (u32, u32)) -> Above {
+        let mut members = Vec::new();
+        let unread = match self.read_above(file, name, at, &mut members).await {
+            Ok(unread) => unread,
+            Err(e) => Some(OutputError::from(e).message),
+        };
+        Above { members, unread }
     }
 
     /// Add to `above` every supertype's declaration of `member`, and give
@@ -176,12 +206,15 @@ impl<'a> Supertypes<'a> {
     async fn read_above(
         &self,
         file: &Path,
-        member: &Symbol,
-        language: Language,
+        member: &str,
+        (line, column): (u32, u32),
         above: &mut Vec<SupertypeMember>,
     ) -> Result<Option<String>, LspError> {
+        let language = Language::from_path(file);
+        if is_private_to_its_class(language, member) {
+            return Ok(None);
+        }
         let options = || FindSymbolsOptions::default().with_depth(10);
-        let (line, column) = (member.location.line, member.location.column);
         let content = std::fs::read_to_string(file)?;
         let Some(named) = supertypes_of_member(&content, language, line, column) else {
             return Ok(None);
@@ -228,7 +261,7 @@ impl<'a> Supertypes<'a> {
                     supertype
                         .children
                         .iter()
-                        .find(|child| child.name == member.name)
+                        .find(|child| child.name == member)
                         .map(|child| SupertypeMember {
                             path: format!("{}/{}", supertype.name, child.name),
                             location: child.location.clone(),
@@ -262,7 +295,7 @@ impl<'a> Supertypes<'a> {
         &self,
         file: &Path,
         class: &Symbol,
-        member: &Symbol,
+        member: &str,
         held: &HashSet<String>,
         open: bool,
         above: &mut Vec<SupertypeMember>,
@@ -276,15 +309,11 @@ impl<'a> Supertypes<'a> {
                     .expect("reading Protocols does not panic")
             })
             .await;
-        let at = (class.location.line, class.location.column);
-        let is_protocol = protocols.declared.iter().any(|(path, protocol)| {
-            path == file && (protocol.class.line, protocol.class.column) == at
-        });
-        if is_protocol {
+        if protocols.declare(file, class) {
             return None;
         }
         for (path, protocol) in &protocols.declared {
-            let Some(method) = protocol.methods.iter().find(|m| m.name == member.name) else {
+            let Some(method) = protocol.methods.iter().find(|m| m.name == member) else {
                 continue;
             };
             let mut asked = protocol
@@ -337,6 +366,22 @@ impl<'a> Supertypes<'a> {
         self.hints(self.uncounted_of(analysis, given).await.as_slice())
     }
 
+    /// Whether `class`, read by [`Self::above`] before, is a Protocol.
+    pub(crate) fn is_protocol(&self, file: &Path, class: &Symbol) -> bool {
+        let protocols = self.protocols.get();
+        protocols.is_some_and(|protocols| protocols.declare(file, class))
+    }
+
+    /// `declared` as a hint names it, with where to ask about it.
+    pub(crate) fn name(&self, declared: &SupertypeMember) -> String {
+        format!("`{}` ({})", declared.path, self.place(declared))
+    }
+
+    fn place(&self, declared: &SupertypeMember) -> String {
+        let position = self.position(&declared.location);
+        format!("{position}:{}", declared.location.column)
+    }
+
     fn position(&self, location: &Location) -> String {
         let at = LocationOutput::from_location(location, self.root);
         format!("{}:{}", at.file, at.line)
@@ -373,10 +418,6 @@ impl<'a> Supertypes<'a> {
             "callers" => "callers",
             _ => "refs",
         };
-        let at = |declared: &SupertypeMember| {
-            let position = self.position(&declared.location);
-            format!("{position}:{}", declared.location.column)
-        };
         let named: Vec<String> = by_supertype
             .iter()
             .map(|(declared, members)| {
@@ -390,12 +431,15 @@ impl<'a> Supertypes<'a> {
                     "{} through `{}` ({}{note})",
                     name_some(members),
                     declared.path,
-                    at(declared)
+                    self.place(declared)
                 )
             })
             .collect();
         let list = match named.len() {
-            1 => format!("List them: symora {command} -- {}", shell_arg(&at(first))),
+            1 => format!(
+                "List them: symora {command} -- {}",
+                shell_arg(&self.place(first))
+            ),
             _ => format!("List one's, at its position here: symora {command} -- <location>"),
         };
         Some(format!(
