@@ -12,11 +12,11 @@ use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, ProjectScope};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
     CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, IndexingDegradation,
-    LeftOut, PrepareRenameResult, RenameResult, path_to_uri,
+    PrepareRenameResult, RenameResult, path_to_uri,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 
-use super::{hierarchy, info, navigation, projects, rename, symbols};
+use super::{hierarchy, info, navigation, rename, symbols};
 
 pub struct DefaultLspService {
     pub(super) manager: Arc<LspManager>,
@@ -142,15 +142,6 @@ impl LspService for DefaultLspService {
         column: u32,
     ) -> Result<Indexed<Vec<Location>>, LspError> {
         navigation::find_references(self, file, line, column).await
-    }
-
-    async fn uses_left_out(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<LeftOut>, LspError> {
-        projects::uses_left_out(self, file, line, column).await
     }
 
     async fn goto_definition(

@@ -25,7 +25,7 @@ use crate::cli::utils::{
 };
 use crate::error::LspError;
 use crate::infra::ast::called_names;
-use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions, IndexingDegradation};
+use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions, IndexingDegradation, LeftOut};
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind, enclosing_callable};
 use crate::services::lsp::LspService;
 use crate::services::test_scope::TestScope;
@@ -402,6 +402,8 @@ pub struct LocationAnalysis {
     /// computation time by the service layer — the `indexing` output
     /// marker derives from this, never from a racy after-the-fact read.
     pub(crate) indexing: Option<IndexingDegradation>,
+    /// What keeps files out of the reference set.
+    pub(crate) left_out: Vec<LeftOut>,
     pub(crate) declaring_type: Option<DeclaringType>,
     /// Where the anchor runs, for a constructor its language runs by
     /// calling its type, whose server reports none of those calls.
@@ -446,10 +448,9 @@ impl LocationAnalysis {
         Some(member_reach(name, declaring))
     }
 
-    /// What keeps files out of the reference set.
-    pub async fn left_out_hints(&self, lsp: &dyn LspService, root: &Path) -> Vec<String> {
-        let at = (&*self.anchor.file, self.anchor.line, self.anchor.column);
-        left_out_hints(lsp, root, at, self.indexing).await
+    /// [`Self::left_out`] as hints say it.
+    pub fn left_out_hints(&self, root: &Path) -> Vec<String> {
+        left_out_hints(&self.left_out, root)
     }
 
     /// Where the anchor runs although no reference names it: see
@@ -660,6 +661,7 @@ impl LocationAnalysis {
             language,
             references: usages,
             indexing: references.indexing,
+            left_out: references.left_out,
             declaring_type,
             constructions,
         })
@@ -698,6 +700,7 @@ impl LocationAnalysis {
             language,
             references: usages,
             indexing: references.indexing,
+            left_out: references.left_out,
             declaring_type: None,
             constructions,
         })
@@ -1059,14 +1062,6 @@ pub(crate) mod tests {
                 .get(file)
                 .cloned()
                 .ok_or_else(|| LspError::server_error_friendly(-1, "no symbols".to_string()))
-        }
-        async fn uses_left_out(
-            &self,
-            _file: &Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
-            unreachable!()
         }
         async fn goto_definition(
             &self,
@@ -1536,6 +1531,7 @@ pub(crate) mod tests {
             language: Language::Rust,
             references,
             indexing: None,
+            left_out: Vec::new(),
         }
     }
 

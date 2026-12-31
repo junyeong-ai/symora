@@ -120,6 +120,7 @@ pub(super) async fn handle_rename(
             .data
             .map(|result| result.changes.iter().map(wire::FileChange::from).collect()),
         indexing: result.indexing,
+        left_out: result.left_out,
     })
     .map_err(RpcError::from)
 }

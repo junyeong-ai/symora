@@ -458,9 +458,7 @@ where
             let mut hints: Vec<String> = member.iter().map(|q| q.hint.clone()).collect();
             match reach {
                 Reach::Inbound => {
-                    let at = (&*anchor.file, anchor.line, anchor.column);
-                    let lsp = app.lsp.as_ref();
-                    hints.extend(left_out_hints(lsp, ctx.root(), at, result.indexing).await);
+                    hints.extend(left_out_hints(&result.left_out, ctx.root()));
                     hints.extend(anchor.inbound_hints(ctx.root(), subject));
                 }
                 Reach::Outbound => hints.extend(anchor.anchor_hints(ctx.root(), subject)),
@@ -768,14 +766,6 @@ mod tests {
             _options: FindSymbolsOptions,
         ) -> Result<Vec<crate::models::symbol::Symbol>, LspError> {
             self.symbols.clone().ok_or_else(self.failure)
-        }
-        async fn uses_left_out(
-            &self,
-            _file: &std::path::Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<crate::models::lsp::LeftOut>, LspError> {
-            unreachable!()
         }
         async fn goto_definition(
             &self,

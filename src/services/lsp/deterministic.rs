@@ -64,15 +64,6 @@ impl LspService for DeterministicLspService {
         declined()
     }
 
-    async fn uses_left_out(
-        &self,
-        _file: &Path,
-        _line: u32,
-        _column: u32,
-    ) -> Result<Vec<LeftOut>, LspError> {
-        declined()
-    }
-
     async fn goto_definition(
         &self,
         _file: &Path,

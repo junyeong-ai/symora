@@ -19,7 +19,7 @@ use crate::cli::response::{
 };
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::error::LspError;
-use crate::models::lsp::FindSymbolsOptions;
+use crate::models::lsp::{FindSymbolsOptions, Indexed};
 use crate::models::symbol::{Location, Symbol};
 
 #[derive(Args, Debug)]
@@ -105,8 +105,8 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
         Some(Ok(_)) => Given::Callers,
         _ => Given::DerivedCallers,
     };
-    let (mut callers, indexing, mut derived) = match hierarchy {
-        Some(Ok(calls)) => (calls.data, calls.indexing, false),
+    let (mut callers, indexing, left_out, mut derived) = match hierarchy {
+        Some(Ok(calls)) => (calls.data, calls.indexing, calls.left_out, false),
         // A transient error surfaces as an error, never as a silently
         // weaker answer.
         Some(Err(e)) if args.no_fallback || !e.is_unsupported() => {
@@ -136,9 +136,9 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
                 return Ok(());
             }
             match fallback_from_refs(app, &anchor.file, line, column).await {
-                Ok((read, indexing)) => {
-                    outside = read.outside;
-                    (read.callers, indexing, true)
+                Ok(read) => {
+                    outside = read.data.outside;
+                    (read.data.callers, read.indexing, read.left_out, true)
                 }
                 Err(e) => {
                     ctx.print_error(e);
@@ -150,8 +150,7 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
 
     let member = qualifier(app, &anchor.file);
     let mut hints: Vec<String> = member.iter().map(|q| q.hint.clone()).collect();
-    let at = (&*anchor.file, line, column);
-    hints.extend(left_out_hints(app.lsp.as_ref(), ctx.root(), at, indexing).await);
+    hints.extend(left_out_hints(&left_out, ctx.root()));
     if let (Some(mut constructions), Some(symbol)) = (constructions, &anchor.symbol) {
         let found = match &constructions.sites {
             Some(sites) => {
@@ -230,22 +229,14 @@ fn not_callable_hint(symbol: &Symbol, at: &str) -> String {
 /// hierarchy, as `diff-impact --callers` derives them
 /// ([`callers_from_references`]): every caller, one per callable however
 /// many of its references it holds, with how many references named none,
-/// and the indexing state the reference query ran under, so the fallback's
-/// marker is as computation-time-accurate as the direct path's.
+/// qualified as the reference query was.
 async fn fallback_from_refs(
     app: &App,
     file: &Path,
     line: u32,
     column: u32,
-) -> Result<
-    (
-        DerivedCallers,
-        Option<crate::models::lsp::IndexingDegradation>,
-    ),
-    LspError,
-> {
+) -> Result<Indexed<DerivedCallers>, LspError> {
     let refs = app.lsp.find_references(file, line, column).await?;
-    let indexing = refs.indexing;
     let references: Vec<Location> = refs
         .data
         .into_iter()
@@ -267,7 +258,7 @@ async fn fallback_from_refs(
     }
     let callers = callers_from_references(&references, |file| symbols.get(file).map(Vec::as_slice))
         .expect("every referencing file's symbols were read");
-    Ok((callers, indexing))
+    Ok(Indexed::new(callers, refs.indexing).leaving_out(refs.left_out))
 }
 
 #[cfg(test)]

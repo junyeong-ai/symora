@@ -736,8 +736,7 @@ async fn check_dangling_references(
     let supertypes = Supertypes::new(app.lsp.as_ref(), app.output.root());
     let above = supertypes.uncounted(file, &symbol, Given::References).await;
     let root = app.output.root();
-    let at = (file, symbol.location.line, symbol.location.column);
-    let mut uncounted = left_out_hints(app.lsp.as_ref(), root, at, indexing).await;
+    let mut uncounted = left_out_hints(&refs.left_out, root);
     uncounted.extend(supertypes.hints(&[above]));
     section.hints.extend(uncounted.iter().cloned());
     let refs_command = format!(
@@ -1019,8 +1018,11 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
             return empty("unavailable");
         }
     };
-    let at = (file, symbol.location.line, symbol.location.column);
-    let refs = match app.lsp.find_references(at.0, at.1, at.2).await {
+    let refs = match app
+        .lsp
+        .find_references(file, symbol.location.line, symbol.location.column)
+        .await
+    {
         Ok(refs) => refs,
         Err(e) => {
             tracing::warn!("verify-callers reference lookup failed: {e}");
@@ -1028,7 +1030,7 @@ async fn collect_caller_files(app: &App, addressed: &Addressed) -> CallerFiles {
         }
     };
     let indexing = refs.indexing;
-    let left_out = left_out_hints(app.lsp.as_ref(), app.root(), at, indexing).await;
+    let left_out = left_out_hints(&refs.left_out, app.root());
     // Compare candidates by canonical form: the edited file's path is canonical,
     // but a server-returned reference URI may be spelled differently (symlinked
     // root, case-folded FS), and an exact-string compare would then list the

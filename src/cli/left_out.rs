@@ -5,27 +5,11 @@ use std::path::Path;
 use crate::cli::response::LocationOutput;
 use crate::cli::response::disclosure::name_some;
 use crate::cli::utils::shell_arg;
-use crate::models::lsp::{IndexingDegradation, LeftOut, LeftOutCause};
-use crate::services::lsp::LspService;
+use crate::models::lsp::{LeftOut, LeftOutCause};
 
-/// A hint for each cause that keeps files out of an answer about the symbol at
-/// `(line, column)` of `file`, whose marker is `indexing`.
-pub async fn left_out_hints(
-    lsp: &dyn LspService,
-    root: &Path,
-    (file, line, column): (&Path, u32, u32),
-    indexing: Option<IndexingDegradation>,
-) -> Vec<String> {
-    if indexing != Some(IndexingDegradation::Partial) {
-        return Vec::new();
-    }
-    match lsp.uses_left_out(file, line, column).await {
-        Ok(left_out) => left_out.iter().map(|part| hint_of(part, root)).collect(),
-        Err(error) => {
-            tracing::debug!("Cannot name the files left out: {error}");
-            Vec::new()
-        }
-    }
+/// A hint for each cause that keeps files out of an answer.
+pub fn left_out_hints(left_out: &[LeftOut], root: &Path) -> Vec<String> {
+    left_out.iter().map(|part| hint_of(part, root)).collect()
 }
 
 fn hint_of(left_out: &LeftOut, root: &Path) -> String {

@@ -13,7 +13,7 @@ use crate::daemon::wire::{
 use crate::error::LspError;
 use crate::models::diagnostic::{Diagnostic, DiagnosticSeverity, DiagnosticTag, DiagnosticsReport};
 use crate::models::lsp::{
-    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, LeftOut, Position,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, Position,
     PrepareRenameResult, Range, RenameResult,
 };
 use crate::models::symbol::{Language, Location, Symbol};
@@ -83,16 +83,8 @@ impl LspService for DaemonLspService {
         Ok(Indexed::new(
             response.references.into_iter().map(Into::into).collect(),
             response.indexing,
-        ))
-    }
-
-    async fn uses_left_out(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<LeftOut>, LspError> {
-        parse(self.client.uses_left_out(file, line, column).await?)
+        )
+        .leaving_out(response.left_out))
     }
 
     async fn goto_definition(
@@ -143,7 +135,8 @@ impl LspService for DaemonLspService {
                 .map(Into::into)
                 .collect(),
             response.indexing,
-        ))
+        )
+        .leaving_out(response.left_out))
     }
 
     async fn hover(
@@ -255,7 +248,8 @@ impl LspService for DaemonLspService {
                 changes: changes.into_iter().map(Into::into).collect(),
             }),
             response.indexing,
-        ))
+        )
+        .leaving_out(response.left_out))
     }
 
     async fn incoming_calls(
@@ -271,7 +265,8 @@ impl LspService for DaemonLspService {
         Ok(Indexed::new(
             response.calls.into_iter().map(Into::into).collect(),
             response.indexing,
-        ))
+        )
+        .leaving_out(response.left_out))
     }
 
     async fn outgoing_calls(

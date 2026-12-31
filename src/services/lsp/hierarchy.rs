@@ -15,7 +15,7 @@ use super::converters::*;
 use super::crates::elsewhere;
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{UsesOf, give_uses};
+use super::projects::{GivenUses, UsesOf, give_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn incoming_calls(
@@ -67,15 +67,16 @@ async fn call_hierarchy(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded = match incoming {
-                    true => give_uses(&client, max_file_size, UsesOf::references(&file, position))
-                        .await?
-                        .degradation(),
+                let given = match incoming {
+                    true => {
+                        give_uses(&client, max_file_size, UsesOf::references(&file, position))
+                            .await?
+                    }
                     // The file's own project resolves what it calls.
-                    false => None,
+                    false => GivenUses::default(),
                 };
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(loaded));
+                let indexing = client.indexing_query(waited.max(given.degradation()));
 
                 let prepare_params = serde_json::json!({
                     "textDocument": { "uri": uri },
@@ -97,7 +98,7 @@ async fn call_hierarchy(
                     if !client.feature_advertised(feature).await {
                         return Err(unsupported_error(&manager, &file, feature));
                     }
-                    return Ok(indexing.finish(vec![]));
+                    return Ok(indexing.finish(vec![]).leaving_out(given.left_out));
                 }
 
                 let follow_params = serde_json::json!({ "item": items.first().unwrap() });
@@ -139,7 +140,7 @@ async fn call_hierarchy(
                     for other in elsewhere(&client, &file, &content, (line, column)).await? {
                         add_callers(&mut callers, &other.uses, &mut conv);
                     }
-                    Ok(indexing.finish(callers))
+                    Ok(indexing.finish(callers).leaving_out(given.left_out))
                 } else {
                     let calls: Option<Vec<CallHierarchyOutgoingCall>> = client
                         .request("callHierarchy/outgoingCalls", Some(follow_params))

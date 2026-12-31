@@ -121,7 +121,7 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
             let uncounted = Supertypes::new(app.lsp.as_ref(), root)
                 .hints_of(&analysis, Given::ReferencesAndCallers)
                 .await;
-            let left_out = analysis.left_out_hints(app.lsp.as_ref(), root).await;
+            let left_out = analysis.left_out_hints(root);
             let response = ImpactOutput {
                 hints: walk_timed_out
                     .into_iter()

@@ -94,8 +94,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         ctx.print_error(member.refusal("Rename"));
         return Ok(());
     }
-    let at = (&*loc.file, loc.line, loc.column);
-    let left_out = left_out_hints(app.lsp.as_ref(), app.root(), at, answer.indexing).await;
+    let left_out = left_out_hints(&answer.left_out, app.root());
     if let Some(refusal) = refuse_partial_rename(
         answer.indexing,
         &left_out,

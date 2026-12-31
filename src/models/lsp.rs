@@ -53,6 +53,8 @@ pub struct Indexed<T> {
     /// `Some` when the query ran under degraded workspace indexing —
     /// `data` is then a lower bound, not a complete enumeration.
     pub indexing: Option<IndexingDegradation>,
+    /// The files that keep uses out of `data`, for an answer about a symbol's.
+    pub left_out: Vec<LeftOut>,
 }
 
 /// Files that spell a symbol's name and that an answer about its uses does
@@ -79,16 +81,22 @@ pub enum LeftOutCause {
 
 impl<T> Indexed<T> {
     pub fn new(data: T, indexing: Option<IndexingDegradation>) -> Self {
-        Self { data, indexing }
+        Self {
+            data,
+            indexing,
+            left_out: Vec::new(),
+        }
     }
 
     /// A result whose computation did not depend on workspace indexing
     /// (or that was verified complete).
     pub fn complete(data: T) -> Self {
-        Self {
-            data,
-            indexing: None,
-        }
+        Self::new(data, None)
+    }
+
+    pub fn leaving_out(mut self, left_out: Vec<LeftOut>) -> Self {
+        self.left_out = left_out;
+        self
     }
 }
 

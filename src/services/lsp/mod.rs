@@ -20,8 +20,8 @@ use async_trait::async_trait;
 use crate::error::LspError;
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
-    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, LeftOut,
-    PrepareRenameResult, RenameResult,
+    CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, PrepareRenameResult,
+    RenameResult,
 };
 use crate::models::symbol::{Language, Location, Symbol};
 
@@ -55,16 +55,6 @@ pub trait LspService: Send + Sync {
         line: u32,
         column: u32,
     ) -> Result<Indexed<Vec<Location>>, LspError>;
-
-    /// The files that may use the symbol at a position and that no answer
-    /// about its uses covers, where such an answer is
-    /// [`Partial`](crate::models::lsp::IndexingDegradation::Partial).
-    async fn uses_left_out(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<LeftOut>, LspError>;
 
     /// The definition the server names at a position — see
     /// [`Definition`]: a self-definition is disclosed, never presented as
