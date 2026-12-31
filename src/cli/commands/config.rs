@@ -88,6 +88,7 @@ fn config_to_json(config: &SymoraConfig) -> serde_json::Value {
         "daemon": {
             "max_concurrent": config.daemon.max_concurrent,
             "idle_timeout_mins": config.daemon.idle_timeout_mins,
+            "max_servers": config.daemon.max_servers,
         },
         "output": {
             "max_response_chars": config.output.max_response_chars,

@@ -197,6 +197,9 @@ pub(crate) mod defaults {
     pub fn idle_timeout_mins() -> u64 {
         30
     }
+    pub fn max_servers() -> usize {
+        4
+    }
 
     // Output
     pub fn max_response_chars() -> usize {
@@ -268,6 +271,9 @@ pub struct DaemonConfig {
 
     #[serde(default = "defaults::idle_timeout_mins")]
     pub idle_timeout_mins: u64,
+
+    #[serde(default = "defaults::max_servers")]
+    pub max_servers: usize,
 }
 
 impl Default for DaemonConfig {
@@ -275,6 +281,7 @@ impl Default for DaemonConfig {
         Self {
             max_concurrent: defaults::max_concurrent(),
             idle_timeout_mins: defaults::idle_timeout_mins(),
+            max_servers: defaults::max_servers(),
         }
     }
 }

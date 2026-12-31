@@ -4,7 +4,6 @@ mod context;
 mod dispatch;
 mod handlers;
 
-use std::collections::HashMap;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -17,11 +16,11 @@ use tokio_util::task::TaskTracker;
 
 use crate::daemon::proves_no_listener;
 use crate::infra::file_lock::FileLock;
-use tokio::sync::{RwLock, Semaphore, watch};
+use tokio::sync::{Semaphore, watch};
 
 pub use config::DaemonRuntimeConfig;
 use connection::handle_connection;
-use context::{ProjectContext, ProjectsMap};
+use context::{ProjectContext, Projects};
 
 /// How long a daemon that has stopped serving waits for the requests it was
 /// working on to be answered before it stops their language servers and
@@ -91,7 +90,7 @@ impl Instance {
 
 pub struct DaemonServer {
     config: Arc<DaemonRuntimeConfig>,
-    projects: ProjectsMap,
+    projects: Arc<Projects>,
     semaphore: Arc<Semaphore>,
     instance: Instance,
     connection_usage: Arc<Mutex<ConnectionUseState>>,
@@ -116,9 +115,9 @@ impl DaemonServer {
         let (shutdown, _) = watch::channel(false);
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
         Self {
+            projects: Projects::new(config.max_servers),
             config: Arc::new(config),
             semaphore,
-            projects: Arc::new(RwLock::new(HashMap::new())),
             instance: Instance::new(),
             connection_usage: Arc::new(Mutex::new(ConnectionUseState {
                 connections: 0,
@@ -275,11 +274,15 @@ impl DaemonServer {
 
         self.connections.spawn(async move {
             let _usage = usage;
-            if let Err(e) = handle_connection(
+            // A command keeps its connections open until it ends
+            // (`one_command` in the client), and they close with its process
+            // however it ends, so a connection's servers are in use for as
+            // long as it stays open.
+            let servers = Arc::clone(&projects.servers);
+            let serving = handle_connection(
                 stream, projects, semaphore, config, instance, shutdown, abandon,
-            )
-            .await
-            {
+            );
+            if let Err(e) = servers.one_command(serving).await {
                 tracing::warn!("Connection error: {}", e);
             }
         });
@@ -385,6 +388,7 @@ mod tests {
             bind_lock_path: root.join("daemon.bind.lock"),
             idle_timeout: IDLE_LIMIT,
             max_concurrent: 1,
+            max_servers: 1,
         })
     }
 
@@ -505,10 +509,70 @@ mod tests {
         assert!(*server.shutdown.borrow());
     }
 
+    /// A connection's servers stay in use between its requests, so another
+    /// project's start goes over the limit rather than stop one, and the
+    /// count is back within it once the connection closes.
+    #[tokio::test]
+    async fn a_connection_keeps_its_servers_until_it_closes() {
+        use crate::daemon::protocol::{Request, Response, methods};
+        use crate::infra::lsp::manager::tests::server_lifetime::{FakeServer, START_BUDGET_SECS};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let runtime = tempfile::tempdir().unwrap();
+        let server = idle_test_server(runtime.path());
+        let ask = async |project: &FakeServer| {
+            let root = project.dir.path();
+            let mut config = crate::models::config::SymoraConfig::default();
+            config.lsp.timeout_secs = START_BUDGET_SECS;
+            // The fake publishes nothing, so a read that waits for nothing
+            // is answered as soon as the server has started.
+            config.lsp.diagnostics_wait_ms = 0;
+            config
+                .lsp
+                .servers
+                .insert("go".to_string(), project.server("serve", 0));
+            std::fs::create_dir(root.join(".symora")).unwrap();
+            std::fs::write(
+                root.join(".symora/config.toml"),
+                toml::to_string(&config).unwrap(),
+            )
+            .unwrap();
+            std::fs::write(root.join("main.go"), "package main\n").unwrap();
+
+            let (client, server_end) = UnixStream::pair().unwrap();
+            server.spawn_connection_handler(server_end);
+            let mut client = BufReader::new(client);
+            let diagnostics = Request::new(
+                1,
+                methods::DIAGNOSTICS,
+                Some(serde_json::json!({"project": root, "file": root.join("main.go")})),
+            );
+            let request = format!("{}\n", serde_json::to_string(&diagnostics).unwrap());
+            client.write_all(request.as_bytes()).await.unwrap();
+            let mut line = String::new();
+            let answer = client.read_line(&mut line);
+            tokio::time::timeout(Duration::from_secs(2 * START_BUDGET_SECS), answer)
+                .await
+                .expect("the request was never answered")
+                .unwrap();
+            let response: Response = serde_json::from_str(&line).unwrap();
+            assert!(response.error.is_none(), "{line}");
+            client
+        };
+
+        let (first, second) = (FakeServer::new(), FakeServer::new());
+        let command = ask(&first).await;
+        let _other = ask(&second).await;
+        assert!(first.serving() && second.serving());
+        drop(command);
+        first.assert_all_gone().await;
+        assert!(second.serving());
+    }
+
     #[tokio::test]
     async fn cleanup_stops_unused_servers_in_a_leased_project() {
+        use crate::infra::lsp::PoolOwner;
         use crate::infra::lsp::manager::tests::server_lifetime::{FakeServer, START_BUDGET_SECS};
-        use crate::infra::lsp::watch::FileWatch;
         use crate::services::lsp::{DefaultLspService, LspService};
 
         let fake = FakeServer::new();
@@ -529,7 +593,7 @@ mod tests {
         ctx.lsp = Arc::new(DefaultLspService::new(
             root,
             Arc::new(crate::config::LspRuntimeConfig::from(&config)),
-            FileWatch::Off,
+            PoolOwner::OneCommand,
         ));
         let ctx = Arc::new(ctx);
         let server = DaemonServer::new(DaemonRuntimeConfig {
@@ -539,6 +603,7 @@ mod tests {
             bind_lock_path: root.join("daemon.bind.lock"),
             idle_timeout: Duration::ZERO,
             max_concurrent: 1,
+            max_servers: 1,
         });
         server
             .projects
@@ -580,6 +645,7 @@ mod tests {
             bind_lock_path: root.path().join("daemon.bind.lock"),
             idle_timeout: Duration::ZERO,
             max_concurrent: 1,
+            max_servers: 1,
         });
         let lease = get_context(&server.projects, busy.to_str().unwrap())
             .await

@@ -283,6 +283,7 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 | `output.max_response_chars` | 20000 | 응답 크기 목표. 0이면 제한하지 않음 |
 | `test.file_patterns` · `test.dir_patterns` | 없음 | 기본 규칙에 더해 테스트 코드로 볼 파일 · 디렉터리 |
 | `daemon.idle_timeout_mins` | 30 | 쓰지 않는 프로젝트와 서버를 내리기까지의 시간(분). 사용자 설정에서만 읽음 |
+| `daemon.max_servers` | 4 | 모든 프로젝트를 합쳐 띄워 둘 language server 수. 넘으면 실행 중인 명령이 쓰지 않는 서버를 오래된 것부터 내림. 한 프로젝트에서 쓰는 언어가 이보다 많으면 올리는 편이 빠름. 사용자 설정에서만 읽음 |
 
 <details>
 <summary><b>language server 바꾸기</b></summary>

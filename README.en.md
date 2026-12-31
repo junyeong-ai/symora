@@ -283,6 +283,7 @@ The project's `.symora/config.toml` comes first, then your `~/.config/symora/con
 | `output.max_response_chars` | 20000 | Target response size; 0 removes it |
 | `test.file_patterns` · `test.dir_patterns` | none | More files · directories to treat as test code |
 | `daemon.idle_timeout_mins` | 30 | Minutes before an unused project or server is unloaded. Read from your own config only |
+| `daemon.max_servers` | 4 | Language servers to keep running, over all projects. Past it, those no running command uses are stopped, the one unused longest first. Raise it for a project that uses more languages. Read from your own config only |
 
 <details>
 <summary><b>Using another language server</b></summary>

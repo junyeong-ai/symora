@@ -265,6 +265,8 @@ struct RawDaemonConfig {
     max_concurrent: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     idle_timeout_mins: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_servers: Option<usize>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -330,6 +332,7 @@ fn merge_raw_daemon(base: RawDaemonConfig, overlay: RawDaemonConfig) -> RawDaemo
     RawDaemonConfig {
         max_concurrent: overlay.max_concurrent.or(base.max_concurrent),
         idle_timeout_mins: overlay.idle_timeout_mins.or(base.idle_timeout_mins),
+        max_servers: overlay.max_servers.or(base.max_servers),
     }
 }
 
@@ -397,6 +400,7 @@ fn resolve_config(raw: RawSymoraConfig, ignored_keys: Vec<String>) -> SymoraConf
                 .daemon
                 .idle_timeout_mins
                 .unwrap_or_else(defaults::idle_timeout_mins),
+            max_servers: raw.daemon.max_servers.unwrap_or_else(defaults::max_servers),
         },
         output: OutputConfig {
             max_response_chars: raw

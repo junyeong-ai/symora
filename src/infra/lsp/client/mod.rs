@@ -244,24 +244,28 @@ impl DocumentCache {
     }
 }
 
-struct ClientUseState {
-    in_flight: usize,
+struct ClientUse {
+    holds: usize,
     last_used: Instant,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct ClientUse {
-    pub(super) in_flight: bool,
-    pub(super) last_used: Instant,
+/// One command's use of a client, from its first request until it ends. Keeps
+/// no client alive: one out of its pool stops with its last caller.
+pub(super) struct ClientHold(Weak<LspClient>);
+
+impl ClientHold {
+    pub(super) fn is_of(&self, client: &Arc<LspClient>) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(client))
+    }
 }
 
-struct RequestUse<'a>(&'a LspClient);
-
-impl Drop for RequestUse<'_> {
+impl Drop for ClientHold {
     fn drop(&mut self) {
-        let mut usage = self.0.usage.lock().expect("client usage lock poisoned");
-        usage.last_used = Instant::now();
-        usage.in_flight -= 1;
+        if let Some(client) = self.0.upgrade() {
+            let mut usage = client.usage();
+            usage.holds -= 1;
+            usage.last_used = Instant::now();
+        }
     }
 }
 
@@ -380,7 +384,7 @@ pub struct LspClient {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     /// What the client has seen of the server taking that input.
     intake: Intake,
-    usage: std::sync::Mutex<ClientUseState>,
+    usage: std::sync::Mutex<ClientUse>,
     next_id: AtomicU64,
     pending: Arc<std::sync::Mutex<HashMap<RequestId, PendingRequest>>>,
     diagnostics: RwLock<HashMap<String, PublishedDiagnostics>>,
@@ -407,7 +411,7 @@ pub struct LspClient {
     /// stands by the time the server can register a file watcher.
     initialized: AtomicBool,
     /// Whether the server is offered `workspace.didChangeWatchedFiles`; the
-    /// manager decides, by [`FileWatch`](super::watch::FileWatch).
+    /// manager decides, by [`PoolOwner`](super::manager::PoolOwner).
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
@@ -445,8 +449,8 @@ impl LspClient {
             process: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             intake: Intake::default(),
-            usage: std::sync::Mutex::new(ClientUseState {
-                in_flight: 0,
+            usage: std::sync::Mutex::new(ClientUse {
+                holds: 0,
                 last_used: Instant::now(),
             }),
             next_id: AtomicU64::new(1),
@@ -709,29 +713,28 @@ impl LspClient {
         }
     }
 
-    pub(super) fn mark_used(&self) {
-        self.usage
-            .lock()
-            .expect("client usage lock poisoned")
-            .last_used = Instant::now();
+    fn usage(&self) -> std::sync::MutexGuard<'_, ClientUse> {
+        self.usage.lock().expect("client usage lock poisoned")
     }
 
-    pub(super) fn usage(&self) -> ClientUse {
-        let usage = self.usage.lock().expect("client usage lock poisoned");
-        ClientUse {
-            in_flight: usage.in_flight != 0,
-            last_used: usage.last_used,
-        }
+    /// Keep this client in use until the hold is dropped.
+    pub(super) fn hold(self: &Arc<Self>) -> ClientHold {
+        self.usage().holds += 1;
+        ClientHold(Arc::downgrade(self))
+    }
+
+    /// When the last command that asked this client ended; `None` while one
+    /// is running.
+    pub(super) fn unused_since(&self) -> Option<Instant> {
+        let usage = self.usage();
+        (usage.holds == 0).then_some(usage.last_used)
     }
 
     /// Moves the last use back by `age`, as if the client had sat unused
     /// that long, so a test of idleness waits for nothing.
     #[cfg(test)]
     pub(super) fn age_use(&self, age: Duration) {
-        self.usage
-            .lock()
-            .expect("client usage lock poisoned")
-            .last_used -= age;
+        self.usage().last_used -= age;
     }
 
     /// Send a request and wait for response
@@ -760,12 +763,6 @@ impl LspClient {
         method: &str,
         params: Option<Value>,
     ) -> Result<T, LspError> {
-        self.usage
-            .lock()
-            .expect("client usage lock poisoned")
-            .in_flight += 1;
-        let _usage = RequestUse(self);
-
         let read_from = self.text_mark(params.as_ref()).await;
         let mut dropped = None;
         loop {
@@ -1793,7 +1790,7 @@ mod test_support {
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{notify_client, test_client};
+    use super::test_support::test_client;
     use super::*;
 
     #[test]
@@ -1870,42 +1867,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn server_messages_and_failed_notifications_do_not_mark_use() {
+    async fn a_request_that_cannot_be_sent_leaves_nothing_pending() {
         let client = test_client();
-        let stamp = client.usage().last_used;
-        notify_client(
-            &client,
-            "window/logMessage",
-            serde_json::json!({"type": 3, "message": "ready"}),
-        )
-        .await;
-        client
-            .handle_message(Message::Request(Request::new(
-                42,
-                "workspace/configuration",
-                Some(serde_json::json!({"items": []})),
-            )))
-            .await;
-        assert!(
-            client
-                .notify("workspace/didChangeWatchedFiles", None)
-                .await
-                .is_err()
-        );
-        assert!(!client.usage().in_flight);
-        assert_eq!(client.usage().last_used, stamp);
-    }
-
-    #[tokio::test]
-    async fn a_request_error_releases_and_refreshes_use() {
-        let client = test_client();
-        let stamp = client.usage().last_used;
         assert!(matches!(
             client.request::<Value>("textDocument/hover", None).await,
             Err(LspError::NotConnected)
         ));
-        assert!(!client.usage().in_flight);
-        assert!(client.usage().last_used > stamp);
         assert!(client.pending.lock().unwrap().is_empty());
     }
 
@@ -1932,7 +1899,6 @@ mod tests {
         request.abort();
         assert!(request.await.unwrap_err().is_cancelled());
         assert!(client.pending.lock().unwrap().is_empty());
-        assert!(!client.usage().in_flight);
         let Message::Notification(cancelled) =
             tokio::time::timeout(Duration::from_secs(5), server.read_message())
                 .await
@@ -1980,7 +1946,6 @@ mod tests {
         ));
         tokio::time::resume();
         assert!(client.pending.lock().unwrap().is_empty());
-        assert!(!client.usage().in_flight);
         let Message::Notification(cancel) =
             tokio::time::timeout(Duration::from_secs(5), server.read_message())
                 .await
@@ -2071,21 +2036,12 @@ mod tests {
     async fn a_request_waiting_for_dispatch_cannot_enter_a_retired_session() {
         let client = test_client();
         let gate = client.dispatch_gate.write().await;
-        let request = {
-            let client = Arc::clone(&client);
-            tokio::spawn(async move { client.request::<Value>("textDocument/hover", None).await })
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while !client.usage().in_flight {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        let mut request = Box::pin(client.request::<Value>("textDocument/hover", None));
+        assert!(futures::poll!(&mut request).is_pending());
         client.cancel_pending_requests_terminated();
         drop(gate);
         assert!(matches!(
-            request.await.unwrap(),
+            request.await,
             Err(LspError::ServerTerminated { .. })
         ));
         assert!(client.pending.lock().unwrap().is_empty());

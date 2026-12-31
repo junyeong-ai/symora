@@ -37,10 +37,6 @@ pub mod defaults {
     /// worth of work inside a server that answers one at a time.
     pub const SERVER_QUERY_CONCURRENCY: usize = 8;
 
-    /// Hard cap on simultaneously running language servers.
-    /// Keeps memory-bound monorepos from exhausting RAM / FDs.
-    pub const LSP_MAX_CONCURRENT_SERVERS: usize = 12;
-
     /// How long a stopping language server has to answer `shutdown` before
     /// it is killed without being sent `exit`: long enough for one that is
     /// alive, short enough that one that hangs does not hold a command's exit.

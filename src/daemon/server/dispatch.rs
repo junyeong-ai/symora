@@ -13,14 +13,14 @@ use crate::services::lsp::LspService;
 
 use super::Instance;
 use super::config::DaemonRuntimeConfig;
-use super::context::{ProjectContext, ProjectLease, ProjectsMap, get_context, restart_project};
+use super::context::{ProjectContext, ProjectLease, Projects, get_context, restart_project};
 use super::handlers;
 
 const NON_LSP_REQUEST_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) async fn dispatch(
     request: Request,
-    projects: &ProjectsMap,
+    projects: &Projects,
     config: &DaemonRuntimeConfig,
     instance: &Instance,
 ) -> Result<serde_json::Value, RpcError> {
@@ -241,8 +241,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
-    use tokio::sync::RwLock;
 
     /// A project whose Go server is missing, whatever the machine has.
     fn project(timeout: u64) -> tempfile::TempDir {
@@ -263,7 +261,7 @@ mod tests {
     /// reads it, never by another project's or by an earlier reading.
     #[tokio::test]
     async fn request_bounds_use_each_project_config_as_the_request_reads_it() {
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         let first = project(10);
         let second = project(100);
         for (root, seconds) in [(&first, 10), (&second, 100)] {
@@ -334,7 +332,7 @@ mod tests {
     async fn project_request_is_counted_once_in_status() {
         let root = project(60);
         let config = DaemonRuntimeConfig::load().unwrap();
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         let params = serde_json::json!({"project": root.path(), "files": []});
         let start = Instance::new();
         for count in 1..=2 {
@@ -374,8 +372,14 @@ mod tests {
         runtime.block_on(async {
             for cancel in [false, true] {
                 let root = project(60);
+                // Installed, so its start waits for the one blocking thread.
+                std::fs::write(
+                    root.path().join(".symora/config.toml"),
+                    "[lsp.servers.go]\ncommand = \"false\"\n",
+                )
+                .unwrap();
                 let config = DaemonRuntimeConfig::load().unwrap();
-                let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+                let projects = Projects::new(1);
                 let (release, wait) = std::sync::mpsc::channel();
                 let (started, ready) = std::sync::mpsc::channel();
                 let blocker = tokio::task::spawn_blocking(move || {
@@ -412,8 +416,14 @@ mod tests {
                     let _ = request.await;
                 }
                 blocker.await.unwrap();
-                tokio::time::sleep(Duration::from_millis(2)).await;
-                assert!(ctx.is_idle(Duration::ZERO));
+                // A start outlives the request that was cancelled.
+                tokio::time::timeout(Duration::from_secs(10), async {
+                    while !ctx.is_idle(Duration::ZERO) {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .expect("the lease outlived its request");
             }
         });
     }
@@ -422,7 +432,7 @@ mod tests {
     async fn system_requests_create_no_project_context() {
         let root = project(60);
         let config = DaemonRuntimeConfig::load().unwrap();
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         for method in [methods::PING, methods::STATUS, methods::SHUTDOWN] {
             for params in [None, Some(serde_json::json!({"project": root.path()}))] {
                 dispatch(
@@ -440,8 +450,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_caller_budget_returns_a_typed_timeout() {
         let root = project(60);
-        let projects: ProjectsMap =
-            Arc::new(tokio::sync::RwLock::new(std::collections::HashMap::new()));
+        let projects = Projects::new(1);
         let mut request = Request::new(
             1,
             methods::HOVER,
@@ -460,6 +469,7 @@ mod tests {
                 bind_lock_path: root.path().join("bind.lock"),
                 idle_timeout: Duration::from_secs(60),
                 max_concurrent: 1,
+                max_servers: 1,
             },
             &Instance::new(),
         )

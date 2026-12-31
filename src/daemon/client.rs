@@ -1,10 +1,12 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::process::Command;
 use tokio::time::timeout;
 
@@ -37,10 +39,32 @@ fn spends_caller_budget(method: &str) -> bool {
     methods::to_lsp_method(method).is_some()
 }
 
+/// A connection to the daemon, for one request at a time.
+struct Connection {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+/// What the running command's requests that bind
+/// ([`methods::binds_to_instance`]) share.
+#[derive(Default)]
+struct Bound {
+    /// The daemon instance that answered the first.
+    instance: OnceLock<String>,
+    /// Its connections with no request on them. Open until the command ends:
+    /// the daemon keeps the language servers a connection asked for as long as
+    /// it is open.
+    idle: Mutex<Vec<Connection>>,
+}
+
+impl Bound {
+    fn idle(&self) -> MutexGuard<'_, Vec<Connection>> {
+        self.idle.lock().expect("idle connections lock poisoned")
+    }
+}
+
 tokio::task_local! {
-    /// The daemon instance that answered the running command's first request
-    /// that binds ([`methods::binds_to_instance`]).
-    static ANSWERED_BY: std::sync::OnceLock<String>;
+    static BOUND: Bound;
 }
 
 /// Run `command` as one command: each request it makes that binds
@@ -52,15 +76,26 @@ tokio::task_local! {
 /// none of what the earlier answers rested on, and answer with a mix of the
 /// two.
 pub async fn one_command<F: std::future::Future>(command: F) -> F::Output {
-    ANSWERED_BY.scope(std::sync::OnceLock::new(), command).await
+    BOUND.scope(Bound::default(), command).await
 }
 
 /// The instance the running command is bound to, once one answered it.
 fn bound_instance() -> Option<String> {
-    ANSWERED_BY
-        .try_with(|bound| bound.get().cloned())
+    BOUND
+        .try_with(|bound| bound.instance.get().cloned())
         .ok()
         .flatten()
+}
+
+/// A connection the running command has open and is not using.
+fn idle_connection() -> Option<Connection> {
+    BOUND.try_with(|bound| bound.idle().pop()).ok().flatten()
+}
+
+/// Keep a connection for the running command's next request; outside a
+/// command there is none, and it closes.
+fn keep_open(connection: Connection) {
+    let _ = BOUND.try_with(|bound| bound.idle().push(connection));
 }
 
 /// Bind the running command to `answered`, the instance that answered its
@@ -69,9 +104,9 @@ fn bound_instance() -> Option<String> {
 /// instance came from a daemon of another build, which is never the one a
 /// bound command began on.
 fn bind(method: &str, answered: Option<&str>) -> Result<(), LspError> {
-    let same = ANSWERED_BY.try_with(|bound| match answered {
-        Some(answered) => bound.get_or_init(|| answered.to_string()) == answered,
-        None => bound.get().is_none(),
+    let same = BOUND.try_with(|bound| match answered {
+        Some(answered) => bound.instance.get_or_init(|| answered.to_string()) == answered,
+        None => bound.instance.get().is_none(),
     });
     match same {
         Ok(false) => Err(LspError::DaemonReplaced(method.to_string())),
@@ -469,22 +504,16 @@ impl DaemonClient {
         params: Option<serde_json::Value>,
         limit: Duration,
     ) -> Result<Response, LspError> {
-        let stream = UnixStream::connect(&self.config.socket_path)
-            .await
-            .map_err(|e| {
-                if proves_no_listener(&e) {
-                    LspError::NotConnected
-                } else {
-                    LspError::Io(e)
-                }
-            })?;
-
-        let (reader, mut writer) = stream.into_split();
-        let mut reader = BufReader::new(reader);
+        let binds = methods::binds_to_instance(method);
+        let idle = binds.then(idle_connection).flatten();
+        let mut connection = match idle {
+            Some(connection) => connection,
+            None => self.connect().await?,
+        };
+        let Connection { reader, writer } = &mut connection;
 
         let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
         let mut request = Request::new(id, method, params);
-        let binds = methods::binds_to_instance(method);
         if binds {
             request.instance = bound_instance();
         }
@@ -540,8 +569,26 @@ impl DaemonClient {
         let response: Response = serde_json::from_str(&line)?;
         if binds {
             bind(method, response.instance.as_deref())?;
+            keep_open(connection);
         }
         Ok(response)
+    }
+
+    async fn connect(&self) -> Result<Connection, LspError> {
+        let stream = UnixStream::connect(&self.config.socket_path)
+            .await
+            .map_err(|e| {
+                if proves_no_listener(&e) {
+                    LspError::NotConnected
+                } else {
+                    LspError::Io(e)
+                }
+            })?;
+        let (reader, writer) = stream.into_split();
+        Ok(Connection {
+            reader: BufReader::new(reader),
+            writer,
+        })
     }
 
     fn inject_project(&self, params: &mut serde_json::Value) {
@@ -837,6 +884,7 @@ mod tests {
                 bind_lock_path: runtime.join("daemon.bind.lock"),
                 idle_timeout: Duration::from_secs(60),
                 max_concurrent: 1,
+                max_servers: 1,
             },
             lsp_config: Default::default(),
             project_root: project.to_path_buf(),
@@ -872,66 +920,82 @@ mod tests {
         assert!(!client.can_start_daemon());
     }
 
-    /// A stand-in daemon on `socket` answering every request as the instance
-    /// `serving` names at the time, its ping as this build's; `None` stops it
-    /// listening. Records each project request's bound instance.
+    /// A stand-in daemon on `socket` answering every request of a connection
+    /// as the instance `serving` names at the time, its ping as this build's;
+    /// `None` stops it listening. Records each project request's connection,
+    /// counted from the first accepted, and bound instance.
     fn stand_in(
         socket: PathBuf,
-        serving: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
-        bound: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        serving: std::sync::Arc<Mutex<Option<&'static str>>>,
+        asked: std::sync::Arc<Mutex<Vec<(usize, Option<String>)>>>,
     ) -> tokio::task::JoinHandle<()> {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         tokio::spawn(async move {
-            loop {
-                let (stream, _) = listener.accept().await.unwrap();
-                let (reader, mut writer) = stream.into_split();
-                let mut line = String::new();
-                BufReader::new(reader).read_line(&mut line).await.unwrap();
-                let request: Request = serde_json::from_str(&line).unwrap();
-                let result = match request.method.as_str() {
-                    methods::PING => serde_json::json!({
-                        "pong": true,
-                        "version": env!("CARGO_PKG_VERSION"),
-                        "build": crate::daemon::protocol::BUILD_ID,
-                    }),
-                    _ => {
-                        bound.lock().unwrap().push(request.instance.clone());
-                        serde_json::json!([])
-                    }
+            let mut connections = tokio::task::JoinSet::new();
+            for connection in 0.. {
+                let stream = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap().0,
+                    Some(stopped) = connections.join_next() => match stopped.unwrap() {
+                        true => break,
+                        false => continue,
+                    },
                 };
-                let instance = *serving.lock().unwrap();
-                let mut response = Response::success(request.id, result);
-                response.instance = instance.map(str::to_string);
-                let json = serde_json::to_string(&response).unwrap();
-                writer
-                    .write_all(format!("{json}\n").as_bytes())
-                    .await
-                    .unwrap();
-                if instance.is_none() {
-                    drop(listener);
-                    std::fs::remove_file(&socket).unwrap();
-                    return;
-                }
+                let (serving, asked) = (serving.clone(), asked.clone());
+                connections.spawn(async move {
+                    let (reader, mut writer) = stream.into_split();
+                    let mut lines = BufReader::new(reader).lines();
+                    while let Some(line) = lines.next_line().await.unwrap() {
+                        let request: Request = serde_json::from_str(&line).unwrap();
+                        let result = match request.method.as_str() {
+                            methods::PING => serde_json::json!({
+                                "pong": true,
+                                "version": env!("CARGO_PKG_VERSION"),
+                                "build": crate::daemon::protocol::BUILD_ID,
+                            }),
+                            _ => {
+                                let bound = request.instance.clone();
+                                asked.lock().unwrap().push((connection, bound));
+                                serde_json::json!([])
+                            }
+                        };
+                        let instance = *serving.lock().unwrap();
+                        let mut response = Response::success(request.id, result);
+                        response.instance = instance.map(str::to_string);
+                        let json = serde_json::to_string(&response).unwrap();
+                        writer
+                            .write_all(format!("{json}\n").as_bytes())
+                            .await
+                            .unwrap();
+                        if instance.is_none() {
+                            return true;
+                        }
+                    }
+                    false
+                });
             }
+            drop(listener);
+            std::fs::remove_file(&socket).unwrap();
         })
     }
 
     /// One command's requests are answered by the daemon that answered its
     /// first: the next carries that instance, and an answer from another is
     /// refused, as is going on where none listens any more — without starting
-    /// one, which could only be another. Separate commands bind separately.
+    /// one, which could only be another. They share a connection, by which the
+    /// daemon knows the command still runs. Separate commands bind separately,
+    /// each over its own.
     #[tokio::test]
     async fn a_command_is_answered_by_the_daemon_that_answered_it_first() {
-        use std::sync::{Arc, Mutex};
+        use std::sync::Arc;
 
         let runtime = tempfile::tempdir().unwrap();
         let client = client(runtime.path(), Path::new("/work/tree"));
         let serving = Arc::new(Mutex::new(Some("first")));
-        let bound = Arc::new(Mutex::new(Vec::new()));
+        let asked = Arc::new(Mutex::new(Vec::new()));
         let daemon = stand_in(
             client.config.socket_path.clone(),
             Arc::clone(&serving),
-            Arc::clone(&bound),
+            Arc::clone(&asked),
         );
         let ask = || client.workspace_symbols("needle", "rust");
 
@@ -947,15 +1011,19 @@ mod tests {
             "{:?}",
             across.1
         );
-        assert_eq!(
-            *bound.lock().unwrap(),
-            [None, Some("first".to_string())],
-            "the second request named the instance the first was answered by"
-        );
+        let [(first, None), (second, Some(bound))] = &asked.lock().unwrap().split_off(0)[..] else {
+            panic!("the second request alone names the instance the first was answered by");
+        };
+        assert_eq!(bound, "first");
+        assert_eq!(first, second, "one command, one connection");
 
         for _ in 0..2 {
             assert!(one_command(ask()).await.is_ok(), "a new command binds anew");
         }
+        let [(first, None), (second, None)] = &asked.lock().unwrap().split_off(0)[..] else {
+            panic!("a new command names no instance");
+        };
+        assert_ne!(first, second, "a command's connection closes with it");
 
         let gone = one_command(async {
             let first = ask().await;

@@ -7,8 +7,7 @@ use async_trait::async_trait;
 use super::LspService;
 use super::cache::{SymbolCache, WorkspaceSymbolCache};
 use crate::error::LspError;
-use crate::infra::lsp::watch::FileWatch;
-use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, ProjectScope};
+use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, PoolOwner, ProjectScope};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
     CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, IndexingDegradation,
@@ -30,13 +29,9 @@ impl DefaultLspService {
     pub fn new(
         root: &Path,
         config: Arc<crate::config::LspRuntimeConfig>,
-        file_watch: FileWatch,
+        owner: PoolOwner,
     ) -> Self {
-        Self::init_with_manager(Arc::new(LspManager::new(
-            root.to_path_buf(),
-            config,
-            file_watch,
-        )))
+        Self::init_with_manager(Arc::new(LspManager::new(root.to_path_buf(), config, owner)))
     }
 
     fn init_with_manager(manager: Arc<LspManager>) -> Self {

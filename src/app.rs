@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use crate::cli::{OutputContext, OutputOptions};
 use crate::config::LspRuntimeConfig;
-use crate::infra::lsp::watch::FileWatch;
+use crate::infra::lsp::PoolOwner;
 use crate::models::config::SymoraConfig;
 use crate::services::config::{ConfigService, DefaultConfigService};
 #[cfg(unix)]
@@ -75,7 +75,7 @@ impl App {
             Arc::new(DefaultLspService::new(
                 &root,
                 Arc::new(LspRuntimeConfig::from(&config)),
-                FileWatch::Off,
+                PoolOwner::OneCommand,
             )) as Arc<dyn LspService + Send + Sync>
         };
         #[cfg(unix)]
