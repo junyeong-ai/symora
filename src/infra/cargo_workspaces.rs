@@ -113,27 +113,7 @@ impl CargoWorkspaces {
     /// The workspaces that can use what `file` declares: its own, and each with
     /// a package that depends on its package, directly or through others.
     pub fn using(&self, file: &Path) -> Vec<&CargoWorkspace> {
-        let Some((_, own)) = self.package_of(file) else {
-            return Vec::new();
-        };
-        let mut dependents: HashMap<&Path, Vec<&Path>> = HashMap::new();
-        for package in self.0.iter().flat_map(|workspace| &workspace.packages) {
-            for dependency in &package.depends_on {
-                dependents
-                    .entry(dependency)
-                    .or_default()
-                    .push(&package.directory);
-            }
-        }
-        let mut using = HashSet::from([own.directory.as_path()]);
-        let mut pending = vec![own.directory.as_path()];
-        while let Some(package) = pending.pop() {
-            for dependent in dependents.get(package).into_iter().flatten() {
-                if using.insert(dependent) {
-                    pending.push(dependent);
-                }
-            }
-        }
+        let using = self.packages_using([file]);
         self.0
             .iter()
             .filter(|workspace| {
@@ -143,6 +123,31 @@ impl CargoWorkspaces {
                     .any(|package| using.contains(package.directory.as_path()))
             })
             .collect()
+    }
+
+    /// The directories of the packages that can use what any of `files`
+    /// declares: the package it belongs to, and each that depends on that.
+    pub fn packages_using<'a>(&self, files: impl IntoIterator<Item = &'a Path>) -> HashSet<&Path> {
+        let mut dependents: HashMap<&Path, Vec<&Path>> = HashMap::new();
+        for package in self.0.iter().flat_map(|workspace| &workspace.packages) {
+            for dependency in &package.depends_on {
+                dependents
+                    .entry(dependency)
+                    .or_default()
+                    .push(&package.directory);
+            }
+        }
+        let own = files.into_iter().filter_map(|file| self.package_of(file));
+        let mut using: HashSet<&Path> = own.map(|(_, own)| own.directory.as_path()).collect();
+        let mut pending: Vec<&Path> = using.iter().copied().collect();
+        while let Some(package) = pending.pop() {
+            for dependent in dependents.get(package).into_iter().flatten() {
+                if using.insert(dependent) {
+                    pending.push(dependent);
+                }
+            }
+        }
+        using
     }
 
     fn package_of(&self, file: &Path) -> Option<(&CargoWorkspace, &CargoPackage)> {

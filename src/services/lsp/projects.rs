@@ -42,7 +42,7 @@ pub(super) const IMPLEMENTATIONS: &str = "textDocument/implementation";
 const DEFINITION: &str = "textDocument/definition";
 
 /// How many imports, or files, are asked about at once.
-const CONCURRENT_QUESTIONS: usize = 32;
+pub(super) const CONCURRENT_QUESTIONS: usize = 32;
 
 /// How many places that name it are asked about in one file.
 const ASKED_PER_FILE: usize = 5;
@@ -207,7 +207,7 @@ fn not_given(files: Vec<PathBuf>) -> Vec<LeftOut> {
 
 /// Those of `files` whose text `matches`. The size cap is left to the
 /// [`Loader`]: a file over it is a gap in the answer only where it matches.
-async fn files_whose_text(
+pub(super) async fn files_whose_text(
     files: &[PathBuf],
     matches: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
@@ -394,15 +394,26 @@ fn is_built(file: &Path, filter: &FileFilter) -> bool {
     is_declaration || filter.is_ignored(file)
 }
 
-/// The first definition the server names at a 1-indexed line and
-/// Unicode-scalar column of `file`; `None` too where it fails to say, which
-/// leaves the file out by name and the answer standing.
+/// The first of [`definitions`].
 async fn definition(
     client: &LspClient,
     file: &Path,
     content: &str,
-    (line, column): (u32, u32),
+    at: (u32, u32),
 ) -> Result<Option<Location>, LspError> {
+    let named = definitions(client, file, content, at).await?;
+    Ok(named.into_iter().next())
+}
+
+/// The definitions the server names at a 1-indexed line and Unicode-scalar
+/// column of `file`; none too where it fails to say, which leaves the place out
+/// and the answer standing.
+pub(super) async fn definitions(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    (line, column): (u32, u32),
+) -> Result<Vec<Location>, LspError> {
     let encoding = client.position_encoding().await;
     let params = serde_json::json!({
         "textDocument": { "uri": path_to_uri(file) },
@@ -415,14 +426,13 @@ async fn definition(
                 "No definition at {}:{line}: {message} ({code})",
                 file.display()
             );
-            return Ok(None);
+            return Ok(Vec::new());
         }
         Err(error) => return Err(error),
     };
     let mut converter = PositionConverter::new(encoding);
-    Ok(named
-        .first()
-        .map(|location| convert_location(location, &mut converter)))
+    let located = |location| convert_location(location, &mut converter);
+    Ok(named.iter().map(located).collect())
 }
 
 struct Loader<'a> {

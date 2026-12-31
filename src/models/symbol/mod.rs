@@ -6,10 +6,12 @@
 mod kind;
 mod language;
 mod location;
+mod nesting;
 
 pub use kind::SymbolKind;
 pub use language::Language;
 pub use location::Location;
+pub use nesting::{enclosing_callable, span, symbols_over};
 
 use serde::{Deserialize, Serialize};
 

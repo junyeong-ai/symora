@@ -11,6 +11,7 @@
 //!
 //! A list the user configures, or a `rust-project.json`, is left as it is.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,14 +148,49 @@ impl LspClient {
             .collect())
     }
 
+    /// Whether the server, asked about a file several crates hold, answers for
+    /// one of them.
+    pub async fn answers_for_one_crate(&self) -> bool {
+        self.server_name().await.as_deref() == Some(RUST_ANALYZER)
+    }
+
+    /// Whether more than one workspace may build the package of `file`: known
+    /// of those symora links, and assumed of projects the user names.
+    pub async fn may_be_in_several_workspaces(&self, file: &Path) -> Result<bool, LspError> {
+        let mut links = self.linked_projects.links.lock().await;
+        Ok(match self.read_links(&mut links).await? {
+            Some(links) => links.workspaces.using(file).len() > 1,
+            None => true,
+        })
+    }
+
+    /// The directories whose source can use what any of `files` declares: the
+    /// whole tree where its packages are not known.
+    pub async fn packages_using(&self, files: &HashSet<PathBuf>) -> Result<Vec<PathBuf>, LspError> {
+        let mut links = self.linked_projects.links.lock().await;
+        let links = self.read_links(&mut links).await?;
+        let packages: Vec<PathBuf> = links
+            .iter()
+            .flat_map(|links| {
+                links
+                    .workspaces
+                    .packages_using(files.iter().map(PathBuf::as_path))
+            })
+            .map(Path::to_path_buf)
+            .collect();
+        Ok(match packages.is_empty() {
+            true => vec![self.root.clone()],
+            false => packages,
+        })
+    }
+
     /// The tree's workspaces and what is linked of them, read again after a
     /// change to a manifest; `None` where nothing is to be linked.
     async fn read_links<'a>(
         &self,
         links: &'a mut Option<Links>,
     ) -> Result<Option<&'a mut Links>, LspError> {
-        let is_rust_analyzer = self.server_name().await.as_deref() == Some(RUST_ANALYZER);
-        if !is_rust_analyzer || !self.chooses_projects() {
+        if !self.answers_for_one_crate().await || !self.chooses_projects() {
             return Ok(None);
         }
         let changes = self.linked_projects.changes.load(Ordering::Acquire);
@@ -164,7 +200,8 @@ impl LspClient {
         if !is_current {
             let found = found_from(&self.root);
             let mut all = manifests(&self.root);
-            let workspaces = match all.iter().all(|manifest| found.contains(manifest)) {
+            let is_one = found.len() < 2 && all.iter().all(|manifest| found.contains(manifest));
+            let workspaces = match is_one {
                 true => CargoWorkspaces::default(),
                 false => {
                     all.extend(found.iter().cloned());

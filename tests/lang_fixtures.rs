@@ -1528,6 +1528,76 @@ fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
     assert_eq!(refs["items"][0]["file"], "tools/gen/src/lib.rs", "{refs}");
 }
 
+/// rust-analyzer reads a file as one module of each crate that holds it, and
+/// answers at a declaration for one of them: a helper the integration tests
+/// share, and a member of the root's workspace that another one builds.
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn rust_analyzer_answers_for_every_crate_that_holds_a_file() {
+    if !rust_analyzer_on_path() {
+        return;
+    }
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+    };
+    let outside = "[dependencies]\nshape = { path = \"../shape\" }\n[workspace]\n";
+    let test = "mod common;\nuse common::check;\n#[test]\nfn holds() {\n    check();\n}\n";
+    let repo = repository(&[
+        (".gitignore", "target\n"),
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"shape\"]\nexclude = [\"tool\", \"facade\"]\nresolver = \"2\"\n",
+        ),
+        ("shape/Cargo.toml", &package("shape", "")),
+        (
+            "shape/src/lib.rs",
+            "pub trait Shape {\n    fn area(&self) {}\n}\npub fn draw() {}\n",
+        ),
+        ("shape/tests/common/mod.rs", "pub fn check() {}\n"),
+        ("shape/tests/one.rs", test),
+        ("shape/tests/two.rs", test),
+        ("tool/Cargo.toml", &package("tool", outside)),
+        (
+            "tool/src/main.rs",
+            "struct Square;\nimpl shape::Shape for Square {}\nfn main() {\n    shape::draw();\n}\n",
+        ),
+        ("facade/Cargo.toml", &package("facade", outside)),
+        ("facade/src/lib.rs", "pub use shape::draw;\n"),
+    ]);
+    let session = Session::new(
+        "rust_analyzer_answers_for_every_crate_that_holds_a_file",
+        repo.path(),
+    );
+    let named = |args: &[&str], list: &str| {
+        let page = session.settled(
+            args,
+            |page| page.get("indexing").is_none(),
+            "rust-analyzer loads the crates",
+        );
+        files(&page, list)
+    };
+    let tests = ["shape/tests/one.rs", "shape/tests/two.rs"];
+    assert_eq!(
+        named(&["refs", "shape/tests/common/mod.rs:1"], "items"),
+        tests
+    );
+    assert_eq!(
+        named(&["callers", "shape/tests/common/mod.rs:1"], "items"),
+        tests
+    );
+    assert_eq!(
+        named(&["implementations", "shape/src/lib.rs:1"], "items"),
+        ["tool/src/main.rs"]
+    );
+    assert_eq!(
+        named(
+            &["rename", "shape/src/lib.rs:4:8", "paint", "--dry-run"],
+            "changes"
+        ),
+        ["facade/src/lib.rs", "shape/src/lib.rs", "tool/src/main.rs"]
+    );
+}
+
 /// rust-analyzer confirms its workspace, so the zero it gives an
 /// implementation used only through its trait carries no marker: the answer
 /// names the trait's declaration, and a delete asked to verify there are no

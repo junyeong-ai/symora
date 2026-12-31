@@ -10,6 +10,7 @@ use crate::models::lsp::{Definition, Indexed, path_to_uri};
 use crate::models::symbol::Location;
 
 use super::converters::*;
+use super::crates::elsewhere;
 use super::helpers::*;
 use super::position::PositionConverter;
 use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses};
@@ -65,8 +66,11 @@ pub(super) async fn find_references(
                     return Ok(indexing.finish(Vec::new()));
                 }
 
-                let locations: Vec<LspLocation> = serde_json::from_value(result)
+                let mut locations: Vec<LspLocation> = serde_json::from_value(result)
                     .map_err(|e| LspError::Protocol(e.to_string()))?;
+                for other in elsewhere(&client, &file, &content, (line, column)).await? {
+                    add_locations(&mut locations, other.uses);
+                }
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
@@ -271,7 +275,17 @@ pub(super) async fn find_implementations(
                         )
                     })?;
 
-                let locs = parse_location_response(result)?;
+                let mut locs = parse_location_response(result)?;
+                for other in elsewhere(&client, &file, &content, (line, column)).await? {
+                    let params = TextDocumentPositionParams {
+                        text_document: TextDocumentIdentifier::new(path_to_uri(&other.file)),
+                        position: other.position,
+                    };
+                    let answer = client
+                        .request(IMPLEMENTATIONS, Some(serde_json::to_value(params)?))
+                        .await?;
+                    add_locations(&mut locs, parse_location_response(answer)?);
+                }
                 // Post-flight null-gap: an empty implementation result from a
                 // server that doesn't advertise the provider is unsupported, not
                 // "no implementations".
@@ -297,4 +311,15 @@ pub(super) async fn find_implementations(
             }
         })
         .await
+}
+
+/// Add to `locations` those of `more` it does not hold.
+fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocation>) {
+    for location in more {
+        let is_known =
+            |known: &LspLocation| (&known.uri, &known.range) == (&location.uri, &location.range);
+        if !locations.iter().any(is_known) {
+            locations.push(location);
+        }
+    }
 }

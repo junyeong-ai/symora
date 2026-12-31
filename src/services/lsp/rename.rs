@@ -1,11 +1,17 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
-use crate::infra::lsp::LspFeature;
-use crate::models::lsp::{Indexed, PrepareRenameResult, RenameResult, path_to_uri};
+use crate::infra::lsp::protocol::{Position, PositionEncoding};
+use crate::infra::lsp::{LspClient, LspFeature};
+use crate::models::lsp::{
+    FileChangeWithEdits, Indexed, PrepareRenameResult, RenameResult, path_to_uri, uri_to_path,
+};
+use crate::models::symbol::Location;
 
 use super::converters::*;
+use super::crates::{Elsewhere, elsewhere};
 use super::helpers::*;
 use super::position::encoded_offset_to_byte;
 use super::projects::{UsesOf, give_uses};
@@ -120,10 +126,7 @@ pub(super) async fn rename(
     let expected_hash =
         crate::infra::hash_content(&read_file_validated(&file, max_file_size).await?);
 
-    let Indexed {
-        data: (result, encoding, snapshots),
-        indexing,
-    } = service
+    service
         .execute_with_retry(&file, |client| {
             let uri = uri.clone();
             let new_name = new_name.clone();
@@ -141,36 +144,115 @@ pub(super) async fn rename(
                     .degradation();
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
-                let params = serde_json::json!({
-                    "textDocument": { "uri": uri },
-                    "position": position,
-                    "newName": new_name
-                });
-                let result: serde_json::Value = client
-                    .request("textDocument/rename", Some(params))
+                let result = request_rename(&client, &file, position, &new_name)
                     .await
                     .map_err(|err| {
                         unsupported_if_unimplemented(err, &manager, &file, LspFeature::Rename)
                     })?;
                 let snapshots = client.validate_workspace_edit(&result).await?;
                 verify_workspace_edit_target(&file, expected_hash, &snapshots)?;
-                Ok(indexing.finish((result, client.position_encoding().await, snapshots)))
+                if result.is_null() {
+                    return Ok(indexing.finish(None));
+                }
+                let encoding = client.position_encoding().await;
+                let mut changes = changes_of(&result, encoding, &snapshots)?;
+                for other in elsewhere(&client, &file, &content, (line, column)).await? {
+                    // An alias is renamed where it is written alone.
+                    if !renames(&changes, &other.declared) {
+                        break;
+                    }
+                    let more = rename_elsewhere(&client, &other, &new_name).await?;
+                    add_changes(&mut changes, more);
+                }
+                Ok(indexing.finish(Some(RenameResult { changes })))
             }
         })
-        .await?;
+        .await
+}
 
-    if result.is_null() {
-        return Ok(Indexed::new(None, indexing));
-    }
+async fn request_rename(
+    client: &LspClient,
+    file: &Path,
+    position: Position,
+    new_name: &str,
+) -> Result<serde_json::Value, LspError> {
+    let params = serde_json::json!({
+        "textDocument": { "uri": path_to_uri(file) },
+        "position": position,
+        "newName": new_name
+    });
+    client.request("textDocument/rename", Some(params)).await
+}
 
-    if let Some(kind) = find_resource_operation(&result) {
+fn changes_of(
+    result: &serde_json::Value,
+    encoding: PositionEncoding,
+    snapshots: &HashMap<PathBuf, String>,
+) -> Result<Vec<FileChangeWithEdits>, LspError> {
+    if let Some(kind) = find_resource_operation(result) {
         return Err(LspError::UnsupportedEdit(format!(
             "Rename requires a file {kind} operation, which symora does not \
              apply. Perform the file operation manually, then rename the \
              remaining references.",
         )));
     }
+    parse_workspace_edit_snapshot(result, encoding, snapshots)
+}
 
-    let changes = parse_workspace_edit_snapshot(&result, encoding, &snapshots)?;
-    Ok(Indexed::new(Some(RenameResult { changes }), indexing))
+/// The edits that rename a symbol in the crates `other` stands for. Asked at
+/// an import, rust-analyzer gives it an alias there and leaves the declaration,
+/// so the uses are asked about in turn until an answer renames that. Where they
+/// are imports alone, each takes the new name as it is.
+async fn rename_elsewhere(
+    client: &LspClient,
+    other: &Elsewhere,
+    new_name: &str,
+) -> Result<Vec<FileChangeWithEdits>, LspError> {
+    let encoding = client.position_encoding().await;
+    let uses = other.uses.iter();
+    let places = uses.map(|found| (uri_to_path(&found.uri), found.range.start));
+    for (file, position) in places {
+        let result = match request_rename(client, &file, position, new_name).await {
+            Err(LspError::ServerError { .. }) => continue,
+            answer => answer?,
+        };
+        let snapshots = client.validate_workspace_edit(&result).await?;
+        let changes = changes_of(&result, encoding, &snapshots)?;
+        if renames(&changes, &other.declared) {
+            return Ok(changes);
+        }
+    }
+    let mut edits: HashMap<&str, Vec<serde_json::Value>> = HashMap::new();
+    for found in &other.uses {
+        let edit = serde_json::json!({ "range": found.range, "newText": new_name });
+        edits.entry(&found.uri).or_default().push(edit);
+    }
+    let result = serde_json::json!({ "changes": edits });
+    let snapshots = client.validate_workspace_edit(&result).await?;
+    changes_of(&result, encoding, &snapshots)
+}
+
+/// Whether `changes` rename what `declared` declares.
+fn renames(changes: &[FileChangeWithEdits], declared: &Location) -> bool {
+    let mut declaring = changes.iter().filter(|change| change.file == declared.file);
+    declaring.any(|change| {
+        let mut starts = change.edits.iter().map(|edit| &edit.range.start);
+        starts
+            .any(|start| (start.line + 1, start.character + 1) == (declared.line, declared.column))
+    })
+}
+
+/// Add to `changes` the edits of `more` it does not hold.
+fn add_changes(changes: &mut Vec<FileChangeWithEdits>, more: Vec<FileChangeWithEdits>) {
+    for change in more {
+        let Some(known) = changes.iter_mut().find(|known| known.file == change.file) else {
+            changes.push(change);
+            continue;
+        };
+        for edit in change.edits {
+            if !known.edits.iter().any(|known| known.range == edit.range) {
+                known.edits.push(edit);
+            }
+        }
+    }
 }

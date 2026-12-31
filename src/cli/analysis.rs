@@ -21,13 +21,12 @@ use crate::cli::left_out::left_out_hints;
 use crate::cli::response::disclosure::OutsideCallables;
 use crate::cli::utils::{
     AnchorResolution, RefsClassification, SymbolResolution, Unresolved, ambiguity_hint,
-    column_addressed_symbol, enclosing_callable, find_named_at_position, holder_of,
-    line_addressed_symbol,
+    column_addressed_symbol, find_named_at_position, holder_of, line_addressed_symbol,
 };
 use crate::error::LspError;
 use crate::infra::ast::called_names;
 use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions, IndexingDegradation};
-use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
+use crate::models::symbol::{Language, Location, Symbol, SymbolKind, enclosing_callable};
 use crate::services::lsp::LspService;
 use crate::services::test_scope::TestScope;
 

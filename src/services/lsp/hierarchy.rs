@@ -1,14 +1,18 @@
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
 use crate::infra::lsp::LspFeature;
 use crate::infra::lsp::protocol::{
-    CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem,
+    CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
 };
 use crate::models::lsp::{CallHierarchyItem, Indexed, path_to_uri};
+use crate::models::symbol::{Language, Symbol, enclosing_callable};
+use crate::services::symbols::SymbolExtractor;
 
 use super::converters::*;
+use super::crates::elsewhere;
 use super::helpers::*;
 use super::position::PositionConverter;
 use super::projects::{UsesOf, give_uses};
@@ -112,28 +116,30 @@ async fn call_hierarchy(
                             unsupported_if_unimplemented(err, &manager, &file, feature)
                         })?;
 
-                    Ok(indexing.finish(
-                        calls
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| {
-                                let location = uri_range_to_location(
-                                    &c.from.uri,
-                                    &c.from.selection_range,
-                                    &mut conv,
-                                );
-                                CallHierarchyItem {
-                                    name: c.from.name,
-                                    kind: convert_symbol_kind(c.from.kind, &location.file),
-                                    location,
-                                    call_site: c
-                                        .from_ranges
-                                        .first()
-                                        .map(|r| uri_range_to_location(&c.from.uri, r, &mut conv)),
-                                }
-                            })
-                            .collect(),
-                    ))
+                    let mut callers: Vec<CallHierarchyItem> = calls
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| {
+                            let location = uri_range_to_location(
+                                &c.from.uri,
+                                &c.from.selection_range,
+                                &mut conv,
+                            );
+                            CallHierarchyItem {
+                                name: c.from.name,
+                                kind: convert_symbol_kind(c.from.kind, &location.file),
+                                location,
+                                call_site: c
+                                    .from_ranges
+                                    .first()
+                                    .map(|r| uri_range_to_location(&c.from.uri, r, &mut conv)),
+                            }
+                        })
+                        .collect();
+                    for other in elsewhere(&client, &file, &content, (line, column)).await? {
+                        add_callers(&mut callers, &other.uses, &mut conv);
+                    }
+                    Ok(indexing.finish(callers))
                 } else {
                     let calls: Option<Vec<CallHierarchyOutgoingCall>> = client
                         .request("callHierarchy/outgoingCalls", Some(follow_params))
@@ -168,4 +174,39 @@ async fn call_hierarchy(
             }
         })
         .await
+}
+
+/// Add to `callers` the functions `uses` lie in. The hierarchy answers for the
+/// crate a declaration is read in wherever it is asked, and counts any use in a
+/// function as a call from it, so the callers in another crate are read off the
+/// uses there.
+fn add_callers(
+    callers: &mut Vec<CallHierarchyItem>,
+    uses: &[LspLocation],
+    conv: &mut PositionConverter,
+) {
+    let mut declared: HashMap<PathBuf, Vec<Symbol>> = HashMap::new();
+    for found in uses {
+        let call = convert_location(found, conv);
+        let symbols = declared.entry(call.file.clone()).or_insert_with(|| {
+            let content = std::fs::read_to_string(&call.file).unwrap_or_default();
+            SymbolExtractor::shared().extract(&call.file, &content, Language::Rust)
+        });
+        let Some(caller) = enclosing_callable(symbols, call.line, Some(call.column)) else {
+            continue;
+        };
+        let at = &caller.location;
+        let is_known = callers.iter().any(|known| {
+            let known = &known.location;
+            (&known.file, known.line, known.column) == (&at.file, at.line, at.column)
+        });
+        if !is_known {
+            callers.push(CallHierarchyItem {
+                name: caller.name.clone(),
+                kind: caller.kind,
+                location: at.clone(),
+                call_site: Some(call),
+            });
+        }
+    }
 }
