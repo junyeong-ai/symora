@@ -205,9 +205,9 @@ pub(super) async fn files_whose_text(
 /// An import of a workspace package that does not lead to its source.
 struct DetachedImport {
     import: PackageImport,
-    /// Whether it leads to a declaration the package was built to, and not to
-    /// nothing, as before an install.
-    is_built: bool,
+    /// Whether it leads anywhere, to a declaration the package was built to or
+    /// to another copy of the package, and not to nothing, as before an install.
+    is_resolved: bool,
 }
 
 /// The imports of the package `file` belongs to that do not lead to its
@@ -237,20 +237,21 @@ async fn detached_imports(
         }))
         .await?;
         for (imports, led) in asked.iter().zip(led) {
-            let is_built = match &led {
-                Some(to) if !package.holds(&to.file) => continue,
-                Some(to) if !is_built(&to.file, &filter) => {
+            if let Some(to) = &led {
+                let is_own = package.holds(&to.file);
+                if is_own && !is_built(&to.file, &filter) {
                     client.note_leads_to_source(&imports[0]).await;
                     continue;
                 }
-                led => led.is_some(),
-            };
-            detached.extend(
-                imports
-                    .iter()
-                    .cloned()
-                    .map(|import| DetachedImport { import, is_built }),
-            );
+                if !is_own && package.copy_holding(&to.file).is_none() {
+                    continue;
+                }
+            }
+            let is_resolved = led.is_some();
+            detached.extend(imports.iter().cloned().map(|import| DetachedImport {
+                import,
+                is_resolved,
+            }));
         }
     }
     Ok((!detached.is_empty()).then_some((package, detached)))
@@ -273,6 +274,7 @@ async fn uses_through(
     let importing: Vec<(PathBuf, Vec<DetachedImport>)> = importing.into_iter().collect();
     let filter = FileFilter::new(client.root());
     let mut unresolved = Vec::new();
+    let mut copied: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     let mut built: Vec<(Location, Vec<PathBuf>)> = Vec::new();
     for asked in importing.chunks(CONCURRENT_QUESTIONS) {
         let leads = try_join_all(
@@ -283,6 +285,7 @@ async fn uses_through(
             match lead {
                 Lead::Elsewhere => {}
                 Lead::Nowhere => unresolved.push(file.clone()),
+                Lead::Copy(directory) => copied.entry(directory).or_default().push(file.clone()),
                 // Counted with what the answer is about, or another symbol.
                 Lead::Package(to) if to.file == declaring || !is_built(&to.file, &filter) => {}
                 Lead::Package(to) => match built.iter_mut().find(|(known, _)| *known == to) {
@@ -299,6 +302,13 @@ async fn uses_through(
             cause: LeftOutCause::Built { declaration },
         })
         .collect();
+    left_out.extend(copied.into_iter().map(|(directory, files)| LeftOut {
+        files,
+        cause: LeftOutCause::Copied {
+            package: package.name.clone(),
+            directory,
+        },
+    }));
     if !unresolved.is_empty() {
         left_out.push(LeftOut {
             files: unresolved,
@@ -316,6 +326,8 @@ enum Lead {
     Elsewhere,
     /// Something of an import that leads to nothing.
     Nowhere,
+    /// Something of another copy of the package, which lies there.
+    Copy(PathBuf),
     /// Something of the package.
     Package(Location),
 }
@@ -333,7 +345,7 @@ async fn lead_of(
     if !names.may_be_in(&content) {
         return Ok(Lead::Elsewhere);
     }
-    let has_unresolved = imports.iter().any(|import| !import.is_built);
+    let has_unresolved = imports.iter().any(|import| !import.is_resolved);
     let defaults = imports
         .iter()
         .filter(|_| names.is_nameless)
@@ -345,14 +357,18 @@ async fn lead_of(
             None => {}
             Some(to) if to.file == file => {
                 let is_import = imports.iter().any(|import| {
-                    !import.is_built && import.import.import.lines.contains(&to.line)
+                    !import.is_resolved && import.import.import.lines.contains(&to.line)
                 });
                 if is_import {
                     return Ok(Lead::Nowhere);
                 }
             }
             Some(to) if package.holds(&to.file) => return Ok(Lead::Package(to)),
-            Some(_) => {}
+            Some(to) => {
+                if let Some(directory) = package.copy_holding(&to.file) {
+                    return Ok(Lead::Copy(directory));
+                }
+            }
         }
     }
     Ok(Lead::Elsewhere)

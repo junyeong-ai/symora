@@ -22,6 +22,7 @@ const MANIFEST: &str = "package.json";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspacePackage {
     pub name: String,
+    version: Option<String>,
     pub directory: PathBuf,
 }
 
@@ -85,11 +86,8 @@ impl<'a> Packages<'a> {
         if let Some(known) = self.known.get(directory) {
             return known.clone();
         }
-        let found = match name_in(&directory.join(MANIFEST)) {
-            Some(name) => Some(WorkspacePackage {
-                name,
-                directory: directory.to_path_buf(),
-            }),
+        let found = match package_in(directory) {
+            Some(package) => Some(package),
             None if directory == self.root => None,
             None => directory.parent().and_then(|above| self.around(above)),
         };
@@ -98,10 +96,15 @@ impl<'a> Packages<'a> {
     }
 }
 
-fn name_in(manifest: &Path) -> Option<String> {
-    let manifest = std::fs::read_to_string(manifest).ok()?;
+fn package_in(directory: &Path) -> Option<WorkspacePackage> {
+    let manifest = std::fs::read_to_string(directory.join(MANIFEST)).ok()?;
     let manifest: serde_json::Value = serde_json::from_str(&manifest).ok()?;
-    Some(manifest.get("name")?.as_str()?.to_string())
+    let field = |name: &str| Some(manifest.get(name)?.as_str()?.to_string());
+    Some(WorkspacePackage {
+        name: field("name")?,
+        version: field("version"),
+        directory: directory.to_path_buf(),
+    })
 }
 
 impl WorkspacePackage {
@@ -111,6 +114,22 @@ impl WorkspacePackage {
             && (file.parent())
                 .and_then(|directory| Packages::of(&self.directory).around(directory))
                 .is_some_and(|package| package.directory == self.directory)
+    }
+
+    /// Where another copy of this package lies, for a `file` of it: that of
+    /// another checkout, which a `node_modules` shared with it or found above
+    /// this tree links to, or an installed one. An installed release of another
+    /// version is none, since what imports that uses the release.
+    pub fn copy_holding(&self, file: &Path) -> Option<PathBuf> {
+        let holder = Packages::of(Path::new("/")).around(file.parent()?)?;
+        let is_installed = holder
+            .directory
+            .components()
+            .any(|component| component.as_os_str() == "node_modules");
+        let is_copy = holder.name == self.name
+            && holder.directory != self.directory
+            && (!is_installed || holder.version == self.version);
+        is_copy.then_some(holder.directory)
     }
 }
 

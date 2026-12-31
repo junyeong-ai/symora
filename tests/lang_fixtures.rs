@@ -1232,8 +1232,9 @@ fn tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted() {
 
 /// A package is imported by a name that leads to its source only once it is
 /// installed, and then only through a declaration map. Short of that the files
-/// that use a symbol are named, and with them where a built package has their
-/// uses counted.
+/// that use a symbol are named, and with them the copy of the package they
+/// use, or where a built one has their uses counted. A release of another
+/// version is no copy: what imports it uses that.
 #[cfg(unix)]
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
@@ -1246,7 +1247,8 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
         (".gitignore", "node_modules\ndist\n"),
         (
             "core/package.json",
-            "{\"name\": \"@acme/core\", \"type\": \"module\", \"exports\": \"./dist/index.js\"}\n",
+            "{\"name\": \"@acme/core\", \"version\": \"1.0.0\", \"type\": \"module\", \
+             \"exports\": \"./dist/index.js\"}\n",
         ),
         ("core/tsconfig.json", config),
         (
@@ -1292,18 +1294,42 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
     let inner = session.ask(&["refs", "core/src/index.ts:2"]);
     assert_eq!(inner["indexing"], "unconfirmed", "{inner}");
 
+    let declared = "export declare function area(): void;\n";
+    let manifest = |version: &str| {
+        format!(
+            "{{\"name\": \"@acme/core\", \"version\": \"{version}\", \"type\": \"module\", \
+             \"exports\": \"./dist/index.js\"}}\n"
+        )
+    };
+    let another = repository(&[
+        ("core/package.json", &manifest("1.0.0")),
+        ("core/dist/index.d.ts", declared),
+    ]);
+    let installed = repo.path().join("node_modules/@acme/core");
+    std::fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(another.path().join("core"), &installed).unwrap();
+    let copied = session.settled(
+        &["refs", "core/src/index.ts:1"],
+        |page| hints_of(page).contains("another copy"),
+        "an install that links another checkout is followed",
+    );
+    assert_eq!(copied["indexing"], "partial", "{copied}");
+    assert!(hints_of(&copied).contains("app/src/a.ts"), "{copied}");
+
+    std::fs::remove_file(&installed).unwrap();
+    std::fs::create_dir_all(installed.join("dist")).unwrap();
+    std::fs::write(installed.join("package.json"), manifest("0.9.0")).unwrap();
+    std::fs::write(installed.join("dist/index.d.ts"), declared).unwrap();
+    session.settled(
+        &["refs", "core/src/index.ts:1"],
+        |page| page["indexing"] == "unconfirmed",
+        "a release of another version is no copy",
+    );
+
+    std::fs::remove_dir_all(&installed).unwrap();
     std::fs::create_dir_all(repo.path().join("core/dist")).unwrap();
-    std::fs::write(
-        repo.path().join("core/dist/index.d.ts"),
-        "export declare function area(): void;\n",
-    )
-    .unwrap();
-    std::fs::create_dir_all(repo.path().join("node_modules/@acme")).unwrap();
-    std::os::unix::fs::symlink(
-        repo.path().join("core"),
-        repo.path().join("node_modules/@acme/core"),
-    )
-    .unwrap();
+    std::fs::write(repo.path().join("core/dist/index.d.ts"), declared).unwrap();
+    std::os::unix::fs::symlink(repo.path().join("core"), &installed).unwrap();
     let built = session.settled(
         &["refs", "core/src/index.ts:1"],
         |page| hints_of(page).contains("symora refs -- 'core/dist/index.d.ts:1:25'"),
