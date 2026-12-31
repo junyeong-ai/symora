@@ -4,9 +4,6 @@
 !.claude/skills/**
 !.claude/rules/
 !.claude/rules/**
-.serena/
-.specify/
-specs/
 
 # Symora data (user-specific)
 .symora/
@@ -33,12 +30,6 @@ logs/
 .env
 .env.local
 .env.*.local
-
-# Models cache (large files)
-/models/
-.fastembed_cache/
-*.onnx
-*.safetensors
 
 # Test artifacts
 *.profraw
