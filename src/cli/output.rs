@@ -5,7 +5,7 @@ use clap::ValueEnum;
 use serde::Serialize;
 
 use super::errors::OutputError;
-use super::response::NARROW_THE_QUERY;
+use super::response::Cutting;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 #[clap(rename_all = "lowercase")]
@@ -168,14 +168,18 @@ impl OutputContext {
     }
 
     pub fn print_success<T: Serialize>(&self, data: T) {
-        self.print_response(data, &[], NARROW_THE_QUERY, None, &Self::json);
+        self.print_cut(data, &Cutting::default());
     }
 
     /// `print_success` for a response that carries source bodies at
     /// `body_paths`, and items whose own lists `relist` says how to list
     /// whole where the size target cuts them.
     pub fn print_source<T: Serialize>(&self, data: T, body_paths: &[String], relist: Option<&str>) {
-        self.print_response(data, body_paths, NARROW_THE_QUERY, relist, &Self::json);
+        let cutting = Cutting {
+            relist,
+            ..Cutting::default()
+        };
+        self.print_response(data, body_paths, &cutting, &Self::json);
     }
 
     /// `print_source` for a symbol list whose reader asked for the source
@@ -191,22 +195,24 @@ impl OutputContext {
             None => &|_, response| super::source_text::render(response),
             Some(_) => &Self::json,
         };
-        self.print_response(data, body_paths, NARROW_THE_QUERY, relist, render);
+        let cutting = Cutting {
+            relist,
+            ..Cutting::default()
+        };
+        self.print_response(data, body_paths, &cutting, render);
     }
 
-    /// `print_success` for a response its reader narrows by other means than
-    /// its query, which `narrowing` names for the size-limit hint: a
-    /// `diff-impact` narrows to fewer files with `--path`.
-    pub fn print_narrowable<T: Serialize>(&self, data: T, narrowing: &str, relist: Option<&str>) {
-        self.print_response(data, &[], narrowing, relist, &Self::json);
+    /// `print_success` for a response the size target cuts by a policy of its
+    /// own.
+    pub fn print_cut<T: Serialize>(&self, data: T, cutting: &Cutting) {
+        self.print_response(data, &[], cutting, &Self::json);
     }
 
     fn print_response<T: Serialize>(
         &self,
         data: T,
         body_paths: &[String],
-        narrowing: &str,
-        relist: Option<&str>,
+        cutting: &Cutting,
         render: Render,
     ) {
         if self.options.quiet {
@@ -244,8 +250,7 @@ impl OutputContext {
             if crate::cli::response::fit_to_char_budget(
                 &mut response,
                 self.max_response_chars,
-                narrowing,
-                relist,
+                cutting,
                 &measure,
             ) {
                 tracing::debug!("response fitted to output.max_response_chars");

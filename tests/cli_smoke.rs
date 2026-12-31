@@ -1847,7 +1847,7 @@ fn a_deletion_takes_none_of_the_caps_room() {
     assert_eq!(capped["changes"]["count"], 2, "{capped}");
     assert_eq!(capped["incomplete"].as_bool(), Some(true), "{capped}");
     assert_eq!(
-        capped["unmeasured_files"],
+        capped["unmeasured_files"]["items"],
         serde_json::json!(["a.py", "b.py"]),
         "a.py, whose rows the cap refused some of, and b.py, which it never read: {capped}"
     );
@@ -1865,7 +1865,7 @@ fn a_deletion_takes_none_of_the_caps_room() {
     );
     assert_eq!(full["incomplete"].as_bool(), Some(true), "{full}");
     assert_eq!(
-        full["unmeasured_files"],
+        full["unmeasured_files"]["items"],
         serde_json::json!(["b.py"]),
         "the file the cap stopped before is named, not dropped: {full}"
     );
@@ -1923,7 +1923,7 @@ fn a_cap_reached_in_code_leaves_every_changed_file_disclosed() {
         "{page}"
     );
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["README.md", "a.py", "c.py"]),
         "{page}"
     );
@@ -1975,7 +1975,7 @@ fn documentation_and_configuration_are_listed_unmeasured_rather_than_by_key() {
         "{page}"
     );
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["README.md", "a.toml"]),
         "{page}"
     );
@@ -2413,13 +2413,13 @@ fn a_row_a_query_failed_for_names_the_failure() {
 }
 
 /// The rows are the shared list, so a response past `output.max_response_chars`
-/// is cut to fit like any other: a row's callers, the detail one `callers`
-/// query lists again, before the rows, which take their counts with them. The
-/// size hint names that query at a row's position, which, run, lists every
-/// caller.
+/// is cut to fit like any other: the names of the files it did not measure
+/// first, then a row's callers, the detail one `callers` query lists again,
+/// before the rows, which take their counts with them. The size hint names
+/// that query at a row's position, which, run, lists every caller.
 #[cfg(unix)]
 #[test]
-fn a_response_past_its_size_target_cuts_callers_before_rows() {
+fn a_response_past_its_size_target_cuts_unmeasured_files_then_callers_before_rows() {
     let changed = |value: u32| {
         (0..6)
             .map(|n| format!("def changed_{n}():\n    return {value}\n\n\n"))
@@ -2439,10 +2439,16 @@ fn a_response_past_its_size_target_cuts_callers_before_rows() {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    let Some(dir) = reference_served_repo(&[
-        ("a.py", &changed(1), &changed(2)),
-        ("b.py", &imports, &imports),
-    ]) else {
+    let (before, after) = (changed(1), changed(2));
+    let documents: Vec<String> = (0..40).map(|n| format!("document_{n}.md")).collect();
+    let mut files: Vec<(&str, &str, &str)> =
+        vec![("a.py", &before, &after), ("b.py", &imports, &imports)];
+    files.extend(
+        documents
+            .iter()
+            .map(|name| (name.as_str(), "old\n", "new\n")),
+    );
+    let Some(dir) = reference_served_repo(&files) else {
         return;
     };
     let repo = dir.path();
@@ -2476,6 +2482,12 @@ fn a_response_past_its_size_target_cuts_callers_before_rows() {
             .all(|row| row["callers"]["showing"] == 6),
         "{whole}"
     );
+    assert_eq!(whole["unmeasured_files"]["showing"], 40, "{whole}");
+
+    let (page, _) = analyse(whole_chars, &["--callers"]);
+    assert_eq!(page["unmeasured_files"]["count"], 40, "{page}");
+    assert_eq!(page["unmeasured_files"]["truncated"], true, "{page}");
+    assert_eq!(page["changes"]["items"], whole["changes"]["items"]);
 
     let ceiling = (whole_chars + rows_chars) / 2;
     let (page, chars) = analyse(ceiling, &["--callers"]);
@@ -3620,7 +3632,7 @@ fn two_files_whose_names_render_alike_are_each_unmeasured() {
     let page = json_ok(repo, &["--deterministic", "diff-impact"]);
     assert_eq!(page["changed_files_count"], 2, "{page}");
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["caf\u{FFFD}.py", "caf\u{FFFD}.py"]),
         "{page}"
     );
@@ -3710,7 +3722,7 @@ fn every_unmeasured_file_has_a_hint_naming_its_cause() {
             .iter()
             .filter_map(|row| row["file"].as_str())
             .collect();
-        let unmeasured: Vec<&str> = page["unmeasured_files"]
+        let unmeasured: Vec<&str> = page["unmeasured_files"]["items"]
             .as_array()
             .map(|files| files.iter().filter_map(|file| file.as_str()).collect())
             .unwrap_or_default();
@@ -3807,7 +3819,7 @@ fn removed_lines_no_grammar_reads_are_unmeasured() {
         .collect();
     assert_eq!(names, ["a", "c"], "{page}");
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["lib.ex", "notes.txt", "now.py"]),
         "{page}"
     );
@@ -4732,7 +4744,7 @@ fn a_base_that_is_not_text_leaves_its_file_unmeasured() {
         "{page}"
     );
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["m.py"]),
         "{page}"
     );
@@ -4774,7 +4786,7 @@ fn a_symbolic_link_is_counted_but_not_read_through() {
         "{page}"
     );
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["blob.py", "alias.py", "current.py"]),
         "a link or binary is listed once, a regular file measured is not: {page}"
     );
@@ -4859,7 +4871,7 @@ fn a_conflicted_file_is_disclosed_by_a_staged_diff() {
 
     let page = json_ok(repo, &["--deterministic", "diff-impact", "--staged"]);
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["m.py"]),
         "{page}"
     );
@@ -4893,7 +4905,7 @@ fn a_file_git_reports_as_binary_is_counted_and_disclosed() {
     assert_eq!(page["changed_files_count"], 2, "{page}");
     assert_eq!(page["changes"]["items"][0]["name"], "a", "{page}");
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["gen.py"]),
         "{page}"
     );
@@ -4983,7 +4995,7 @@ fn staged_lines_under_unstaged_edits_are_unmeasured_and_say_why() {
 
     let page = json_ok(repo, &["--deterministic", "diff-impact", "--staged"]);
     assert_eq!(
-        page["unmeasured_files"],
+        page["unmeasured_files"]["items"],
         serde_json::json!(["pkg/m.py"]),
         "{page}"
     );
@@ -5197,7 +5209,7 @@ fn a_path_confines_the_diff_and_counts_the_files_it_leaves_out() {
     );
     assert_eq!(documented["changed_files_count"], 2, "{documented}");
     assert_eq!(
-        documented["unmeasured_files"],
+        documented["unmeasured_files"]["items"],
         serde_json::json!(["README.md"]),
         "{documented}"
     );
