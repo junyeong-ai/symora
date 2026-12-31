@@ -848,79 +848,65 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
             section,
             refs_command,
             exports,
-            ..
-        } if section.count > 0 => {
+            uncounted,
+        } => {
             let count = section.count;
-            let message = match section.indexing {
-                None => format!(
+            let message = match (count, section.indexing) {
+                (0, None) if uncounted.is_empty() => return Ok(()),
+                (0, None) => format!(
+                    "Delete of '{symbol_name}' refused: the reference count of 0 leaves uses \
+                     out, which does not verify the no-references precondition"
+                ),
+                (0, Some(degradation)) => format!(
+                    "Delete of '{symbol_name}' refused: the reference count of 0 is a \
+                     lower bound under degraded indexing (indexing: {}), which does \
+                     not verify the no-references precondition",
+                    degradation.as_str(),
+                ),
+                (_, None) => format!(
                     "Delete of '{symbol_name}' refused: {count} dangling references \
                      outside the deleted span violate the no-references precondition"
                 ),
-                Some(degradation) => format!(
+                (_, Some(degradation)) => format!(
                     "Delete of '{symbol_name}' refused: at least {count} dangling \
                      references outside the deleted span violate the no-references \
                      precondition (indexing: {} — the count is a lower bound)",
                     degradation.as_str(),
                 ),
             };
-            anyhow::bail!(refuse(
-                message,
-                format!(
-                    "List them: {refs_command}.{} Fix those call sites and retry, or \
-                     rerun without --expect-no-references.",
-                    match exports.as_slice() {
-                        [] => String::new(),
-                        exports => format!(
-                            " It leaves out the entries of `__all__`: {}.",
-                            name_some(exports)
-                        ),
-                    }
+            let mut hint: Vec<String> = Vec::new();
+            if count > 0 {
+                hint.push(format!("List them: {refs_command}"));
+                if !exports.is_empty() {
+                    let entries = name_some(exports);
+                    hint.push(format!("It leaves out the entries of `__all__`: {entries}"));
+                }
+            }
+            hint.extend(uncounted.iter().cloned());
+            hint.push(match (count, section.indexing) {
+                (0, Some(IndexingDegradation::TimedOut)) => format!(
+                    "The readiness wait exhausted its budget; retrying may help once the \
+                     language server confirms readiness. Otherwise check `{refs_command}` \
+                     yourself and rerun without --expect-no-references."
                 ),
-            ))
+                (0, Some(IndexingDegradation::Unconfirmed)) => format!(
+                    "The language server has not confirmed workspace readiness, and \
+                     retrying alone does not establish completeness. Check \
+                     `{refs_command}` yourself and rerun without --expect-no-references."
+                ),
+                (0, _) if uncounted.is_empty() => format!(
+                    "Check the occurrences of its name yourself ({}) and rerun without \
+                     --expect-no-references.",
+                    text_search(symbol_name)
+                ),
+                (0, _) => {
+                    "Check those yourself and rerun without --expect-no-references.".to_string()
+                }
+                _ => "Fix those call sites and retry, or rerun without --expect-no-references."
+                    .to_string(),
+            });
+            anyhow::bail!(refuse(message, hint.join(". ")))
         }
-        ReferenceCheck::Checked {
-            section,
-            refs_command,
-            uncounted,
-            ..
-        } => match section.indexing {
-            Some(degradation) => anyhow::bail!(refuse(
-                format!(
-                    "Delete of '{symbol_name}' refused: the reference count of 0 is a \
-                     lower bound under degraded indexing (indexing: {}), which does \
-                     not verify the no-references precondition",
-                    degradation.as_str(),
-                ),
-                match degradation {
-                    IndexingDegradation::TimedOut => format!(
-                        "The readiness wait exhausted its budget; retrying may help once the \
-                         language server confirms readiness. Otherwise check `{refs_command}` \
-                         yourself and rerun without --expect-no-references."
-                    ),
-                    IndexingDegradation::Partial => format!(
-                        "{}. Check those yourself and rerun without --expect-no-references.",
-                        uncounted.join(". ")
-                    ),
-                    IndexingDegradation::Unconfirmed => format!(
-                        "The language server has not confirmed workspace readiness, and \
-                         retrying alone does not establish completeness. Check \
-                         `{refs_command}` yourself and rerun without --expect-no-references."
-                    ),
-                },
-            )),
-            None if !uncounted.is_empty() => anyhow::bail!(refuse(
-                format!(
-                    "Delete of '{symbol_name}' refused: the reference count of 0 may leave \
-                     out uses made through a supertype, which does not verify the no-references \
-                     precondition"
-                ),
-                format!(
-                    "{}. Check those yourself and rerun without --expect-no-references.",
-                    uncounted.join(". ")
-                ),
-            )),
-            None => Ok(()),
-        },
     }
 }
 
@@ -1177,23 +1163,27 @@ mod tests {
         assert!(refused.hint.unwrap().contains(&through[0]));
     }
 
-    /// Dangling references refuse with the pre-cap total in the message
-    /// and the ready-to-run refs command in the hint.
+    /// Dangling references refuse with the pre-cap total in the message, and
+    /// in the hint the ready-to-run refs command with what its answer leaves
+    /// out, which is to be fixed too.
     #[test]
     fn no_references_guard_refuses_dangling_references() {
         use crate::cli::{ErrorCode, OutputError};
+        let left_out = "1 file(s) spell the name: src/bar.rs";
         let check = ReferenceCheck::Checked {
             section: Box::new(Section::with_total(Vec::new(), 2)),
             refs_command: "symora refs src/foo.rs:2:1".into(),
             exports: Vec::new(),
-            uncounted: Vec::new(),
+            uncounted: vec![left_out.to_string()],
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
         let out: OutputError = err.into();
         assert!(matches!(out.code, ErrorCode::PreconditionFailed));
         assert!(out.message.contains("2 dangling references"));
         assert!(out.message.contains("outside the deleted span"));
-        assert!(out.hint.unwrap().contains("symora refs src/foo.rs:2:1"));
+        let hint = out.hint.unwrap();
+        assert!(hint.contains("symora refs src/foo.rs:2:1"), "{hint}");
+        assert!(hint.contains(left_out), "{hint}");
     }
 
     /// An unsupported reference lookup fails closed, disclosing the
