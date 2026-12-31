@@ -825,7 +825,9 @@ fn a_variable_ty_answers_for_is_edited_as_its_whole_assignment() {
 }
 
 /// ty reads the whole workspace before it answers, so a rename it gives edits
-/// for applies without being accepted as unconfirmed.
+/// for applies without being accepted as unconfirmed. It leaves the entries of
+/// `__all__` as they were, in the module declaring the name and in one that
+/// exports it again, and the rename edits those too.
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_ty_rename_edits_every_file_that_uses_the_name() {
@@ -833,8 +835,14 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
         return;
     }
     let repo = repository(&[
-        ("target.py", "def target():\n    return 1\n"),
-        ("caller.py", "from target import target\nvalue = target()\n"),
+        (
+            "target.py",
+            "def target():\n    return 1\n\n\n__all__ = [\"target\"]\n",
+        ),
+        (
+            "caller.py",
+            "from target import target\n\n__all__ = (\"target\", \"value\")\nvalue = target()\n",
+        ),
     ]);
     let output = symora()
         .args(["rename", "target.py:1:5", "renamed_target"])
@@ -847,11 +855,51 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
     assert!(output.status.success(), "{applied}");
     assert!(applied.get("indexing").is_none(), "{applied}");
     let read = |name: &str| std::fs::read_to_string(repo.path().join(name)).unwrap();
-    assert_eq!(read("target.py"), "def renamed_target():\n    return 1\n");
+    assert_eq!(
+        read("target.py"),
+        "def renamed_target():\n    return 1\n\n\n__all__ = [\"renamed_target\"]\n"
+    );
     assert_eq!(
         read("caller.py"),
-        "from target import renamed_target\nvalue = renamed_target()\n"
+        "from target import renamed_target\n\n__all__ = (\"renamed_target\", \"value\")\n\
+         value = renamed_target()\n"
     );
+}
+
+/// An entry of `__all__` is left dangling by the delete of what it names,
+/// though ty counts it as no reference: the guard refuses over it and says
+/// where it is, and a delete without the guard lists it.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_delete_counts_the_python_export_it_leaves_dangling() {
+    if !ty_on_path() {
+        return;
+    }
+    let repo = repository(&[(
+        "core.py",
+        "def exported():\n    return 1\n\n\n__all__ = [\"exported\"]\n",
+    )]);
+    let delete = |guard: &[&str]| -> Value {
+        let output = symora()
+            .args(["edit", "delete", "core.py", "--symbol", "exported"])
+            .args(guard)
+            .current_dir(repo.path())
+            .env("SYMORA_NO_DAEMON", "1")
+            .output()
+            .unwrap();
+        common::parse_response(&output.stdout).unwrap()
+    };
+    let refused = delete(&["--expect-no-references"]);
+    assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+    let hint = refused["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("`__all__`: core.py:5:13"), "{hint}");
+
+    let deleted = delete(&[]);
+    let dangling = &deleted["dangling_references"];
+    assert_eq!(dangling["count"], 1, "{deleted}");
+    assert_eq!(dangling["items"][0]["line"], 1, "{deleted}");
+    let left = std::fs::read_to_string(repo.path().join("core.py")).unwrap();
+    assert_eq!(left, "__all__ = [\"exported\"]\n");
 }
 
 /// ty gives the construction of a class as a call of the class, which calls

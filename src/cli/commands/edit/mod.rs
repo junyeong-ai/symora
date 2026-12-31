@@ -8,6 +8,7 @@
 //! this boundary are 1-indexed *character* counts (the AST layer's byte
 //! columns are converted before they reach the core).
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -15,12 +16,13 @@ use clap::{Args, Subcommand};
 
 use crate::app::App;
 use crate::cli::python_members::qualifier;
-use crate::cli::response::disclosure::{Cap, with_cap};
+use crate::cli::response::disclosure::{Cap, name_some, with_cap};
 use crate::cli::response::{LineRange, Section};
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::{shell_arg, text_search};
+use crate::infra::ast::python_exports;
 use crate::models::lsp::IndexingDegradation;
-use crate::models::symbol::{Language, Symbol};
+use crate::models::symbol::{Language, Location, Symbol};
 use crate::utils::char_to_byte_index;
 
 mod pattern;
@@ -628,11 +630,14 @@ enum ReferenceCheck {
     /// The lookup ran; the section lists span-filtered dangling
     /// references and carries the `indexing` marker when the count is a
     /// lower bound, and `refs_command` lists the same references.
-    /// `uncounted` says what the section's count leaves out, as its hints
-    /// do, and is empty where nothing is known to be.
+    /// `exports` is where `__all__` entries name the declaration, which the
+    /// section holds and `refs_command` does not list. `uncounted` says what
+    /// the section's count leaves out, as its hints do, and is empty where
+    /// nothing is known to be.
     Checked {
         section: Box<Section<crate::cli::response::LocationOutput>>,
         refs_command: String,
+        exports: Vec<String>,
         uncounted: Vec<String>,
     },
     /// The lookup could not run; the status string is the
@@ -703,9 +708,11 @@ async fn check_dangling_references(
         true => 0,
         false => deleted.end - deleted.start + 1,
     };
+    let exports = exports_of(file, &symbol, &refs.data);
     let dangling: Vec<LocationOutput> = refs
         .data
         .iter()
+        .chain(&exports)
         .filter(|r| r.file != file || r.line < deleted.start || r.line > deleted.end)
         .map(|r| {
             let mut reference = LocationOutput::from_location(r, app.output.root());
@@ -770,8 +777,40 @@ async fn check_dangling_references(
     ReferenceCheck::Checked {
         section: Box::new(section),
         refs_command,
+        exports: exports
+            .iter()
+            .map(|entry| {
+                let file = app.output.relative_path(&entry.file);
+                format!("{file}:{}:{}", entry.line, entry.column)
+            })
+            .collect(),
         uncounted,
     }
+}
+
+/// The `__all__` entries that name `symbol`, declared in `file`: in its own
+/// module, and in each one of `refs` that imports it and exports it again.
+/// A file that cannot be read adds none, and the reference that named it is
+/// counted already.
+fn exports_of(file: &Path, symbol: &Symbol, refs: &[Location]) -> Vec<Location> {
+    if Language::from_path(file) != Language::Python {
+        return Vec::new();
+    }
+    let mut bound: BTreeMap<&Path, Vec<(u32, u32)>> = BTreeMap::new();
+    for (file, at) in std::iter::once((file, &symbol.location))
+        .chain(refs.iter().map(|at| (at.file.as_path(), at)))
+    {
+        bound.entry(file).or_default().push((at.line, at.column));
+    }
+    bound
+        .into_iter()
+        .filter_map(|(file, at)| Some((file, at, std::fs::read_to_string(file).ok()?)))
+        .flat_map(|(file, at, content)| {
+            python_exports(&content, at)
+                .into_iter()
+                .map(|entry| Location::point(file.to_path_buf(), entry.line, entry.column))
+        })
+        .collect()
 }
 
 /// The no-references precondition, fail-closed: the ONLY state that
@@ -821,6 +860,7 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
         ReferenceCheck::Checked {
             section,
             refs_command,
+            exports,
             ..
         } if section.count > 0 => {
             let count = section.count;
@@ -839,8 +879,15 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
             anyhow::bail!(refuse(
                 message,
                 format!(
-                    "List them: {refs_command}. Fix those call sites and retry, or \
-                     rerun without --expect-no-references."
+                    "List them: {refs_command}.{} Fix those call sites and retry, or \
+                     rerun without --expect-no-references.",
+                    match exports.as_slice() {
+                        [] => String::new(),
+                        exports => format!(
+                            " It leaves out the entries of `__all__`: {}.",
+                            name_some(exports)
+                        ),
+                    }
                 ),
             ))
         }
@@ -848,6 +895,7 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
             section,
             refs_command,
             uncounted,
+            ..
         } => match section.indexing {
             Some(degradation) => anyhow::bail!(refuse(
                 format!(
@@ -1115,6 +1163,7 @@ mod tests {
         let check = |uncounted| ReferenceCheck::Checked {
             section: Box::new(Section::new(vec![])),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            exports: Vec::new(),
             uncounted,
         };
         assert!(ensure_no_dangling_references("process", &check(Vec::new())).is_ok());
@@ -1138,6 +1187,7 @@ mod tests {
         let check = ReferenceCheck::Checked {
             section: Box::new(Section::with_total(Vec::new(), 2)),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            exports: Vec::new(),
             uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
@@ -1199,6 +1249,7 @@ mod tests {
                 Section::new(vec![]).with_indexing(Some(IndexingDegradation::TimedOut)),
             ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            exports: Vec::new(),
             uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
@@ -1213,6 +1264,7 @@ mod tests {
                 Section::new(vec![]).with_indexing(Some(IndexingDegradation::Unconfirmed)),
             ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            exports: Vec::new(),
             uncounted: Vec::new(),
         };
         let out: OutputError = ensure_no_dangling_references("process", &check)
@@ -1235,6 +1287,7 @@ mod tests {
                     .with_indexing(Some(IndexingDegradation::TimedOut)),
             ),
             refs_command: "symora refs src/foo.rs:2:1".into(),
+            exports: Vec::new(),
             uncounted: Vec::new(),
         };
         let err = ensure_no_dangling_references("process", &check).unwrap_err();
