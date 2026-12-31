@@ -169,7 +169,7 @@ fn response_size_ceiling_keeps_json_parseable() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     let json: serde_json::Value =
-        serde_json::from_str(stdout.trim()).expect("fitted stdout must stay valid JSON");
+        common::parse_response(&out.stdout).expect("fitted stdout must stay valid JSON");
     assert_eq!(json["truncated"], true);
     assert!(json["showing"].as_u64().unwrap() < json["count"].as_u64().unwrap());
     assert!(
@@ -196,7 +196,7 @@ fn response_size_ceiling_keeps_json_parseable() {
     let out = run_in(dir.path(), args);
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
-    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert!(json.get("truncated").is_none());
     assert_eq!(json["showing"], json["count"]);
     assert!(json["count"].as_u64().unwrap() >= 30);
@@ -5580,7 +5580,7 @@ fn a_usage_error_names_what_is_wrong_and_how_the_command_is_used() {
     let refused = |args: &[&str]| {
         let out = run(args);
         assert_eq!(out.status.code(), Some(2), "{args:?}");
-        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let json: serde_json::Value = common::parse_response(&out.stdout).unwrap();
         let field = |name: &str| json["error"][name].as_str().unwrap_or_default().to_string();
         (field("message"), field("hint"))
     };
@@ -5889,7 +5889,7 @@ fn a_command_stops_what_its_language_server_started() {
     };
     let output = through_daemon(&["rename", "main.go:1:1", "renamed", "--accept-unconfirmed"]);
     let status: serde_json::Value =
-        serde_json::from_slice(&through_daemon(&["daemon", "status"]).stdout).unwrap();
+        common::parse_response(&through_daemon(&["daemon", "status"]).stdout).unwrap();
     assert_eq!(status["running"], true, "{status}");
     let daemon: libc::pid_t = status["pid"].as_u64().unwrap().try_into().unwrap();
     // SAFETY: the pid is the daemon this test's command started.
@@ -6903,7 +6903,7 @@ fn generated_followups_preserve_shell_arguments_and_option_boundaries() {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+        common::parse_response(&output.stdout).unwrap()
     };
 
     let found = json_ok(

@@ -3,7 +3,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::common::no_global_config;
+use crate::common::{no_global_config, parse_response};
 
 /// A daemon only one test talks to. A copy of the binary is an installation
 /// of its own, so its daemon starts from this suite's isolated environment
@@ -71,7 +71,7 @@ impl IsolatedDaemon {
             .args(["daemon", "status", "--format", "compact"])
             .output()
             .unwrap();
-        let status: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let status: Value = parse_response(&output.stdout).unwrap();
         assert_eq!(status["running"], true, "{status}");
         let socket = Path::new(status["socket_path"].as_str().unwrap_or_default());
         assert!(socket.starts_with(self.home.path()), "{status}");
