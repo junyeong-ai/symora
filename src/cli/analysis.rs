@@ -17,7 +17,6 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::ParsedLocation;
-use crate::cli::left_out::left_out_hints;
 use crate::cli::response::disclosure::OutsideCallables;
 use crate::cli::utils::{
     AnchorResolution, RefsClassification, SymbolResolution, Unresolved, ambiguity_hint,
@@ -450,7 +449,7 @@ impl LocationAnalysis {
 
     /// [`Self::left_out`] as hints say it.
     pub fn left_out_hints(&self, root: &Path) -> Vec<String> {
-        left_out_hints(&self.left_out, root)
+        self.anchor.left_out_hints(&self.left_out, root)
     }
 
     /// Where the anchor runs although no reference names it: see
@@ -473,8 +472,14 @@ impl LocationAnalysis {
             || input.line != self.anchor.line
             || input.column != self.anchor.column;
         // The reference set is project-local, so only an input inside the
-        // project can be expected in it — an outside usage proves nothing.
+        // project can be expected in it: an outside usage proves nothing, nor
+        // does one in a file whose uses are left out of it.
+        let is_left_out = self
+            .left_out
+            .iter()
+            .any(|part| part.files.contains(&input.file));
         input.file.starts_with(root)
+            && !is_left_out
             && input.column_explicit
             && self.anchor.via_definition
             && elsewhere

@@ -19,11 +19,12 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt;
 
 use crate::cli::analysis::runs_through_its_type;
+use crate::cli::left_out::unmarked;
 use crate::cli::utils::holder_of;
 use crate::constants::defaults::{CALL_GRAPH_MAX_NEIGHBORS_PER_NODE, SERVER_QUERY_CONCURRENCY};
 use crate::error::LspError;
 use crate::infra::ast::supertypes::supertypes_of_type;
-use crate::models::lsp::{CallHierarchyItem, Indexed, IndexingDegradation};
+use crate::models::lsp::{CallHierarchyItem, Indexed, IndexingDegradation, LeftOut};
 use crate::models::symbol::{Language, SymbolKind};
 use crate::services::lsp::{LspService, helpers::ProjectSource};
 use crate::services::symbols::SymbolExtractor;
@@ -90,6 +91,8 @@ pub struct CallGraphWalk {
     /// Present when any hop ran under degraded workspace indexing — every
     /// count is then a lower bound.
     pub indexing: Option<IndexingDegradation>,
+    /// What the hops leave out that `indexing` does not say ([`unmarked`]).
+    pub left_out: Vec<LeftOut>,
     /// At least one hop's call-hierarchy request failed (LSP error/unavailable)
     /// and was treated as an empty neighbour set. The discovered graph — and any
     /// count derived from it — is therefore a lower bound.
@@ -245,6 +248,7 @@ pub async fn walk(
     // under degraded indexing the whole walk is a lower bound, and quiescence
     // landing mid-walk must not strip that.
     let mut indexing: Option<IndexingDegradation> = None;
+    let mut left_out = Vec::new();
 
     for depth in 1.. {
         // Deterministic frontier order so the predecessor first-writer-wins
@@ -269,6 +273,7 @@ pub async fn walk(
             let mut items = match neighbors {
                 Ok(indexed) => {
                     indexing = indexing.max(indexed.indexing);
+                    left_out.extend(unmarked(indexed.left_out));
                     indexed.data
                 }
                 // A failed hop is treated as empty so the walk can continue, but
@@ -326,6 +331,7 @@ pub async fn walk(
         max_depth_reached,
         truncated,
         indexing,
+        left_out,
         failed_hops,
         hops_timed_out,
     }

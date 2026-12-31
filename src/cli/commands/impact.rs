@@ -121,12 +121,17 @@ pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
             let uncounted = Supertypes::new(app.lsp.as_ref(), root)
                 .hints_of(&analysis, Given::ReferencesAndCallers)
                 .await;
-            let left_out = analysis.left_out_hints(root);
+            let mut left_out = analysis.left_out.clone();
+            left_out.extend(
+                blast_radius
+                    .iter()
+                    .flat_map(|radius| radius.left_out.clone()),
+            );
             let response = ImpactOutput {
                 hints: walk_timed_out
                     .into_iter()
                     .chain(member.iter().map(|q| q.hint.clone()))
-                    .chain(left_out)
+                    .chain(analysis.anchor().left_out_hints(&left_out, root))
                     .chain(analysis.member_reach_hint())
                     .chain(uncounted)
                     .chain(analysis.anchor().outside_project_hint(root, "references"))
@@ -248,6 +253,7 @@ mod tests {
             max_depth_reached,
             callers_truncated: false,
             indexing: None,
+            left_out: Vec::new(),
             failed_hops: false,
             hops_timed_out: false,
             incomplete: max_depth_reached,

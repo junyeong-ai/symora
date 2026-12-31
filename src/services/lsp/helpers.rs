@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::error::LspError;
 use crate::infra::file_filter::FileFilter;
@@ -8,7 +8,7 @@ use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding, error
 use crate::infra::lsp::{
     LspClient, LspFeature, LspManager, SupportLevel, get_alternative_suggestion, get_support_level,
 };
-use crate::models::lsp::uri_to_path;
+use crate::models::lsp::{LeftOut, LeftOutCause, uri_to_path};
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 
 use super::position::scalar_to_wire;
@@ -393,6 +393,30 @@ impl ProjectSource {
         self.tier(path) == SourceTier::Project
     }
 
+    /// Take out of `uses`, each at a `place`, those the project does not hold
+    /// as source, and name their files. The declaration `asked` about is no
+    /// use of itself.
+    pub(super) fn narrow<T>(
+        &self,
+        uses: &mut Vec<T>,
+        place: impl Fn(&T) -> &Location,
+        (file, line, column): (&Path, u32, u32),
+    ) -> Option<LeftOut> {
+        let mut files = BTreeSet::new();
+        uses.retain(|found| {
+            let at = place(found);
+            let is_source = self.holds(&at.file);
+            if !is_source && !at.covers(file, line, column) {
+                files.insert(at.file.clone());
+            }
+            is_source
+        });
+        (!files.is_empty()).then(|| LeftOut {
+            files: files.into_iter().collect(),
+            cause: LeftOutCause::NotSource,
+        })
+    }
+
     fn tier(&self, path: &Path) -> SourceTier {
         if !path.starts_with(&self.root) {
             SourceTier::External
@@ -402,17 +426,6 @@ impl ProjectSource {
             SourceTier::Project
         }
     }
-}
-
-pub(super) fn filter_locations_within_project(
-    locations: Vec<Location>,
-    project_root: &Path,
-) -> Vec<Location> {
-    let source = ProjectSource::of(project_root);
-    locations
-        .into_iter()
-        .filter(|location| source.holds(&location.file))
-        .collect()
 }
 
 /// The index of the definition candidate, among those at `uris`, that
@@ -608,13 +621,15 @@ mod tests {
     }
 
     /// A directory named as a build output is source where the project's own
-    /// rules leave it, and only there.
+    /// rules leave it, and only there. The files of the uses taken out are
+    /// named, and not that of the declaration asked about.
     #[test]
-    fn filter_locations_keeps_what_the_projects_ignore_rules_leave() {
+    fn uses_are_narrowed_to_what_the_projects_ignore_rules_leave() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let kept = || -> Vec<String> {
-            let locations = [
+        let outside = PathBuf::from("/elsewhere/lib.rs");
+        let narrowed = |asked: &Path| {
+            let mut uses: Vec<Location> = [
                 "src/targets.rs",
                 "packages/env/a.ts",
                 "out/a.js",
@@ -622,20 +637,31 @@ mod tests {
             ]
             .iter()
             .map(|file| root.join(file))
-            .chain([PathBuf::from("/elsewhere/lib.rs")])
+            .chain([outside.clone()])
             .map(|file| Location::point(file, 1, 1))
             .collect();
-            filter_locations_within_project(locations, root)
-                .iter()
-                .map(|kept| kept.file.strip_prefix(root).unwrap().display().to_string())
-                .collect()
+            let left_out = ProjectSource::of(root)
+                .narrow(&mut uses, |at| at, (asked, 1, 1))
+                .expect("some are taken out");
+            assert_eq!(left_out.cause, LeftOutCause::NotSource);
+            let kept: Vec<PathBuf> = uses.into_iter().map(|at| at.file).collect();
+            (kept, left_out.files)
         };
-        assert_eq!(kept(), ["src/targets.rs", ".config/a.ts"]);
+        let within =
+            |files: &[&str]| -> Vec<PathBuf> { files.iter().map(|file| root.join(file)).collect() };
+        let (kept, left_out) = narrowed(&outside);
+        assert_eq!(kept, within(&["src/targets.rs", ".config/a.ts"]));
+        assert_eq!(left_out, within(&["out/a.js", "packages/env/a.ts"]));
+
         std::fs::write(root.join(".gitignore"), "out/\n").unwrap();
+        let (kept, left_out) = narrowed(&root.join("src/targets.rs"));
         assert_eq!(
-            kept(),
-            ["src/targets.rs", "packages/env/a.ts", ".config/a.ts"]
+            kept,
+            within(&["src/targets.rs", "packages/env/a.ts", ".config/a.ts"])
         );
+        let mut named = vec![outside.clone(), root.join("out/a.js")];
+        named.sort();
+        assert_eq!(left_out, named);
     }
 
     /// Bytes that are not UTF-8 text are named as that, not reported as a

@@ -1113,6 +1113,63 @@ fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
     assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
 }
 
+/// tsc answers for each file its configuration includes, also where the
+/// project's ignore rules leave the file out. Every count leaves its uses out
+/// alike and names it, at each depth of a caller graph; a rename edits it.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted() {
+    if !tsc_on_path() {
+        return;
+    }
+    let repo = repository(&[
+        (".gitignore", "legacy\n"),
+        ("tsconfig.json", "{\"include\": [\"src\", \"legacy\"]}\n"),
+        ("src/total.ts", "export function total() {}\n"),
+        (
+            "src/mid.ts",
+            "import { total } from \"./total\";\nexport function mid() {\n  total();\n}\n",
+        ),
+        (
+            "legacy/direct.ts",
+            "import { total } from \"../src/total\";\nfunction direct() {\n  total();\n}\n",
+        ),
+        (
+            "legacy/deep.ts",
+            "import { mid } from \"../src/mid\";\nfunction deep() {\n  mid();\n}\n",
+        ),
+    ]);
+    let session = Session::new(
+        "tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted",
+        repo.path(),
+    );
+    let names = |page: &Value, file: &str| page["hints"].to_string().contains(file);
+
+    let refs = session.ask(&["refs", "src/total.ts:1"]);
+    assert_eq!(files(&refs, "items"), ["src/mid.ts"], "{refs}");
+    let callers = session.ask(&["callers", "src/total.ts:1"]);
+    assert_eq!(files(&callers, "items"), ["src/mid.ts"], "{callers}");
+    let impact = session.ask(&["impact", "src/total.ts:1", "--depth", "2"]);
+    assert_eq!(impact["blast_radius"]["transitive_callers"], 1, "{impact}");
+    assert!(names(&impact, "legacy/deep.ts"), "{impact}");
+    let listed = session.ask(&["symbols", "src/total.ts", "--refs"]);
+    for page in [&refs, &callers, &impact, &listed] {
+        assert!(names(page, "legacy/direct.ts"), "{page}");
+    }
+
+    let from_there = session.ask(&["refs", "legacy/direct.ts:3:3"]);
+    assert!(
+        from_there.get("incomplete").is_none() && names(&from_there, "legacy/direct.ts"),
+        "{from_there}"
+    );
+    let rename = session.ask(&["rename", "src/total.ts:1:17", "sum", "--dry-run"]);
+    assert_eq!(
+        files(&rename, "changes"),
+        ["legacy/direct.ts", "src/mid.ts", "src/total.ts"],
+        "{rename}"
+    );
+}
+
 /// A package is imported by a name that leads to its source only once it is
 /// installed, and then only through a declaration map. Short of that the files
 /// that use a symbol are named, and with them where a built package has their

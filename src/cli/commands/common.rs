@@ -6,7 +6,6 @@ use serde::Serialize;
 
 use crate::app::App;
 use crate::cli::analysis::{Anchor, anchor_at, anchor_on_line, resolve_anchor};
-use crate::cli::left_out::left_out_hints;
 use crate::cli::output::OutputContext;
 use crate::cli::response::Section;
 use crate::cli::response::disclosure::{Cap, with_cap};
@@ -458,7 +457,7 @@ where
             let mut hints: Vec<String> = member.iter().map(|q| q.hint.clone()).collect();
             match reach {
                 Reach::Inbound => {
-                    hints.extend(left_out_hints(&result.left_out, ctx.root()));
+                    hints.extend(anchor.left_out_hints(&result.left_out, ctx.root()));
                     hints.extend(anchor.inbound_hints(ctx.root(), subject));
                 }
                 Reach::Outbound => hints.extend(anchor.anchor_hints(ctx.root(), subject)),

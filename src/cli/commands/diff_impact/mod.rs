@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::app::App;
 use crate::cli::analysis::{Constructions, DerivedCallers, callers_from_references};
 use crate::cli::errors::OutputError;
+use crate::cli::left_out::{left_out_hints, unmarked};
 use crate::cli::python_members::{MemberGap, PythonMembers};
 use crate::cli::response::disclosure::{
     Cap, CoverageReason, DIFF_IN_PARTS, LowerBound, RowFailure, name_some, with_cap,
@@ -21,7 +22,7 @@ use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
 use crate::cli::{FileSymbols, SymbolBackend, declarations_of, declared_in, names_one};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
-use crate::models::lsp::FindSymbolsOptions;
+use crate::models::lsp::{FindSymbolsOptions, LeftOut};
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 use crate::services::symbols::{SymbolExtractor, TypeHeaders};
 
@@ -902,6 +903,7 @@ struct Measured {
     constructions: Option<Constructions>,
     /// What its count, or its callers, leave out.
     uncounted: Option<Uncounted>,
+    left_out: Vec<LeftOut>,
     /// What left the row without its count, where a hint names it.
     refs_failure: Option<RowFailure>,
     /// What left the row without its callers, apart from a count it lacks.
@@ -1016,6 +1018,10 @@ async fn analyze_hunks(
             ));
         }
     }
+    hints.extend(left_out_hints(
+        measured.iter().flat_map(|row| &row.left_out),
+        root,
+    ));
     let uncounted: Vec<Uncounted> = measured
         .iter_mut()
         .filter_map(|row| row.uncounted.take())
@@ -1303,6 +1309,10 @@ async fn analyze_symbol_impact(
         Ok(Some(analysis)) => supertypes.uncounted_of(analysis, Given::References).await,
         _ => None,
     };
+    let left_out = match &outcome {
+        Ok(Some(analysis)) => unmarked(analysis.left_out.clone()).collect(),
+        _ => Vec::new(),
+    };
     let (derive_from, callers_status) = match &outcome {
         _ if !callers => (None, None),
         _ if !symbol.kind.is_callable() => (None, Some(NOT_CALLABLE)),
@@ -1346,6 +1356,7 @@ async fn analyze_symbol_impact(
         derive_from,
         constructions,
         uncounted,
+        left_out,
         refs_failure,
         callers_failure: None,
     }

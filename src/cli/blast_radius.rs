@@ -7,6 +7,7 @@ use serde::Serialize;
 use crate::cli::call_graph::{self, Direction, NodeKey, WalkConfig};
 use crate::cli::response::share;
 use crate::error::LspError;
+use crate::models::lsp::LeftOut;
 use crate::models::symbol::SymbolKind;
 use crate::services::TestScope;
 use crate::services::lsp::LspService;
@@ -30,6 +31,10 @@ pub struct BlastRadius {
     /// workspace indexing — every count is then a lower bound.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub indexing: Option<crate::models::lsp::IndexingDegradation>,
+    /// What the counts leave out that `indexing` does not say, for the
+    /// response's hints ([`call_graph::CallGraphWalk::left_out`]).
+    #[serde(skip)]
+    pub left_out: Vec<LeftOut>,
     /// True when at least one hop's call-hierarchy request failed and was
     /// treated as an empty caller set.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -138,6 +143,7 @@ pub async fn compute(
     let total_test: usize = buckets.iter().map(|b| b.test).sum();
     let test_ratio = share(total_test, transitive_callers);
     let depth_reached = buckets.last().map(|b| b.depth).unwrap_or(0);
+    let incomplete = walk.is_lower_bound();
 
     Ok(BlastRadius {
         direct_callers,
@@ -146,9 +152,10 @@ pub async fn compute(
         max_depth_reached: walk.max_depth_reached,
         callers_truncated: walk.truncated,
         indexing: walk.indexing,
+        left_out: walk.left_out,
         failed_hops: walk.failed_hops,
         hops_timed_out: walk.hops_timed_out,
-        incomplete: walk.is_lower_bound(),
+        incomplete,
         dynamic_dispatch,
         callers_by_depth: buckets,
         test_caller_ratio: test_ratio,

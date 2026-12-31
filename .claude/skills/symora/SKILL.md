@@ -33,7 +33,7 @@ symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch r
 - `replace-body` and `insert-before`/`insert-after` write to the one declaration named or refuse, so apply them directly. Preview a `rename`, `delete` or `pattern` with `--dry-run`, check what it reaches, then apply it with `--expect-preview <preview_id>`.
 - `replace-body` takes the whole definition, decorators and doc comment included. Read it with `--body` first; a body marked `body_omitted` is not replacement text.
 - Between edits to one file, address by `--symbol`: line numbers move.
-- Where a rename's preview says `indexing: unconfirmed`, compare each file's `edit_count` with `refs`, which leaves out the declaration itself, before applying with `--accept-unconfirmed`.
+- Where a rename's preview says `indexing: unconfirmed`, compare each file's `edit_count` with `refs`, which leaves out the declaration itself and the files its `hints` name, before applying with `--accept-unconfirmed`.
 - Afterwards run `symora diagnostics <file>` and the project's own checks. A list with a `status` is unknown, not clean, and rust-analyzer's leaves out borrow-check and clippy errors.
 
 ## Read a count
