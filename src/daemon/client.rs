@@ -625,7 +625,6 @@ impl DaemonClient {
 
     rpc_position! {
         find_references => methods::FIND_REFERENCES,
-        uses_left_out => methods::USES_LEFT_OUT,
         goto_definition => methods::GOTO_DEFINITION,
         goto_type_definition => methods::GOTO_TYPE_DEFINITION,
         find_implementations => methods::FIND_IMPLEMENTATIONS,

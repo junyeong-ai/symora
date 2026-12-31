@@ -116,13 +116,6 @@ async fn dispatch_project(
             .await
         }
 
-        methods::USES_LEFT_OUT => {
-            handle_position(params, Arc::clone(&ctx), |ctx, f, l, c| async move {
-                to_json(ctx.lsp.uses_left_out(&f, l, c).await?)
-            })
-            .await
-        }
-
         methods::GOTO_DEFINITION => {
             handle_position(params, Arc::clone(&ctx), |ctx, f, l, c| async move {
                 to_json(wire::DefinitionResponse::from_definition(

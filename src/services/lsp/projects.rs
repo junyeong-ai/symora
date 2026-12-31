@@ -34,7 +34,6 @@ use crate::services::symbols::NameWords;
 use super::converters::convert_location;
 use super::helpers::{parse_location_response, read_file_validated, to_lsp_position};
 use super::position::PositionConverter;
-use super::service::DefaultLspService;
 
 pub(super) const REFERENCES: &str = "textDocument/references";
 pub(super) const IMPLEMENTATIONS: &str = "textDocument/implementation";
@@ -140,30 +139,6 @@ pub(super) async fn give_uses(
         waited: None,
         left_out,
     })
-}
-
-/// The files [`give_uses`] leaves out for the symbol at a position.
-pub(super) async fn uses_left_out(
-    service: &DefaultLspService,
-    file: &Path,
-    line: u32,
-    column: u32,
-) -> Result<Vec<LeftOut>, LspError> {
-    let max_file_size = service.max_file_size_bytes();
-    let file = file.to_path_buf();
-    service
-        .execute_with_retry(&file, |client| {
-            let file = file.clone();
-            async move {
-                let content = read_file_validated(&file, max_file_size).await?;
-                client.sync_document(&path_to_uri(&file), &content).await?;
-                let encoding = client.position_encoding().await;
-                let position = to_lsp_position(line, column, &content, encoding);
-                let of = UsesOf::references(&file, position);
-                Ok(give_uses(&client, max_file_size, of).await?.left_out)
-            }
-        })
-        .await
 }
 
 /// Have the server hold every file that may declare what a workspace-symbol

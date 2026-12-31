@@ -38,11 +38,10 @@ pub(super) async fn find_references(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded = give_uses(&client, max_file_size, UsesOf::references(&file, position))
-                    .await?
-                    .degradation();
+                let given =
+                    give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(loaded));
+                let indexing = client.indexing_query(waited.max(given.degradation()));
 
                 let params = serde_json::json!({
                     "textDocument": { "uri": uri },
@@ -63,7 +62,7 @@ pub(super) async fn find_references(
                     })?;
 
                 if result.is_null() {
-                    return Ok(indexing.finish(Vec::new()));
+                    return Ok(indexing.finish(Vec::new()).leaving_out(given.left_out));
                 }
 
                 let mut locations: Vec<LspLocation> = serde_json::from_value(result)
@@ -79,10 +78,8 @@ pub(super) async fn find_references(
                     .map(|l| convert_location(l, &mut conv))
                     .collect();
 
-                Ok(indexing.finish(filter_locations_within_project(
-                    all_locations,
-                    &project_root,
-                )))
+                let uses = filter_locations_within_project(all_locations, &project_root);
+                Ok(indexing.finish(uses).leaving_out(given.left_out))
             }
         })
         .await
@@ -254,9 +251,9 @@ pub(super) async fn find_implementations(
                     // name rather than the symbol's.
                     questions: &[REFERENCES, IMPLEMENTATIONS],
                 };
-                let loaded = give_uses(&client, max_file_size, of).await?.degradation();
+                let given = give_uses(&client, max_file_size, of).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(loaded));
+                let indexing = client.indexing_query(waited.max(given.degradation()));
 
                 let params = TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier::new(&uri),
@@ -303,11 +300,11 @@ pub(super) async fn find_implementations(
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
-                Ok(indexing.finish(
-                    locs.iter()
-                        .map(|l| convert_location(l, &mut conv))
-                        .collect(),
-                ))
+                let found: Vec<Location> = locs
+                    .iter()
+                    .map(|l| convert_location(l, &mut conv))
+                    .collect();
+                Ok(indexing.finish(found).leaving_out(given.left_out))
             }
         })
         .await

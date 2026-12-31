@@ -139,11 +139,10 @@ pub(super) async fn rename(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let loaded = give_uses(&client, max_file_size, UsesOf::references(&file, position))
-                    .await?
-                    .degradation();
+                let given =
+                    give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(loaded));
+                let indexing = client.indexing_query(waited.max(given.degradation()));
                 let result = request_rename(&client, &file, position, &new_name)
                     .await
                     .map_err(|err| {
@@ -164,7 +163,9 @@ pub(super) async fn rename(
                     let more = rename_elsewhere(&client, &other, &new_name).await?;
                     add_changes(&mut changes, more);
                 }
-                Ok(indexing.finish(Some(RenameResult { changes })))
+                Ok(indexing
+                    .finish(Some(RenameResult { changes }))
+                    .leaving_out(given.left_out))
             }
         })
         .await

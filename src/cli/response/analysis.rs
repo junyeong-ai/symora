@@ -395,6 +395,7 @@ mod tests {
             language: Language::Rust,
             references: Vec::new(),
             indexing: None,
+            left_out: Vec::new(),
             declaring_type: None,
             constructions: None,
         }

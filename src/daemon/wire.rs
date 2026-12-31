@@ -353,6 +353,8 @@ pub struct ReferencesResponse {
     pub references: Vec<Location>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<lsp::LeftOut>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -390,6 +392,8 @@ pub struct ImplementationsResponse {
     pub implementations: Vec<Location>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<lsp::LeftOut>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -398,6 +402,8 @@ pub struct TypeDefinitionsResponse {
     pub type_definitions: Vec<Location>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<lsp::LeftOut>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -406,6 +412,8 @@ pub struct CallsResponse {
     pub calls: Vec<CallItem>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<lsp::LeftOut>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -427,6 +435,8 @@ pub struct RenameResponse {
     pub changes: Option<Vec<FileChange>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub indexing: Option<lsp::IndexingDegradation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<lsp::LeftOut>,
 }
 
 // Response builder From impls for dispatch simplification
@@ -439,6 +449,7 @@ macro_rules! impl_vec_response {
                     count: result.data.len(),
                     $field: result.data.iter().map(<$wire>::from).collect(),
                     indexing: result.indexing,
+                    left_out: result.left_out,
                 }
             }
         }
@@ -558,9 +569,6 @@ mod tests {
     use crate::models::lsp::CallHierarchyItem as LspCallItem;
     use crate::models::symbol::{Location as SymLocation, Symbol as SymSymbol, SymbolKind};
 
-    /// The computation-time indexing marker must survive the daemon wire
-    /// (INV3: daemon and direct answers carry the same disclosure), and a
-    /// complete answer must omit the field rather than ship filler.
     /// `served_as` asks about a declaration where any definition the server
     /// names is that declaration, so the daemon must carry every one.
     #[test]
@@ -593,21 +601,34 @@ mod tests {
         assert_eq!(lines, [6, 8]);
     }
 
+    /// What qualifies an answer as it was computed must survive the daemon wire
+    /// (INV3: daemon and direct answers carry the same disclosure), and a
+    /// complete answer must omit it rather than ship filler.
     #[test]
-    fn indexing_marker_round_trips_and_omits_when_absent() {
-        let degraded = ReferencesResponse::from(lsp::Indexed::new(
-            vec![SymLocation::point(PathBuf::from("src/a.rs"), 3, 7)],
-            Some(lsp::IndexingDegradation::TimedOut),
-        ));
+    fn what_qualifies_an_answer_round_trips_and_is_omitted_when_absent() {
+        let left_out = vec![lsp::LeftOut {
+            files: vec![PathBuf::from("src/b.rs")],
+            cause: lsp::LeftOutCause::Unresolved {
+                package: "core".to_string(),
+            },
+        }];
+        let degraded = ReferencesResponse::from(
+            lsp::Indexed::new(
+                vec![SymLocation::point(PathBuf::from("src/a.rs"), 3, 7)],
+                Some(lsp::IndexingDegradation::TimedOut),
+            )
+            .leaving_out(left_out.clone()),
+        );
         let wire = serde_json::to_value(&degraded).unwrap();
         assert_eq!(wire["indexing"], "timed_out");
         let back: ReferencesResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(back.indexing, Some(lsp::IndexingDegradation::TimedOut));
+        assert_eq!(back.left_out, left_out);
         assert_eq!(back.count, 1);
 
         let complete = ReferencesResponse::from(lsp::Indexed::complete(Vec::<SymLocation>::new()));
         let wire = serde_json::to_value(&complete).unwrap();
-        assert!(wire.get("indexing").is_none());
+        assert!(wire.get("indexing").is_none() && wire.get("left_out").is_none());
         let back: ReferencesResponse = serde_json::from_value(wire).unwrap();
         assert_eq!(back.indexing, None);
     }
