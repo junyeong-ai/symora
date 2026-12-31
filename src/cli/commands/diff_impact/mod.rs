@@ -129,34 +129,32 @@ pub struct DiffImpactOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_files: Option<Section<String>>,
     pub changes: Section<ChangedSymbolImpact>,
+    /// The declarations the diff removed, in a list of their own: what is gone
+    /// has no reference to count and no caller to list. Omitted when the diff
+    /// removed none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deleted: Option<Section<DeletedSymbol>>,
 }
 
-/// Changed symbol impact data (pure fact). Added/Modified rows carry the
-/// symbol's current-tree identity and reference counts. Deleted rows carry the
-/// pre-image identity and OMIT references — a deleted symbol has no current
-/// references to count, and a literal `0` would read as a verified "no
-/// references". The omitted fields make that absence structural, never a
-/// synthesized zero. A deletion whose declarations were not identified has no
-/// `name` or `kind`; its position is the first line it removed.
+/// An added or modified symbol, with its identity and reference counts in the
+/// current tree.
 #[derive(Debug, Serialize)]
 pub struct ChangedSymbolImpact {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub kind: Option<String>,
+    pub name: String,
+    pub kind: String,
     #[serde(flatten)]
     pub location: LocationOutput,
     pub change_type: ChangeType,
-    /// Total reference count (Added/Modified only).
+    /// Total reference count.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refs: Option<usize>,
-    /// Test code references (Added/Modified only).
+    /// Test code references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_refs: Option<usize>,
-    /// Production code references (Added/Modified only).
+    /// Production code references.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prod_refs: Option<usize>,
-    /// Present only when an Added/Modified symbol's reference counts are not
+    /// Present only when the symbol's reference counts are not
     /// authoritative: "member_shadowed" or "member_unresolved" (its Python
     /// workspace member resolves elsewhere, or is not known to resolve here,
     /// so the counts are a lower bound no retry raises), "indexing_degraded"
@@ -176,11 +174,6 @@ pub struct ChangedSymbolImpact {
     /// `refs_status` gives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callers_status: Option<&'static str>,
-    /// Present only on Deleted rows: whether the deleted symbol was identified
-    /// from the pre-image. The disclosure that the row is a deletion fact, not
-    /// a live-symbol measurement.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub deletion: Option<DeletionResolution>,
     /// With `--callers`, the callables that hold the row's references, in the
     /// shared list shape: `count` is every one and `items` stops at
     /// `lsp.calls_limit`. Absent without `--callers` and where no list was
@@ -200,24 +193,34 @@ pub enum ChangeType {
     Added,
     /// Declared in both, wherever the diff moved it: its lines changed.
     Modified,
-    /// Declared in the base and not in the current revision.
-    Deleted,
 }
 
-/// How a Deleted row's symbol was resolved. Mirrors the `DispatchStatus` /
-/// `IndexingDegradation` disclosure idiom: a typed enum naming the state,
-/// omitted when not applicable. The two non-`Resolved` states are kept distinct
-/// because they license different claims: `NoSymbolInRange` was checked against
-/// the pre-image, so lines removed inside a surviving callable are reported as
-/// that callable's `Modified` instead; `PreimageUnavailable` could not be
-/// checked at all, so what was deleted is unknown and the row stays a disclosed
-/// deletion.
+/// A declaration the diff removed: declared in the base, as [`ChangeType`]
+/// reads both versions, and not in the current revision. Its position is in
+/// the base's version of its file, the only one it has.
+#[derive(Debug, Serialize)]
+pub struct DeletedSymbol {
+    /// Absent with `kind` where the removed lines were not read as a
+    /// declaration (`name_status` says why); the position is then the first
+    /// line removed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_status: Option<Unidentified>,
+    #[serde(flatten)]
+    pub location: LocationOutput,
+}
+
+/// Why removed lines name no declaration. The two are kept distinct because
+/// they license different claims: `NoSymbolInRange` was checked against the
+/// base, so lines removed inside a surviving callable are reported as that
+/// callable's `Modified` instead; `PreimageUnavailable` could not be checked
+/// at all, so what was deleted is unknown.
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum DeletionResolution {
-    /// The deleted symbol was identified from the pre-image (old git tree); its
-    /// references are not recomputed (it no longer exists).
-    Resolved,
+pub enum Unidentified {
     /// The built-in grammar read the pre-image and found no declaration in the
     /// removed lines. The grammars read functions, methods, types and the like,
     /// not every declaration form (a TypeScript `const` holding a value, a C
@@ -362,6 +365,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
 
     let HunkAnalysis {
         mut changes,
+        deleted,
         test_refs,
         unmeasured: unreadable,
         unfinished,
@@ -420,6 +424,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         callers_status_counts,
         test_files: counted.then(|| test_files(&test_refs, root)),
         changes: Section::new(changes).with_next_commands(rerun.into_iter().collect()),
+        deleted: (!deleted.is_empty()).then(|| Section::new(deleted)),
         unmeasured_files: (!unmeasured.is_empty()).then(|| {
             Section::new(
                 unmeasured
@@ -433,7 +438,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
     ctx.print_cut(
         output,
         &Cutting {
-            first: &["/unmeasured_files"],
+            first: &["/unmeasured_files", "/deleted"],
             narrowing: "narrow the diff with --path",
             relist: Some(RELIST_CALLERS),
         },
@@ -799,6 +804,7 @@ fn surplus(
 /// lines could not be assigned.
 struct HunkAnalysis {
     changes: Vec<ChangedSymbolImpact>,
+    deleted: Vec<DeletedSymbol>,
     /// The references test code makes to the counted symbols.
     test_refs: Vec<Location>,
     /// The files whose lines' declarations could not be read, each once,
@@ -812,30 +818,23 @@ struct HunkAnalysis {
     hints: Vec<String>,
 }
 
-/// A changed symbol's row, in the order it is reported: settled where the
-/// diff alone answers it (a deletion), or a symbol of the current tree whose
-/// references are still to be asked of the language server.
-enum Row {
-    Settled(ChangedSymbolImpact),
-    Live {
-        /// The file's declarations it was read from, in [`Plan::answers`].
-        answer: usize,
-        file: PathBuf,
-        symbol: Symbol,
-        change_type: ChangeType,
-    },
+/// A symbol of the current tree the diff changed, whose references are still
+/// to be asked of the language server.
+struct Row {
+    /// The file's declarations it was read from, in [`Plan::answers`].
+    answer: usize,
+    file: PathBuf,
+    symbol: Symbol,
+    change_type: ChangeType,
 }
 
-/// The rows a diff's hunks were assigned to, before any reference is asked.
+/// What a diff's hunks were assigned to, before any reference is asked.
 struct Plan {
     rows: Vec<Row>,
+    deleted: Vec<DeletedSymbol>,
     answers: Vec<FileSymbols>,
     unmeasured: Vec<(PathBuf, Unmeasured)>,
     max_symbols: usize,
-    /// The rows whose references are to be asked.
-    live: usize,
-    /// The rows the diff alone answers: deletions.
-    settled: usize,
     /// The file being planned, until the cap refuses one of its rows.
     planning: Option<PathBuf>,
     /// The files the cap left work undone in.
@@ -857,7 +856,7 @@ impl Plan {
     /// Whether the cap leaves no room for another symbol whose references
     /// are counted.
     fn full(&self) -> bool {
-        self.max_symbols > 0 && self.live >= self.max_symbols
+        self.max_symbols > 0 && self.rows.len() >= self.max_symbols
     }
 
     /// Records the file being planned as one the cap left unfinished.
@@ -875,22 +874,20 @@ impl Plan {
             self.refuse();
             return false;
         }
-        self.live += 1;
         self.rows.push(row);
         true
     }
 
-    /// Plans a row the diff alone answers, a deletion, which has no
-    /// references to ask and so takes none of the room `measure` counts.
-    /// The cap bounds these apart, so a diff that removes a whole module
-    /// lists its first deletions rather than every one of them.
-    fn settle(&mut self, impact: ChangedSymbolImpact) {
-        if self.max_symbols > 0 && self.settled >= self.max_symbols {
+    /// Lists a deletion, which has no references to ask and so takes none of
+    /// the room `measure` counts. The cap bounds these apart, so a diff that
+    /// removes a whole module lists its first deletions rather than every one
+    /// of them.
+    fn delete(&mut self, symbol: DeletedSymbol) {
+        if self.max_symbols > 0 && self.deleted.len() >= self.max_symbols {
             self.refuse();
             return;
         }
-        self.settled += 1;
-        self.rows.push(Row::Settled(impact));
+        self.deleted.push(symbol);
     }
 }
 
@@ -913,12 +910,9 @@ struct Measured {
 
 impl Measured {
     /// How a hint names the row.
-    fn label(&self) -> Option<String> {
-        let location = &self.impact.location;
-        self.impact
-            .name
-            .as_ref()
-            .map(|name| format!("{name} ({}:{})", location.file, location.line))
+    fn label(&self) -> String {
+        let ChangedSymbolImpact { name, location, .. } = &self.impact;
+        format!("{name} ({}:{})", location.file, location.line)
     }
 }
 
@@ -939,6 +933,7 @@ async fn analyze_hunks(
 ) -> HunkAnalysis {
     let Plan {
         rows,
+        deleted,
         answers,
         unmeasured,
         unfinished,
@@ -960,34 +955,8 @@ async fn analyze_hunks(
     let supertypes = &supertypes;
     let mut measured: Vec<Measured> = futures::stream::iter(rows)
         .map(|row| async move {
-            match row {
-                Row::Settled(impact) => Measured {
-                    impact,
-                    test_refs: Vec::new(),
-                    derive_from: None,
-                    constructions: None,
-                    uncounted: None,
-                    refs_failure: None,
-                    callers_failure: None,
-                },
-                Row::Live {
-                    answer,
-                    file,
-                    symbol,
-                    change_type,
-                } => {
-                    analyze_symbol_impact(
-                        app,
-                        supertypes,
-                        &answers[answer],
-                        &file,
-                        &symbol,
-                        change_type,
-                        callers,
-                    )
-                    .await
-                }
-            }
+            let answer = &answers[row.answer];
+            analyze_symbol_impact(app, supertypes, answer, &row, callers).await
         })
         .buffered(SERVER_QUERY_CONCURRENCY)
         .collect()
@@ -1038,12 +1007,12 @@ async fn analyze_hunks(
                 }
             }
         }
-        if let (Some(constructions), Some(name)) = (&row.constructions, &row.impact.name) {
+        if let Some(constructions) = &row.constructions {
             hints.push(format!(
                 "{}:{}: {}.",
                 row.impact.location.file,
                 row.impact.location.line,
-                constructions.hint(name)
+                constructions.hint(&row.impact.name)
             ));
         }
     }
@@ -1055,7 +1024,7 @@ async fn analyze_hunks(
     let failed = |failure: fn(&Measured) -> Option<&RowFailure>| {
         measured
             .iter()
-            .filter_map(move |row| row.label().zip(failure(row)))
+            .filter_map(move |row| Some((row.label(), failure(row)?)))
             .collect::<Vec<_>>()
     };
     hints.extend(RowFailure::hints(
@@ -1072,6 +1041,7 @@ async fn analyze_hunks(
             .flat_map(|row| std::mem::take(&mut row.test_refs))
             .collect(),
         changes: measured.into_iter().map(|row| row.impact).collect(),
+        deleted,
         unmeasured,
         unfinished,
         hints,
@@ -1093,11 +1063,10 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
 
     let mut analysis = Plan {
         rows: Vec::new(),
+        deleted: Vec::new(),
         answers: Vec::new(),
         unmeasured: Vec::new(),
         max_symbols,
-        live: 0,
-        settled: 0,
         planning: None,
         unfinished: Vec::new(),
         unchecked: Vec::new(),
@@ -1115,7 +1084,7 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
             break;
         }
         analysis.planning = Some(file.clone());
-        let rows_before = analysis.rows.len();
+        let before = (analysis.rows.len(), analysis.deleted.len());
 
         // Current-tree symbols, loaded once when the file survives — needed both
         // for live (Added/Modified) hunks and to recognise a deletion that only
@@ -1185,8 +1154,8 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
             }
             Some(Preimage::Unavailable) => {
                 for hunk in &removing {
-                    analysis.settle(unresolved_deletion(
-                        DeletionResolution::PreimageUnavailable,
+                    analysis.delete(unidentified_removal(
+                        Unidentified::PreimageUnavailable,
                         hunk,
                         root,
                     ));
@@ -1207,7 +1176,7 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
                     for hunk in &removing {
                         for (_, symbol) in deleted.iter().filter(|(of, _)| std::ptr::eq(*of, *hunk))
                         {
-                            analysis.settle(deleted_row(symbol, &hunk.old_file, root));
+                            analysis.delete(deleted_symbol(symbol, &hunk.old_file, root));
                         }
                         // The lines of a declaration the hunk removed are that
                         // declaration's, wherever it now stands; the others
@@ -1219,8 +1188,8 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
                             })
                             .unwrap_or_default();
                         if hunk.line_count == 0 && enclosing.is_empty() && declared.is_empty() {
-                            analysis.settle(unresolved_deletion(
-                                DeletionResolution::NoSymbolInRange,
+                            analysis.delete(unidentified_removal(
+                                Unidentified::NoSymbolInRange,
                                 hunk,
                                 root,
                             ));
@@ -1278,7 +1247,7 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
                 continue;
             }
             let (change_type, checked) = sides.change_type(sym, &writing);
-            if !analysis.measure(Row::Live {
+            if !analysis.measure(Row {
                 answer,
                 file: file.clone(),
                 symbol: sym.clone(),
@@ -1298,7 +1267,10 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
         // A file is a row or an unmeasured file: one whose changes all lie
         // there gave no row, so it is listed with why. Beside a row, such a
         // hunk (an import, blank lines) goes unlisted, as most diffs hold one.
-        if outside && analysis.rows.len() == rows_before && !analysis.unfinished.contains(file) {
+        if outside
+            && (analysis.rows.len(), analysis.deleted.len()) == before
+            && !analysis.unfinished.contains(file)
+        {
             analysis.unmeasure(file, Unmeasured::OutsideDeclarations);
         }
     }
@@ -1314,14 +1286,13 @@ async fn analyze_symbol_impact(
     app: &App,
     supertypes: &Supertypes<'_>,
     answer: &FileSymbols,
-    file: &Path,
-    sym: &Symbol,
-    change_type: ChangeType,
+    row: &Row,
     callers: bool,
 ) -> Measured {
+    let Row { file, symbol, .. } = row;
     let lsp = app.lsp.as_ref();
     let root = app.output.root();
-    let outcome = answer.references_of(lsp, file, sym, root).await;
+    let outcome = answer.references_of(lsp, file, symbol, root).await;
     let count = ReferenceCount::of(&outcome, app.test_scope());
 
     let constructions = match &outcome {
@@ -1334,7 +1305,7 @@ async fn analyze_symbol_impact(
     };
     let (derive_from, callers_status) = match &outcome {
         _ if !callers => (None, None),
-        _ if !sym.kind.is_callable() => (None, Some(NOT_CALLABLE)),
+        _ if !symbol.kind.is_callable() => (None, Some(NOT_CALLABLE)),
         Ok(Some(analysis)) => {
             let sites = constructions.as_ref().and_then(|c| c.sites.as_deref());
             let references = [analysis.references(), sites.unwrap_or_default()].concat();
@@ -1355,17 +1326,21 @@ async fn analyze_symbol_impact(
     };
     Measured {
         impact: ChangedSymbolImpact {
-            name: Some(sym.name.clone()),
-            kind: Some(sym.kind.to_string()),
-            location: LocationOutput::from_path(file, sym.location.line, sym.location.column, root),
-            change_type,
+            name: symbol.name.clone(),
+            kind: symbol.kind.to_string(),
+            location: LocationOutput::from_path(
+                file,
+                symbol.location.line,
+                symbol.location.column,
+                root,
+            ),
+            change_type: row.change_type,
             refs,
             test_refs: test_refs.as_ref().map(Vec::len),
             prod_refs,
             refs_status,
             callers: None,
             callers_status,
-            deletion: None,
         },
         test_refs: test_refs.unwrap_or_default(),
         derive_from,
@@ -1562,49 +1537,24 @@ fn read_on_disk(file: &Path) -> Option<OnDisk> {
     })
 }
 
-/// A declaration the change removed, read from the pre-image. Its position is
-/// in the base's version of `old_file`: the only honest position for a symbol
-/// that no longer exists in the current tree.
-fn deleted_row(symbol: &Symbol, old_file: &Path, root: &Path) -> ChangedSymbolImpact {
-    ChangedSymbolImpact {
+/// A declaration the change removed, as the pre-image holds it.
+fn deleted_symbol(symbol: &Symbol, old_file: &Path, root: &Path) -> DeletedSymbol {
+    let at = &symbol.location;
+    DeletedSymbol {
         name: Some(symbol.name.clone()),
         kind: Some(symbol.kind.to_string()),
-        location: LocationOutput::from_path(
-            old_file,
-            symbol.location.line,
-            symbol.location.column,
-            root,
-        ),
-        change_type: ChangeType::Deleted,
-        refs: None,
-        test_refs: None,
-        prod_refs: None,
-        refs_status: None,
-        callers: None,
-        callers_status: None,
-        deletion: Some(DeletionResolution::Resolved),
+        name_status: None,
+        location: LocationOutput::from_path(old_file, at.line, at.column, root),
     }
 }
 
-/// A removal whose declarations were not identified, disclosed rather than
-/// dropped, at the first line it removed from the base's version of the file.
-fn unresolved_deletion(
-    resolution: DeletionResolution,
-    hunk: &DiffHunk,
-    root: &Path,
-) -> ChangedSymbolImpact {
-    ChangedSymbolImpact {
+/// Removed lines no declaration was read in, disclosed rather than dropped.
+fn unidentified_removal(why: Unidentified, hunk: &DiffHunk, root: &Path) -> DeletedSymbol {
+    DeletedSymbol {
         name: None,
         kind: None,
+        name_status: Some(why),
         location: LocationOutput::from_path(&hunk.old_file, hunk.old_start, 1, root),
-        change_type: ChangeType::Deleted,
-        refs: None,
-        test_refs: None,
-        prod_refs: None,
-        refs_status: None,
-        callers: None,
-        callers_status: None,
-        deletion: Some(resolution),
     }
 }
 
@@ -1735,9 +1685,6 @@ mod tests {
         );
     }
 
-    // The Deleted-row JSON contract: never a live neighbour's identity, never
-    // a synthesized zero reference count.
-
     fn loc() -> LocationOutput {
         LocationOutput {
             file: "src/lib.rs".to_string(),
@@ -1748,31 +1695,6 @@ mod tests {
             snippet: None,
             degraded_column: None,
         }
-    }
-
-    #[test]
-    fn deleted_resolved_row_omits_refs_and_discloses() {
-        let row = ChangedSymbolImpact {
-            name: Some("gone".to_string()),
-            kind: Some("function".to_string()),
-            location: loc(),
-            change_type: ChangeType::Deleted,
-            refs: None,
-            test_refs: None,
-            prod_refs: None,
-            refs_status: None,
-            callers: None,
-            callers_status: None,
-            deletion: Some(DeletionResolution::Resolved),
-        };
-        let v = serde_json::to_value(row).unwrap();
-        assert_eq!(v["change_type"], "deleted");
-        assert_eq!(v["deletion"], "resolved");
-        assert_eq!(v["name"], "gone");
-        // No reference counts on a deleted symbol — keys absent, never 0.
-        assert!(v.get("refs").is_none());
-        assert!(v.get("test_refs").is_none());
-        assert!(v.get("prod_refs").is_none());
     }
 
     /// An unidentified removal names no declaration, and is placed where its
@@ -1789,39 +1711,14 @@ mod tests {
             old_start: 7,
             old_count: 2,
         };
-        for resolution in [
-            DeletionResolution::NoSymbolInRange,
-            DeletionResolution::PreimageUnavailable,
-        ] {
-            let v = serde_json::to_value(unresolved_deletion(resolution, &hunk, &root)).unwrap();
-            assert_eq!(v["deletion"], serde_json::to_value(resolution).unwrap());
-            assert!(v.get("name").is_none(), "{v}");
-            assert_eq!(v["file"], "old.py", "{v}");
-            assert_eq!(v["line"], 7, "{v}");
-        }
-    }
-
-    #[test]
-    fn modified_row_shape_is_unchanged() {
-        // Added/Modified rows serialize refs as bare numbers and carry no
-        // deletion key — byte-identical to the pre-change shape.
-        let row = ChangedSymbolImpact {
-            name: Some("touched".to_string()),
-            kind: Some("function".to_string()),
-            location: loc(),
-            change_type: ChangeType::Modified,
-            refs: Some(3),
-            test_refs: Some(1),
-            prod_refs: Some(2),
-            refs_status: None,
-            callers: None,
-            callers_status: None,
-            deletion: None,
-        };
-        let v = serde_json::to_value(row).unwrap();
-        assert_eq!(v["refs"], 3);
-        assert_eq!(v["test_refs"], 1);
-        assert!(v.get("deletion").is_none());
+        let removal = unidentified_removal(Unidentified::NoSymbolInRange, &hunk, &root);
+        let v = serde_json::to_value(removal).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "name_status": "no_symbol_in_range", "file": "old.py", "line": 7, "column": 1
+            })
+        );
     }
 
     /// A row's callers are the shared list: the count the server named, the
@@ -1841,8 +1738,8 @@ mod tests {
             body_omitted: None,
         };
         let row = ChangedSymbolImpact {
-            name: Some("compute".to_string()),
-            kind: Some("function".to_string()),
+            name: "compute".to_string(),
+            kind: "function".to_string(),
             location: loc(),
             change_type: ChangeType::Modified,
             refs: Some(3),
@@ -1851,7 +1748,6 @@ mod tests {
             refs_status: None,
             callers: Some(Section::with_total(vec![caller], 3)),
             callers_status: None,
-            deletion: None,
         };
         let v = serde_json::to_value(row).unwrap();
         assert_eq!(v["callers"]["count"], 3, "{v}");
@@ -1877,8 +1773,8 @@ mod tests {
             },
             refs_status,
             ..ChangedSymbolImpact {
-                name: Some("compute".to_string()),
-                kind: Some("function".to_string()),
+                name: "compute".to_string(),
+                kind: "function".to_string(),
                 location: loc(),
                 change_type: ChangeType::Modified,
                 refs: None,
@@ -1887,7 +1783,6 @@ mod tests {
                 refs_status: None,
                 callers: None,
                 callers_status: None,
-                deletion: None,
             }
         };
         let timed_out = Some(CoverageReason::TimedOut.as_str());

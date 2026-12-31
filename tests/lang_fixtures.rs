@@ -665,15 +665,12 @@ fn diff_impact_hands_a_changed_local_to_its_function() {
         .collect();
     assert_eq!(
         rows,
-        [
-            r#""old_name" "deleted""#,
-            r#""compute" "modified""#,
-            r#""new_name" "added""#
-        ],
+        [r#""compute" "modified""#, r#""new_name" "added""#],
         "{page}"
     );
+    assert_eq!(page["deleted"]["items"][0]["name"], "old_name", "{page}");
     assert!(
-        page["changes"]["items"][1]["refs"].is_u64(),
+        page["changes"]["items"][0]["refs"].is_u64(),
         "ty answered, so the function's references are counted: {page}"
     );
 }

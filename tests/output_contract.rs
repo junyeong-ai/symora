@@ -19,7 +19,7 @@ use serde_json::json;
 use symora::cli::blast_radius::{BlastRadius, DepthBucket};
 use symora::cli::commands::diagnostics::DiagnosticsOutput;
 use symora::cli::commands::diff_impact::{
-    ChangeType, ChangedSymbolImpact, DeletionResolution, DiffImpactOutput,
+    ChangeType, ChangedSymbolImpact, DeletedSymbol, DiffImpactOutput,
 };
 use symora::cli::errors::{ErrorCode, OutputError};
 use symora::cli::response::disclosure::{Cap, with_cap};
@@ -763,12 +763,12 @@ fn impact_output_full() {
 /// A diff-impact summary counts the rows of each status and the changed
 /// files `--path` left out, the rows are the shared list, and a changed function's callers read off its references are the shared list marked
 /// `references_derived`; a class row says `not_callable` and lists none; a
-/// deletion carries neither counts nor callers.
+/// deletion stands in a list of its own.
 #[test]
 fn diff_impact_output_with_status_counts_and_derived_callers() {
     let row = |name: &str, kind: &str, line: u32| ChangedSymbolImpact {
-        name: Some(name.to_string()),
-        kind: Some(kind.to_string()),
+        name: name.to_string(),
+        kind: kind.to_string(),
         location: sample_location(line, 5),
         change_type: ChangeType::Modified,
         refs: None,
@@ -776,7 +776,6 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
         prod_refs: None,
         refs_status: None,
         callers_status: None,
-        deletion: None,
         callers: None,
     };
     let caller = CallHierarchyItem {
@@ -823,12 +822,13 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
                 callers_status: Some("not_callable"),
                 ..row("Handler", "class", 3)
             },
-            ChangedSymbolImpact {
-                change_type: ChangeType::Deleted,
-                deletion: Some(DeletionResolution::Resolved),
-                ..row("retired", "function", 40)
-            },
         ]),
+        deleted: Some(Section::new(vec![DeletedSymbol {
+            name: Some("retired".to_string()),
+            kind: Some("function".to_string()),
+            name_status: None,
+            location: sample_location(40, 5),
+        }])),
     };
     assert_json_snapshot!(out);
 }
