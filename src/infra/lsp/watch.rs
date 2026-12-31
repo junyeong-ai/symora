@@ -393,7 +393,10 @@ impl WorkspaceWatcher {
     /// created before a watch covered it, is reported as the directory
     /// alone, and a server that registered for its files would not hear of
     /// them. Its watch is extended first and its files listed after, so a
-    /// file written in between is seen by one or the other. A path that
+    /// file written in between is seen by one or the other. A link to a
+    /// directory brings the files directly in it, by the paths they have
+    /// through it: enough for an import that found no package there to be
+    /// resolved again, without a walk of what it links to. A path that
     /// went away with no event saying what it was is settled by the
     /// directories the watch keeps, where it keeps them, and a file created
     /// where the watch kept a directory is reported to have replaced it.
@@ -408,6 +411,7 @@ impl WorkspaceWatcher {
                 continue;
             };
             let path = watch_root.join(relative);
+            let mut held = Vec::new();
             if change.change == FileChangeType::Deleted {
                 let watched = self.retract(&path);
                 if let (PathKind::Unknown, Some(watched)) = (change.kind, watched) {
@@ -423,28 +427,31 @@ impl WorkspaceWatcher {
                 // A directory created where one was removed is a new one.
                 self.retract(&path);
                 self.extend(&path, watch_root);
-                for file in files_under(&path, watch_root) {
-                    let path = root.join(file.strip_prefix(watch_root).unwrap_or(&file));
-                    for change in [FileChangeType::Created, FileChangeType::Changed] {
-                        if reported.insert((path.clone(), change)) {
-                            found.push(FileChange {
-                                path: path.clone(),
-                                change,
-                                kind: PathKind::File,
-                            });
-                        }
+                held = files_under(&path, watch_root);
+            } else if change.change == FileChangeType::Created {
+                if self.retract(&path) == Some(true) {
+                    // The watch kept a directory where a file is now, and has
+                    // let it go: one renamed away, of which inotify says
+                    // neither that it was a directory nor that it held files.
+                    followed.push(FileChange {
+                        path: change.path.clone(),
+                        change: FileChangeType::Deleted,
+                        kind: PathKind::Directory,
+                    });
+                }
+                held = files_in_link(&path);
+            }
+            for file in held {
+                let path = root.join(file.strip_prefix(watch_root).unwrap_or(&file));
+                for change in [FileChangeType::Created, FileChangeType::Changed] {
+                    if reported.insert((path.clone(), change)) {
+                        found.push(FileChange {
+                            path: path.clone(),
+                            change,
+                            kind: PathKind::File,
+                        });
                     }
                 }
-            } else if change.change == FileChangeType::Created && self.retract(&path) == Some(true)
-            {
-                // The watch kept a directory where a file is now, and has let
-                // it go: one renamed away, of which inotify says neither that
-                // it was a directory nor that it held files.
-                followed.push(FileChange {
-                    path: change.path.clone(),
-                    change: FileChangeType::Deleted,
-                    kind: PathKind::Directory,
-                });
             }
             followed.push(change);
         }
@@ -534,6 +541,22 @@ fn subdirectories(dir: &Path, watch_root: &Path) -> Vec<PathBuf> {
         .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .filter(|path| !path.strip_prefix(watch_root).is_ok_and(is_excluded))
+        .collect()
+}
+
+/// The files directly in the directory `link` links to; none where it is no link
+/// to one.
+fn files_in_link(link: &Path) -> Vec<PathBuf> {
+    if !link.is_symlink() {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(link) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_file())
         .collect()
 }
 
@@ -1348,6 +1371,35 @@ mod tests {
                 ("pkg/a.go".to_string(), Changed),
                 ("pkg/sub/b.go".to_string(), Created),
                 ("pkg/sub/b.go".to_string(), Changed),
+            ]
+        );
+    }
+
+    /// A link that takes the place of an installed package is reported with the
+    /// manifest an import is resolved by, and not with the tree below it.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_a_directory_brings_the_files_directly_in_it() {
+        use FileChangeType::*;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut watcher, _events, watch_root) = WorkspaceWatcher::start(&root).unwrap();
+        std::fs::create_dir_all(root.join("core/src")).unwrap();
+        std::fs::write(root.join("core/package.json"), "{}").unwrap();
+        std::fs::write(root.join("core/src/a.ts"), "").unwrap();
+        std::os::unix::fs::symlink(root.join("core"), root.join("link")).unwrap();
+
+        let mut changes = vec![change(root.join("link").to_str().unwrap(), Created)];
+        watcher.follow(&mut changes, &watch_root, &root);
+        let reported: Vec<(PathBuf, FileChangeType)> =
+            changes.into_iter().map(|c| (c.path, c.change)).collect();
+        let manifest = root.join("link/package.json");
+        assert_eq!(
+            reported,
+            [
+                (root.join("link"), Created),
+                (manifest.clone(), Created),
+                (manifest, Changed),
             ]
         );
     }
