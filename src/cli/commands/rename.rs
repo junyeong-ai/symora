@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use clap::Args;
@@ -8,20 +8,21 @@ use serde::Serialize;
 use crate::app::App;
 use crate::cli::analysis::anchor_at;
 use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
+use crate::cli::exports::exports_of;
 use crate::cli::left_out::left_out_hints;
-use crate::cli::overrides::family_of;
+use crate::cli::overrides::{Family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
 use crate::cli::utils::find_named_at_position;
 use crate::cli::{OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
-use crate::infra::ast::python_exports;
+use crate::infra::ast::WrittenName;
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
 };
-use crate::models::symbol::Language;
+use crate::models::symbol::{Language, Location};
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
@@ -121,8 +122,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                  declarations to target",
             ),
         ),
-        Some(mut result) => {
-            rename_exports(&mut result.changes, &args.new_name);
+        Some(result) => {
             // Apply workspace edits to files
             match apply_workspace_edits(&result.changes, &args.preview, app.root(), "rename") {
                 Ok(applied) => {
@@ -178,30 +178,34 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     Ok(())
 }
 
-/// The edits that rename what is at `loc` with every declaration it is through
-/// inheritance ([`family_of`]), and hints of those that keep the name.
+/// The edits that rename what is at `loc`, and hints of what they leave with
+/// the old name. ty's leave out what a Python member overrides or is overridden
+/// by ([`family_of`]) and the entries of `__all__` ([`exports_of`]).
 async fn rename(
     app: &App,
     loc: &ParsedLocation,
     new_name: &str,
 ) -> Result<(Indexed<Option<RenameResult>>, Vec<String>), LspError> {
     let lsp = app.lsp.as_ref();
-    let (file, line, column) = (&*loc.file, loc.line, loc.column);
-    let mut answer = lsp.rename(file, line, column, new_name).await?;
-    let Some(renamed) = &mut answer.data else {
+    let mut answer = lsp
+        .rename(&loc.file, loc.line, loc.column, new_name)
+        .await?;
+    let Some(renamed) = answer
+        .data
+        .as_mut()
+        .filter(|_| Language::from_path(&loc.file) == Language::Python)
+    else {
         return Ok((answer, Vec::new()));
     };
-    if Language::from_path(file) != Language::Python {
-        return Ok((answer, Vec::new()));
-    }
     let options = FindSymbolsOptions::default().with_depth(10);
-    let symbols = lsp.find_symbols(file, options.clone()).await?;
-    let anchor = anchor_at(lsp, loc, &symbols, line, column, options).await?;
+    let symbols = lsp.find_symbols(&loc.file, options.clone()).await?;
+    let anchor = anchor_at(lsp, loc, &symbols, loc.line, loc.column, options).await?;
     // A name of its own that an import gives the symbol is renamed alone.
-    let Some(declared) = anchor.symbol.filter(|at| renamed.edits(&at.location)) else {
-        return Ok((answer, Vec::new()));
+    let declared = anchor.symbol.filter(|at| renamed.edits(&at.location));
+    let family = match &declared {
+        Some(declared) => family_of(lsp, app.root(), declared).await?,
+        None => Family::default(),
     };
-    let family = family_of(lsp, app.root(), &declared).await?;
     let more: Vec<_> = futures::stream::iter(&family.members)
         .map(|at| lsp.rename(&at.file, at.line, at.column, new_name))
         .buffered(SERVER_QUERY_CONCURRENCY)
@@ -212,72 +216,49 @@ async fn rename(
         renamed.add(more.data.unwrap_or_default());
         if !renamed.edits(at) {
             return Err(LspError::Protocol(format!(
-                "The language server renames `{}` and not {}:{}, which it overrides or which \
-                 overrides it",
-                declared.name,
+                "The language server does not rename {}:{}, which overrides what is renamed or \
+                 is overridden by it",
                 at.file.display(),
                 at.line
             )));
         }
     }
-    for used in family.super_uses {
-        if !renamed.edits(&used) {
-            renamed.changes.push(FileChangeWithEdits {
-                edits: vec![renaming(&declared.name, (used.line, used.column), new_name)],
-                file: used.file,
-                expected_hash: None,
-            });
-        }
+    let places = renamed.changes.iter().flat_map(|change| {
+        let edits = (change.edits.iter()).filter(|edit| edit.new_text == new_name);
+        edits.map(|edit| {
+            let at = &edit.range.start;
+            Location::point(change.file.clone(), at.line + 1, at.character + 1)
+        })
+    });
+    let exports = exports_of(lsp, app.root(), places).await?;
+    for (file, name) in family.super_uses.into_iter().chain(exports) {
+        write_over(renamed, file, &name, new_name);
     }
     Ok((answer, family.kept))
 }
 
-/// The edit that writes `new_name` over `name` at a 1-indexed position.
-fn renaming(name: &str, (line, column): (u32, u32), new_name: &str) -> TextEdit {
+/// Add the edit that writes `new_name` over `name` in `file`, where the server
+/// gave none: two there would overlap.
+fn write_over(renamed: &mut RenameResult, file: PathBuf, name: &WrittenName, new_name: &str) {
+    if renamed.edits(&Location::point(file.clone(), name.line, name.column)) {
+        return;
+    }
     let at = |character| Position {
-        line: line - 1,
+        line: name.line - 1,
         character,
     };
-    TextEdit {
-        range: Range {
-            start: at(column - 1),
-            end: at(column - 1 + name.chars().count() as u32),
-        },
-        new_text: new_name.to_string(),
-    }
-}
-
-/// Rename the `__all__` entries of each Python module whose global the
-/// server's edits rename, which the server leaves as they were. A file that
-/// cannot be read has none added: applying the server's own edits to it is
-/// what reports that.
-fn rename_exports(changes: &mut [FileChangeWithEdits], new_name: &str) {
-    let mut edited: HashSet<_> = changes
-        .iter()
-        .flat_map(|change| {
-            let starts = change.edits.iter().map(|edit| &edit.range.start);
-            starts.map(|at| (change.file.clone(), at.line, at.character))
-        })
-        .collect();
-    for change in changes {
-        if Language::from_path(&change.file) != Language::Python {
-            continue;
-        }
-        let Ok(content) = std::fs::read_to_string(&change.file) else {
-            continue;
-        };
-        let renamed = change
-            .edits
-            .iter()
-            .filter(|edit| edit.new_text == new_name)
-            .map(|edit| (edit.range.start.line + 1, edit.range.start.character + 1));
-        for entry in python_exports(&content, renamed) {
-            if edited.insert((change.file.clone(), entry.line - 1, entry.column - 1)) {
-                let at = (entry.line, entry.column);
-                change.edits.push(renaming(&entry.name, at, new_name));
-            }
-        }
-    }
+    let start = name.column - 1;
+    renamed.changes.push(FileChangeWithEdits {
+        file,
+        edits: vec![TextEdit {
+            range: Range {
+                start: at(start),
+                end: at(start + name.name.chars().count() as u32),
+            },
+            new_text: new_name.to_string(),
+        }],
+        expected_hash: None,
+    });
 }
 
 /// A rename is the language server's reference set turned into edits, so a
@@ -380,44 +361,22 @@ mod tests {
     use super::*;
     use crate::cli::errors::ErrorCode;
 
-    /// A server that renames the entry itself, or splits one file's edits
-    /// across groups, has it edited once: a second edit there would overlap.
+    /// A server that renames the name itself has it edited once.
     #[test]
-    fn an_export_is_renamed_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("core.py");
-        std::fs::write(&file, "def run(): ...\n__all__ = [\"run\"]\n").unwrap();
-        let edit = |line, start| TextEdit {
-            range: Range {
-                start: Position {
-                    line,
-                    character: start,
-                },
-                end: Position {
-                    line,
-                    character: start + 3,
-                },
-            },
-            new_text: "go".to_string(),
+    fn a_name_the_server_edits_is_written_over_once() {
+        let name = |line| WrittenName {
+            name: "run".to_string(),
+            line,
+            column: 13,
         };
-        let change = |edits| FileChangeWithEdits {
-            file: file.clone(),
-            edits,
-            expected_hash: None,
-        };
-        for mut changes in [
-            vec![change(vec![edit(0, 4)])],
-            vec![change(vec![edit(0, 4)]), change(vec![edit(0, 4)])],
-            vec![change(vec![edit(0, 4), edit(1, 12)])],
-        ] {
-            rename_exports(&mut changes, "go");
-            let entries = changes
-                .iter()
-                .flat_map(|change| &change.edits)
-                .filter(|edit| (edit.range.start.line, edit.range.start.character) == (1, 12))
-                .count();
-            assert_eq!(entries, 1);
+        let file = PathBuf::from("core.py");
+        let mut renamed = RenameResult::default();
+        for line in [2, 2, 3] {
+            write_over(&mut renamed, file.clone(), &name(line), "go");
         }
+        let edits = renamed.changes.iter().flat_map(|change| &change.edits);
+        let lines: Vec<u32> = edits.map(|edit| edit.range.start.line).collect();
+        assert_eq!(lines, [1, 2]);
     }
 
     #[test]

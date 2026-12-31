@@ -13,7 +13,7 @@ pub use grammar::grammar;
 pub use line_starts::LineStarts;
 pub use module_exports::module_export;
 pub use module_imports::{ModuleImport, module_imports, names_in};
-pub use python_exports::python_exports;
+pub use python_exports::PythonModule;
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, SuperUse, WrittenName, python_protocols, super_uses,
     supertypes_of_member, supertypes_of_type,

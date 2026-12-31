@@ -849,8 +849,9 @@ fn a_variable_ty_answers_for_is_edited_as_its_whole_assignment() {
 
 /// ty reads the whole workspace before it answers, so a rename it gives edits
 /// for applies without being accepted as unconfirmed. It leaves the entries of
-/// `__all__` as they were, in the module declaring the name and in one that
-/// exports it again, and the rename edits those too.
+/// `__all__` as they were, and the rename edits those too: in the module
+/// declaring the name, in one that exports it again, and in one that takes it
+/// through star imports, unless a later one gives another of that name.
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_ty_rename_edits_every_file_that_uses_the_name() {
@@ -865,6 +866,16 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
         (
             "caller.py",
             "from target import target\n\n__all__ = (\"target\", \"value\")\nvalue = target()\n",
+        ),
+        ("other.py", "def target(): ...\n"),
+        ("hub.py", "from target import *\n__all__ = [\"target\"]\n"),
+        (
+            "front.py",
+            "from other import *\nfrom hub import *\n__all__ = [\"target\"]\n",
+        ),
+        (
+            "shadowed.py",
+            "from hub import *\nfrom other import *\n__all__ = [\"target\"]\n",
         ),
     ]);
     let output = symora()
@@ -887,6 +898,14 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
         "from target import renamed_target\n\n__all__ = (\"renamed_target\", \"value\")\n\
          value = renamed_target()\n"
     );
+    for (module, entry) in [
+        ("hub.py", "[\"renamed_target\"]"),
+        ("front.py", "[\"renamed_target\"]"),
+        ("shadowed.py", "[\"target\"]"),
+    ] {
+        let content = read(module);
+        assert!(content.contains(entry), "{module}: {content}");
+    }
 }
 
 /// ty renames one declaration of a Python member and leaves those that override
@@ -958,10 +977,13 @@ fn a_delete_counts_the_python_export_it_leaves_dangling() {
     if !ty_on_path() {
         return;
     }
-    let repo = repository(&[(
-        "core.py",
-        "def exported():\n    return 1\n\n\n__all__ = [\"exported\"]\n",
-    )]);
+    let repo = repository(&[
+        (
+            "core.py",
+            "def exported():\n    return 1\n\n\n__all__ = [\"exported\"]\n",
+        ),
+        ("hub.py", "from core import *\n\n__all__ = [\"exported\"]\n"),
+    ]);
     let delete = |guard: &[&str]| -> Value {
         let output = symora()
             .args(["edit", "delete", "core.py", "--symbol", "exported"])
@@ -975,11 +997,14 @@ fn a_delete_counts_the_python_export_it_leaves_dangling() {
     let refused = delete(&["--expect-no-references"]);
     assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
     let hint = refused["error"]["hint"].as_str().unwrap();
-    assert!(hint.contains("`__all__`: core.py:5:13"), "{hint}");
+    assert!(
+        hint.contains("`__all__`: core.py:5:13, hub.py:3:13"),
+        "{hint}"
+    );
 
     let deleted = delete(&[]);
     let dangling = &deleted["dangling_references"];
-    assert_eq!(dangling["count"], 1, "{deleted}");
+    assert_eq!(dangling["count"], 2, "{deleted}");
     assert_eq!(dangling["items"][0]["line"], 1, "{deleted}");
     let left = std::fs::read_to_string(repo.path().join("core.py")).unwrap();
     assert_eq!(left, "__all__ = [\"exported\"]\n");

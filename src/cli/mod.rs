@@ -3,6 +3,7 @@ pub mod blast_radius;
 pub mod call_graph;
 pub mod commands;
 pub mod errors;
+pub mod exports;
 pub mod file_symbols;
 pub mod input_error;
 pub mod left_out;
