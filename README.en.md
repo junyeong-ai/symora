@@ -174,7 +174,7 @@ flowchart LR
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast. Where no daemon can run, commands do the work themselves.
-- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. References there are found and renamed too. The server's memory grows with the projects it reads.
+- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
 - **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
 
