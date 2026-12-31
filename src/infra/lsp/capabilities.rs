@@ -1,3 +1,4 @@
+use crate::infra::text_search_for;
 use crate::models::symbol::Language;
 
 /// LSP feature categories
@@ -103,6 +104,9 @@ pub fn get_support_level(language: Language, feature: LspFeature) -> SupportLeve
     }
 }
 
+/// What a suggestion holds in the place of the name asked about.
+const SYMBOL: &str = "\"<symbol>\"";
+
 /// What to run instead when a server cannot answer a feature. It is followed
 /// as written, so every command it names must be one the CLI accepts.
 pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> String {
@@ -111,7 +115,10 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
     match (language, feature) {
         // PHP alternatives
         (Language::PHP, Rename) => {
-            "Rename requires Intelephense Premium. Try: rg -nwF \"<symbol>\"".into()
+            format!(
+                "Rename requires Intelephense Premium. Try: {}",
+                text_search_for(SYMBOL)
+            )
         }
         (Language::PHP, FindImplementations) => "Try: symora refs <location>".into(),
 
@@ -120,7 +127,10 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
             "Only class-level symbols. Try: symora --deterministic symbols <file>".into()
         }
         (Language::Kotlin, FindReferences) => {
-            "References may be incomplete. Try: rg -nwF \"<symbol>\"".into()
+            format!(
+                "References may be incomplete. Try: {}",
+                text_search_for(SYMBOL)
+            )
         }
         (Language::Kotlin, FindImplementations | IncomingCalls | OutgoingCalls) => {
             "Try: symora refs <location>".into()
@@ -132,26 +142,27 @@ pub fn get_alternative_suggestion(language: Language, feature: LspFeature) -> St
         }
 
         // Default
-        _ => default_alternative(feature).into(),
+        _ => default_alternative(feature),
     }
 }
 
 /// What answers in a feature's place whatever the language: the commands
 /// that read the tree or the text rather than this request.
-fn default_alternative(feature: LspFeature) -> &'static str {
+fn default_alternative(feature: LspFeature) -> String {
     use LspFeature::*;
 
     match feature {
         FindSymbol => "Try: symora --deterministic symbols <file>",
-        FindReferences => "Try: rg -nwF \"<symbol>\"",
+        FindReferences => return format!("Try: {}", text_search_for(SYMBOL)),
         GotoDefinition => "Try: symora search symbols \"<symbol>\"",
         GotoTypeDefinition => "Try: symora hover <location> or symora def <location>",
         FindImplementations | IncomingCalls => "Try: symora refs <location>",
         OutgoingCalls => "Read the calls in its body: symora search symbols \"<symbol>\" --body",
         Hover => "Try: symora search symbols \"<symbol>\" --signature",
         Diagnostics => "Run the project's own compiler or linter for the file's diagnostics.",
-        Rename => "Find its occurrences with: rg -nwF \"<symbol>\"",
+        Rename => return format!("Find its occurrences with: {}", text_search_for(SYMBOL)),
     }
+    .to_string()
 }
 
 #[cfg(test)]
@@ -212,7 +223,7 @@ mod tests {
             ] {
                 let suggestion = get_alternative_suggestion(language, feature);
                 assert!(
-                    suggestion.contains("symora ") || suggestion.contains("rg -nwF "),
+                    suggestion.contains("symora ") || suggestion.contains(&text_search_for(SYMBOL)),
                     "{language:?} {feature:?}: {suggestion}"
                 );
             }

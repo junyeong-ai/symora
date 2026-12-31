@@ -203,7 +203,7 @@ mod tests {
     fn no_usages_steers_to_a_text_search_for_the_name() {
         assert_eq!(
             refs_next_commands(&[], 0, 20, "src/main.rs:10:5", Some("main")),
-            vec!["rg -nwF -- 'main'"]
+            vec!["rg -nwF --hidden --glob='!.git' -- 'main' ."]
         );
     }
 

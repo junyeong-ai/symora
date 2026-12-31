@@ -1186,7 +1186,7 @@ mod tests {
         let out: OutputError = err.into();
         assert!(matches!(out.code, ErrorCode::PreconditionFailed));
         assert!(out.message.contains("references_status: unsupported"));
-        assert!(out.hint.unwrap().contains("rg -nwF -- 'process'"));
+        assert!(out.hint.unwrap().contains(&text_search("process")));
     }
 
     /// A failed lookup also fails closed — "could not check" never reads
@@ -1212,7 +1212,7 @@ mod tests {
         assert!(matches!(out.code, ErrorCode::PreconditionFailed));
         assert!(out.message.contains("references_status: unavailable"));
         let hint = out.hint.unwrap();
-        assert!(hint.contains("rg -nwF -- 'process'"), "{hint}");
+        assert!(hint.contains(&text_search("process")), "{hint}");
         assert!(!hint.contains("retry"), "{hint}");
     }
 

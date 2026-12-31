@@ -2,6 +2,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ConfigError, LspError};
 use crate::infra::lsp::protocol::error_codes;
+use crate::infra::text_search_for;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -188,10 +189,11 @@ fn classify_server_error(code: i32, message: &str, full: String) -> OutputError 
         // (`FeatureNotSupported`); a request that reaches here is one no
         // feature stands for, and a text search answers in any language.
         error_codes::METHOD_NOT_FOUND => {
-            return OutputError::new(ErrorCode::Unsupported, full).with_hint(
+            return OutputError::new(ErrorCode::Unsupported, full).with_hint(format!(
                 "This language server does not implement the request, so asking again \
-                 cannot answer it. Try: rg -nwF \"<symbol>\"",
-            );
+                 cannot answer it. Try: {}",
+                text_search_for("\"<symbol>\"")
+            ));
         }
         error_codes::INVALID_PARAMS => {
             return OutputError::new(ErrorCode::InvalidArgument, full);

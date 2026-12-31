@@ -18,6 +18,8 @@ pub use symbol_nav::{
     symbols_declared_on_line,
 };
 
+use crate::infra::text_search_for;
+
 /// Encode one argument for a POSIX shell without expansion or word splitting.
 pub fn shell_arg(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
@@ -27,7 +29,7 @@ pub fn shell_arg(value: &str) -> String {
 /// server or grammar reports: a use by string, by reflection, or in a file no
 /// server reads.
 pub fn text_search(name: &str) -> String {
-    format!("rg -nwF -- {}", shell_arg(name))
+    text_search_for(&shell_arg(name))
 }
 
 #[cfg(all(test, unix))]
