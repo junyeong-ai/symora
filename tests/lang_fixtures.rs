@@ -854,6 +854,46 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
     );
 }
 
+/// ty gives the construction of a class as a call of the class, which calls
+/// nothing itself: a chain runs on through the constructor it runs, the
+/// class's own or the one it inherits.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_call_path_runs_through_a_python_constructor() {
+    if !ty_on_path() {
+        return;
+    }
+    let repo = repository(&[
+        ("net.py", "def connect():\n    return 1\n"),
+        (
+            "base.py",
+            "from net import connect\n\n\nclass Base:\n    def __init__(self):\n        connect()\n",
+        ),
+        (
+            "app.py",
+            "from base import Base\n\n\nclass Service(Base):\n    pass\n\n\n\
+             def own():\n    return Base()\n\n\ndef inherited():\n    return Service()\n",
+        ),
+    ]);
+    for (from, class) in [("app.py:8", "Base"), ("app.py:12", "Service")] {
+        let output = symora()
+            .args(["callees", from, "--to", "net.py:1", "--format", "compact"])
+            .current_dir(repo.path())
+            .env("SYMORA_NO_DAEMON", "1")
+            .output()
+            .unwrap();
+        let answer: Value = common::parse_response(&output.stdout).unwrap();
+        assert_eq!(answer["found"], true, "{answer}");
+        let frames: Vec<&str> = answer["chain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|frame| frame["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(frames, [class, "connect"], "{answer}");
+    }
+}
+
 /// ty searches for references in the files the project type-checks. One that
 /// checks its sources alone still has its tests' uses counted, and so have the
 /// files only an ignore file other than `.gitignore` leaves out.

@@ -10,7 +10,7 @@ use crate::cli::utils::{
     SymbolResolution, column_addressed_symbol, holds, line_addressed_symbol, placed_at,
     symbols_declared_on_line,
 };
-use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
+use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Language, Location, Symbol};
@@ -140,7 +140,7 @@ pub async fn declarations_of(
                 .map(|read| read.symbols);
             (file, read)
         })
-        .buffer_unordered(REFERENCE_COUNT_CONCURRENCY)
+        .buffer_unordered(SERVER_QUERY_CONCURRENCY)
         .collect()
         .await
 }

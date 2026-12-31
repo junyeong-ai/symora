@@ -2799,13 +2799,13 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
 }
 
 /// A call chain runs between functions, methods and constructors, so finding
-/// none to a class or a variable, or from one, is no verdict on reaching it:
-/// the endpoint reads `not_callable` and the verdict stays the non-absolute
-/// one, while a function no chain reaches still reads `no_static_path`. This
-/// fake names no outgoing calls, so no chain is found from anywhere.
+/// none to a class or a variable, or from one, says nothing of reaching it:
+/// the endpoint reads `not_callable`. Finding none to a function shows no more
+/// than that, and the answer names where to ask instead. This fake names no
+/// outgoing calls, so no chain is found from anywhere.
 #[cfg(unix)]
 #[test]
-fn a_call_path_to_or_from_what_is_never_called_is_no_verdict() {
+fn a_call_path_not_found_says_what_that_leaves_open() {
     let source = "class Shape:\n    pass\n\n\nLIMIT = 3\n\n\ndef helper():\n    return LIMIT\n\n\n\
                   def run():\n    return helper()\n";
     let Some(dir) = reference_served_repo(&[("a.py", source, source)]) else {
@@ -2820,15 +2820,8 @@ fn a_call_path_to_or_from_what_is_never_called_is_no_verdict() {
 
     for target in ["a.py:1", "a.py:5"] {
         let answer = path(&["a.py:12", "--to", target]);
-        assert_eq!(
-            answer["reachability"], "not_reached_within_bound",
-            "{answer}"
-        );
+        assert_eq!(answer["found"], false, "{answer}");
         assert_eq!(answer["target_status"], "not_callable", "{answer}");
-        assert!(
-            answer.get("dynamic_dispatch_possible").is_none(),
-            "{answer}"
-        );
         let column = answer["target"]["column"].as_u64().unwrap();
         assert!(
             answer["hints"].as_array().unwrap().iter().any(|hint| hint
@@ -2840,18 +2833,22 @@ fn a_call_path_to_or_from_what_is_never_called_is_no_verdict() {
     }
 
     let from_a_class = path(&["a.py:1", "--to", "a.py:8"]);
-    assert_eq!(
-        from_a_class["reachability"], "not_reached_within_bound",
-        "{from_a_class}"
-    );
+    assert_eq!(from_a_class["found"], false, "{from_a_class}");
     assert_eq!(
         from_a_class["anchor_status"], "not_callable",
         "{from_a_class}"
     );
 
     let function = path(&["a.py:12", "--to", "a.py:8"]);
-    assert_eq!(function["reachability"], "no_static_path", "{function}");
+    assert_eq!(function["found"], false, "{function}");
     assert!(function.get("target_status").is_none(), "{function}");
+    assert!(
+        function["hints"][0]
+            .as_str()
+            .unwrap()
+            .ends_with("symora callers --from-references -- 'a.py:8:5'"),
+        "{function}"
+    );
 }
 
 /// A request the server answers with JSON-RPC MethodNotFound is a feature it

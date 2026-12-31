@@ -44,6 +44,7 @@ symora search symbols AuthService
 | 이 심볼은 무엇을 하고 무엇과 이어지나? | `symora context <위치> --all` |
 | 누가 참조하나? | `symora refs <위치>` |
 | 누가 호출하나? | `symora callers <위치>` |
+| 이 함수에서 저 함수까지 어떤 호출로 이어지나? | `symora callees <위치> --to <위치>` |
 | 바꾸면 어디까지 영향을 주나? | `symora impact <위치>` |
 | 내 변경은 어디까지 영향을 주고, 어떤 테스트가 이를 참조하나? | `symora diff-impact` |
 | 선언 하나만 바꾸려면? | `symora edit replace-body <파일> --symbol <경로>` |

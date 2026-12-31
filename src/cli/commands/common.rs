@@ -213,46 +213,44 @@ impl Anchor {
         })
     }
 
-    /// Disclosure hints for this anchor as a reachability-verdict endpoint (the
-    /// `--to` path query): the ambiguity hint (always) plus — when the endpoint
-    /// is not a listed symbol — a marker that the verdict about it is not
-    /// authoritative. `role` labels the endpoint, `remedy` how to fix it. A
-    /// `--to` query always returns a verdict, never an empty list; a
-    /// non-`Resolved` endpoint never coincides with a `found` verdict, so the
-    /// marker can attach unconditionally.
-    pub(crate) fn verdict_hints(&self, role: &str, root: &Path, remedy: &str) -> Vec<String> {
+    /// Disclosure hints for this anchor as an endpoint of the call chain
+    /// `callees --to` looks for: the ambiguity hint (always) plus, when the
+    /// endpoint is not a listed symbol, what that makes of the answer. `role`
+    /// labels the endpoint, `remedy` how to fix it. No chain is found from or
+    /// to an endpoint that is no declaration, so its hint attaches
+    /// unconditionally.
+    pub(crate) fn endpoint_hints(&self, role: &str, root: &Path, remedy: &str) -> Vec<String> {
         let mut hints: Vec<String> = self.hint.iter().cloned().collect();
         let at = self.describe(root);
         match self.resolution {
             AnchorResolution::Resolved if self.via_definition => hints.push(format!(
-                "{role} {at} is a usage of `{}`, declared at {}; the verdict is about that \
-                 declaration",
+                "{role} {at} is a usage of `{}`, declared at {}; the chain looked for is \
+                 that declaration's",
                 self.symbol.as_ref().map(|s| s.name.as_str()).unwrap_or_default(),
                 self.declared_at_described(root),
             )),
             AnchorResolution::Resolved => {}
             AnchorResolution::Binding if self.input_is_anchor() => hints.push(format!(
                 "{role} {at} is a binding the symbol tree does not list (a local, a parameter, a module, \
-                 a generated item, or a declaration the server's outline omits); the verdict is about \
-                 that binding"
+                 a generated item, or a declaration the server's outline omits); the chain looked for \
+                 is that binding's"
             )),
             AnchorResolution::Binding => hints.push(format!(
                 "{role} {at} denotes a binding the symbol tree does not list (a local, a \
                  parameter, a module, a generated item, or a declaration the server's outline \
-                 omits); the verdict is about that binding, anchored at its declaration {}",
+                 omits); the chain looked for is that binding's, anchored at its declaration {}",
                 self.declared_at_described(root),
             )),
             AnchorResolution::NotASymbol => hints.push(format!(
-                "{role} {at} is not a symbol; the reachability verdict is not authoritative — \
-                 {remedy}",
+                "{role} {at} is not a symbol, so finding no chain says nothing of it — {remedy}",
             )),
             AnchorResolution::Unavailable(Unresolved::ReadFailed) => hints.push(format!(
-                "{role} {at} could not be read to resolve a symbol; the reachability verdict \
-                 is not authoritative — retry, or {remedy}",
+                "{role} {at} could not be read to resolve a symbol, so finding no chain says \
+                 nothing of it — retry, or {remedy}",
             )),
             AnchorResolution::Unavailable(Unresolved::Loading) => hints.push(format!(
-                "{role} {at} could not be resolved: {LOADING}; the reachability verdict is not \
-                 authoritative — retry once it is warm, or {remedy}",
+                "{role} {at} could not be resolved: {LOADING}, so finding no chain says nothing \
+                 of it — retry once it is warm, or {remedy}",
             )),
         }
         hints
@@ -614,7 +612,7 @@ mod tests {
         let loading = AnchorResolution::Unavailable(Unresolved::Loading);
         for hint in [
             anchor(loading, None).anchor_hints(&root(), "references")[0].clone(),
-            anchor(loading, None).verdict_hints("--to target", &root(), "point --to at a symbol")
+            anchor(loading, None).endpoint_hints("--to target", &root(), "point --to at a symbol")
                 [0]
             .clone(),
         ] {
@@ -625,44 +623,41 @@ mod tests {
         }
     }
 
-    /// A `--to` endpoint that is a binding the tree does not list gets the
-    /// verdict about that binding, anchored at its declaration — not the
-    /// "not authoritative" marker, since the endpoint is exact.
+    /// A `--to` endpoint that is a binding the tree does not list is looked
+    /// for at its declaration: the position is exact, so the answer is about it.
     #[test]
-    fn verdict_hints_name_a_binding_endpoint() {
+    fn endpoint_hints_name_a_binding_endpoint() {
         let mut anchor = anchor(AnchorResolution::Binding, None);
         anchor.input.column = 30;
         anchor.input.column_explicit = true;
         anchor.line = 40;
         anchor.column = 9;
-        let hints = anchor.verdict_hints("--to target", &root(), "point --to at a declaration");
+        let hints = anchor.endpoint_hints("--to target", &root(), "point --to at a declaration");
         assert_eq!(hints.len(), 1);
         assert!(hints[0].contains("--to target src/lib.rs:42:30 denotes a binding"));
         assert!(hints[0].contains("anchored at its declaration src/lib.rs:40:9"));
-        assert!(!hints[0].contains("not authoritative"));
+        assert!(!hints[0].contains("says nothing of it"));
     }
 
-    /// The verdict shape distinguishes the same failure causes, but attaches
-    /// unconditionally (a `--to` query always returns a verdict).
     #[test]
-    fn verdict_hints_distinguish_not_a_symbol_from_unavailable() {
+    fn endpoint_hints_distinguish_not_a_symbol_from_unavailable() {
         assert!(
             anchor(AnchorResolution::Resolved, None)
-                .verdict_hints("from-position", &root(), "anchor at a declaration")
+                .endpoint_hints("from-position", &root(), "anchor at a declaration")
                 .is_empty()
         );
 
-        let not_sym = anchor(AnchorResolution::NotASymbol, None).verdict_hints(
+        let not_sym = anchor(AnchorResolution::NotASymbol, None).endpoint_hints(
             "--to target",
             &root(),
             "point --to at a declaration",
         );
         assert_eq!(not_sym.len(), 1);
         assert!(not_sym[0].contains("--to target src/lib.rs:42 is not a symbol"));
-        assert!(not_sym[0].contains("not authoritative"));
+        assert!(not_sym[0].contains("says nothing of it"));
 
         let unavail = anchor(AnchorResolution::Unavailable(Unresolved::ReadFailed), None)
-            .verdict_hints("from-position", &root(), "anchor at a declaration");
+            .endpoint_hints("from-position", &root(), "anchor at a declaration");
         assert!(unavail[0].contains("could not be read to resolve a symbol"));
         assert!(!unavail[0].contains("is not a symbol"));
     }

@@ -44,6 +44,7 @@ symora search symbols AuthService
 | What does this symbol do, and what does it touch? | `symora context <loc> --all` |
 | Who references it? | `symora refs <loc>` |
 | Who calls it? | `symora callers <loc>` |
+| Which calls lead from this function to that one? | `symora callees <loc> --to <loc>` |
 | What does a change to it reach? | `symora impact <loc>` |
 | What does my current diff reach, and which tests reference it? | `symora diff-impact` |
 | How do I replace one declaration? | `symora edit replace-body <file> --symbol <path>` |

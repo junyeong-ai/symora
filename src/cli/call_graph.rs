@@ -1,9 +1,9 @@
 //! Direction-parameterized call-graph traversal — the single BFS core
 //! shared by blast-radius impact analysis (incoming/upward) and downward
-//! reachability/path queries (outgoing). Walks the LSP call hierarchy up to
-//! `max_depth`, parallelising each frontier's round-trips, with a per-node
-//! fan-out cap. It keeps a predecessor map so a path between two nodes can be
-//! reconstructed, and surfaces the same honest lower-bound markers
+//! reachability/path queries (outgoing). Walks the LSP call hierarchy with
+//! each frontier's round-trips overlapped and a per-node fan-out cap. It
+//! keeps a predecessor map so a path between two nodes can be reconstructed,
+//! and surfaces the same honest lower-bound markers
 //! (`max_depth_reached`, `truncated`, `indexing`) the impact surface already
 //! relies on — it never synthesises an edge the language server did not
 //! return.
@@ -13,15 +13,20 @@
 //! first-writer-wins predecessor edges, and the reconstructed path are
 //! identical for a fixed source state — daemon and direct agree.
 
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
 
-use futures::future::join_all;
+use futures::StreamExt;
 
-use crate::constants::defaults::{CALL_GRAPH_MAX_NEIGHBORS_PER_NODE, IMPACT_DEFAULT_DEPTH};
+use crate::cli::analysis::runs_through_its_type;
+use crate::cli::utils::holder_of;
+use crate::constants::defaults::{CALL_GRAPH_MAX_NEIGHBORS_PER_NODE, SERVER_QUERY_CONCURRENCY};
 use crate::error::LspError;
-use crate::models::lsp::{CallHierarchyItem, IndexingDegradation};
-use crate::services::lsp::LspService;
+use crate::infra::ast::supertypes::supertypes_of_type;
+use crate::models::lsp::{CallHierarchyItem, Indexed, IndexingDegradation};
+use crate::models::symbol::{Language, SymbolKind};
+use crate::services::lsp::{LspService, helpers::is_project_source};
+use crate::services::symbols::SymbolExtractor;
 
 /// Traversal direction over the LSP call hierarchy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,20 +37,24 @@ pub enum Direction {
     Outgoing,
 }
 
-/// Bounds on a walk: how deep, and how many neighbours per node before the
-/// fan-out cap trips `truncated`. `max_neighbors_per_node` is named for the
-/// direction-neutral core; its default originates in the blast-radius tuning.
+/// Where a walk stops, short of the whole graph its anchor reaches.
 #[derive(Debug, Clone, Copy)]
-pub struct WalkConfig {
-    pub max_depth: u32,
+pub struct WalkConfig<'a> {
+    /// How many hops from the anchor; `None` leaves the graph itself and the
+    /// command's language-server budget as the only bounds.
+    pub max_depth: Option<u32>,
+    /// How many neighbours of one node before `truncated` is set.
     pub max_neighbors_per_node: usize,
+    /// The node looked for: the walk ends with the hop that reaches it.
+    pub until: Option<&'a NodeKey>,
 }
 
-impl Default for WalkConfig {
+impl Default for WalkConfig<'_> {
     fn default() -> Self {
         Self {
-            max_depth: IMPACT_DEFAULT_DEPTH,
+            max_depth: None,
             max_neighbors_per_node: CALL_GRAPH_MAX_NEIGHBORS_PER_NODE,
+            until: None,
         }
     }
 }
@@ -64,10 +73,12 @@ pub struct CallGraphWalk {
     /// depth reached.
     pub levels: Vec<Vec<CallHierarchyItem>>,
     /// First-writer-wins edge from each discovered node back to the node it
-    /// was reached through. The anchor has no entry.
+    /// was reached through. The anchor has one where the graph leads back to
+    /// it.
     pub predecessor: HashMap<NodeKey, NodeKey>,
-    /// Every node reached, including the anchor.
-    pub visited: HashSet<NodeKey>,
+    /// The anchor as such a cycle names it. It is no discovery, so no level
+    /// lists it.
+    pub anchor_again: Option<CallHierarchyItem>,
     /// The walk stopped at the depth cap with nodes on its last level whose
     /// own neighbours it did not ask for, so the graph past the cap is
     /// unknown and the discovered one a lower bound. A graph that ends
@@ -81,8 +92,7 @@ pub struct CallGraphWalk {
     pub indexing: Option<IndexingDegradation>,
     /// At least one hop's call-hierarchy request failed (LSP error/unavailable)
     /// and was treated as an empty neighbour set. The discovered graph — and any
-    /// "no path" verdict or count derived from it — is therefore a lower bound,
-    /// never an exhaustive negative.
+    /// count derived from it — is therefore a lower bound.
     pub failed_hops: bool,
     /// At least one of those failed because the command's `lsp.timeout_secs`
     /// budget ran out, which a larger budget, not a retry alone, reaches.
@@ -110,29 +120,21 @@ impl CallGraphWalk {
 
     /// Reconstruct the shortest discovered path from `anchor` to `target` as
     /// the ordered node keys from the first hop through `target` (the anchor
-    /// itself is excluded). Returns `None` when `target` was not reached.
+    /// itself is excluded, unless the path leads back to it). Returns `None`
+    /// when `target` was not reached.
     ///
     /// The path is shortest because BFS assigns each node its first
     /// (shallowest) predecessor, and deterministic because the frontier and
-    /// neighbour orders are sorted during the walk. A visited node always has
-    /// a predecessor chain back to the anchor; if that chain cannot be
-    /// followed (it never should), `None` is returned rather than a partial
-    /// path — a fabricated chain would be plausible-but-wrong.
+    /// neighbour orders are sorted during the walk.
     pub fn path_to(&self, anchor: &NodeKey, target: &NodeKey) -> Option<Vec<NodeKey>> {
-        if target == anchor || !self.visited.contains(target) {
-            return None;
-        }
         let mut chain = vec![target.clone()];
-        let mut current = target.clone();
-        while let Some(prev) = self.predecessor.get(&current) {
-            if prev == anchor {
-                chain.reverse();
-                return Some(chain);
-            }
-            chain.push(prev.clone());
-            current = prev.clone();
+        let mut reached_from = self.predecessor.get(target)?;
+        while reached_from != anchor {
+            chain.push(reached_from.clone());
+            reached_from = self.predecessor.get(reached_from)?;
         }
-        None
+        chain.reverse();
+        Some(chain)
     }
 }
 
@@ -144,22 +146,95 @@ pub(crate) fn key_of(item: &CallHierarchyItem) -> NodeKey {
     )
 }
 
-/// Walk the call hierarchy from `anchor` in `direction`, breadth-first, up to
-/// `cfg.max_depth`. Returns the discovered graph with honest lower-bound
+/// What a node calls. Python runs a class's constructor where the class is
+/// called, and its server gives that call as one of the class, which calls
+/// nothing itself: such a node's calls are its constructors'.
+async fn calls_of(
+    lsp: &dyn LspService,
+    root: &Path,
+    node: &NodeKey,
+    kind: Option<SymbolKind>,
+) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError> {
+    let constructors = match kind {
+        Some(SymbolKind::Class) if Language::from_path(&node.0) == Language::Python => {
+            constructors_of(lsp, root, node).await?
+        }
+        _ => Vec::new(),
+    };
+    if constructors.is_empty() {
+        return lsp.outgoing_calls(&node.0, node.1, node.2).await;
+    }
+    let mut calls = Indexed::complete(Vec::new());
+    for (file, line, column) in &constructors {
+        let more = lsp.outgoing_calls(file, *line, *column).await?;
+        calls.indexing = calls.indexing.max(more.indexing);
+        calls.data.extend(more.data);
+    }
+    Ok(calls)
+}
+
+/// Where the constructors calling a Python class runs are declared: in the
+/// class or, where it declares none, in the nearest class of the project it
+/// inherits one from. None where that lies outside the project.
+async fn constructors_of(
+    lsp: &dyn LspService,
+    root: &Path,
+    class: &NodeKey,
+) -> Result<Vec<NodeKey>, LspError> {
+    let mut seen: HashSet<NodeKey> = HashSet::new();
+    let mut pending = VecDeque::from([class.clone()]);
+    while let Some(at) = pending.pop_front() {
+        let (file, line, column) = &at;
+        if !is_project_source(file, root) || !seen.insert(at.clone()) {
+            continue;
+        }
+        let content = std::fs::read_to_string(file)?;
+        let members = SymbolExtractor::shared().extract_members(file, &content, Language::Python);
+        let own: Vec<NodeKey> = members
+            .iter()
+            .filter(|member| runs_through_its_type(Language::Python, &member.name))
+            .map(|member| (member.location.line, member.location.column))
+            .filter(|(member_line, member_column)| {
+                holder_of(&members, *member_line, *member_column).is_some_and(|holder| {
+                    (holder.location.line, holder.location.column) == (*line, *column)
+                })
+            })
+            .map(|(line, column)| (file.clone(), line, column))
+            .collect();
+        if !own.is_empty() {
+            return Ok(own);
+        }
+        let above = supertypes_of_type(&content, Language::Python, *line, *column);
+        for name in above.into_iter().flat_map(|above| above.names) {
+            let definition = lsp.goto_definition(file, name.line, name.column).await?;
+            pending.extend(definition.data.map(|definition| {
+                let at = definition.location;
+                (at.file, at.line, at.column)
+            }));
+        }
+    }
+    Ok(Vec::new())
+}
+
+/// Walk the call hierarchy from `anchor` in `direction`, breadth-first, as far
+/// as `cfg` lets it. A node that is not the project's own source is found but
+/// not walked past: a library's calls lead into the library, never back to the
+/// project under `root`. Returns the discovered graph with honest lower-bound
 /// markers — never an over-approximation.
 pub async fn walk(
     lsp: &dyn LspService,
+    root: &Path,
     anchor: NodeKey,
     direction: Direction,
-    cfg: &WalkConfig,
+    cfg: &WalkConfig<'_>,
 ) -> CallGraphWalk {
-    let max_depth = cfg.max_depth.max(1);
     let mut visited: HashSet<NodeKey> = HashSet::new();
     visited.insert(anchor.clone());
 
     let mut predecessor: HashMap<NodeKey, NodeKey> = HashMap::new();
-    let mut frontier: Vec<NodeKey> = vec![anchor];
-    let mut levels: Vec<Vec<CallHierarchyItem>> = Vec::with_capacity(max_depth as usize);
+    let mut anchor_again: Option<CallHierarchyItem> = None;
+    let mut frontier: Vec<(NodeKey, Option<SymbolKind>)> = vec![(anchor.clone(), None)];
+    let mut levels: Vec<Vec<CallHierarchyItem>> = Vec::new();
     let mut max_depth_reached = false;
     let mut truncated = false;
     let mut failed_hops = false;
@@ -169,26 +244,26 @@ pub async fn walk(
     // landing mid-walk must not strip that.
     let mut indexing: Option<IndexingDegradation> = None;
 
-    for depth in 1..=max_depth {
+    for depth in 1.. {
         // Deterministic frontier order so the predecessor first-writer-wins
         // assignment and the reconstructed path are reproducible.
-        frontier.sort();
+        frontier.sort_by(|(a, _), (b, _)| a.cmp(b));
 
-        let neighbors_per_node = join_all(frontier.iter().map(|(f, l, c)| {
-            let (f, l, c) = (f.clone(), *l, *c);
-            async move {
+        let neighbors_per_node: Vec<_> = futures::stream::iter(&frontier)
+            .map(|(node, kind)| async move {
                 match direction {
-                    Direction::Incoming => lsp.incoming_calls(&f, l, c).await,
-                    Direction::Outgoing => lsp.outgoing_calls(&f, l, c).await,
+                    Direction::Incoming => lsp.incoming_calls(&node.0, node.1, node.2).await,
+                    Direction::Outgoing => calls_of(lsp, root, node, *kind).await,
                 }
-            }
-        }))
-        .await;
+            })
+            .buffered(SERVER_QUERY_CONCURRENCY)
+            .collect()
+            .await;
 
         let mut level_items: Vec<CallHierarchyItem> = Vec::new();
-        let mut next_frontier: Vec<NodeKey> = Vec::new();
+        let mut next_frontier: Vec<(NodeKey, Option<SymbolKind>)> = Vec::new();
 
-        for (parent, neighbors) in frontier.iter().zip(neighbors_per_node) {
+        for ((parent, _), neighbors) in frontier.iter().zip(neighbors_per_node) {
             let mut items = match neighbors {
                 Ok(indexed) => {
                     indexing = indexing.max(indexed.indexing);
@@ -196,8 +271,7 @@ pub async fn walk(
                 }
                 // A failed hop is treated as empty so the walk can continue, but
                 // it is NOT a genuine empty neighbour set — flag it so a derived
-                // verdict or count degrades to a lower bound rather than an
-                // exhaustive "no path".
+                // count degrades to a lower bound.
                 Err(error) => {
                     failed_hops = true;
                     hops_timed_out |= matches!(error, LspError::Timeout(_));
@@ -213,29 +287,31 @@ pub async fn walk(
             for item in items.into_iter().take(cfg.max_neighbors_per_node) {
                 let key = key_of(&item);
                 if !visited.insert(key.clone()) {
+                    if key == anchor && anchor_again.is_none() {
+                        predecessor.insert(key, parent.clone());
+                        anchor_again = Some(item);
+                    }
                     continue;
                 }
                 predecessor.insert(key.clone(), parent.clone());
-                if depth < max_depth {
-                    next_frontier.push(key);
+                if is_project_source(&item.location.file, root) {
+                    next_frontier.push((key, Some(item.kind)));
                 }
                 level_items.push(item);
             }
         }
 
-        let level_count = level_items.len();
         levels.push(level_items);
 
-        // The final level's neighbours are never asked for, so whether any
-        // lie past the cap is unknown and a non-empty final level counts as
-        // reaching it. (The frontier guard above never queues final-depth
-        // nodes, so this is decided from the discovered count, not the
-        // frontier.)
-        if depth == max_depth {
-            max_depth_reached = level_count > 0;
+        if next_frontier.is_empty() || cfg.until.is_some_and(|node| predecessor.contains_key(node))
+        {
             break;
         }
-        if next_frontier.is_empty() {
+        // The final level's neighbours are never asked for, so whether any lie
+        // past the depth is unknown, and a node left to ask counts as reaching
+        // it.
+        if cfg.max_depth.is_some_and(|max| depth >= max) {
+            max_depth_reached = true;
             break;
         }
         frontier = next_frontier;
@@ -244,7 +320,7 @@ pub async fn walk(
     CallGraphWalk {
         levels,
         predecessor,
-        visited,
+        anchor_again,
         max_depth_reached,
         truncated,
         indexing,
@@ -459,25 +535,36 @@ mod tests {
         cfg: WalkConfig,
     ) -> CallGraphWalk {
         let stub = CallGraphStub::outgoing(outgoing);
-        tokio_test::block_on(walk(&stub, anchor(), Direction::Outgoing, &cfg))
+        tokio_test::block_on(walk(
+            &stub,
+            Path::new(""),
+            anchor(),
+            Direction::Outgoing,
+            &cfg,
+        ))
     }
 
     #[test]
     fn swallowed_interior_hop_error_sets_failed_hops() {
         // anchor (10,5) -> node_20 (20,1); node_20's own outgoing hop errors,
         // so the walk cannot see past it. The result must be flagged a lower
-        // bound (`failed_hops`) rather than a clean, exhaustive empty — that is
-        // what stops a derived verdict from claiming an absolute "no path".
+        // bound (`failed_hops`) rather than a clean, exhaustive empty.
         let mut outgoing = HashMap::new();
         outgoing.insert((10, 5), vec![node(20)]);
         let mut stub = CallGraphStub::outgoing(outgoing);
         stub.errors.insert((20, 1));
         // Depth > 1 so the walk actually issues node_20's (erroring) hop.
         let cfg = WalkConfig {
-            max_depth: 3,
+            max_depth: Some(3),
             ..Default::default()
         };
-        let errored = tokio_test::block_on(walk(&stub, anchor(), Direction::Outgoing, &cfg));
+        let errored = tokio_test::block_on(walk(
+            &stub,
+            Path::new(""),
+            anchor(),
+            Direction::Outgoing,
+            &cfg,
+        ));
         assert!(
             errored.failed_hops,
             "a swallowed hop error must set the failed_hops lower-bound marker"
@@ -489,7 +576,7 @@ mod tests {
         let clean_walk = walk_outgoing(
             clean,
             WalkConfig {
-                max_depth: 3,
+                max_depth: Some(3),
                 ..Default::default()
             },
         );
@@ -502,7 +589,7 @@ mod tests {
     #[test]
     fn a_hop_the_budget_ran_out_on_is_named_as_such() {
         let cfg = WalkConfig {
-            max_depth: 3,
+            max_depth: Some(3),
             ..Default::default()
         };
         let walked = |timed_out: bool| {
@@ -513,7 +600,13 @@ mod tests {
                 true => stub.timeouts.insert((20, 1)),
                 false => stub.errors.insert((20, 1)),
             };
-            tokio_test::block_on(walk(&stub, anchor(), Direction::Outgoing, &cfg))
+            tokio_test::block_on(walk(
+                &stub,
+                Path::new(""),
+                anchor(),
+                Direction::Outgoing,
+                &cfg,
+            ))
         };
 
         let spent = walked(true);
@@ -545,6 +638,7 @@ mod tests {
         };
         let out = tokio_test::block_on(walk(
             &stub,
+            Path::new(""),
             anchor(),
             Direction::Outgoing,
             &WalkConfig::default(),
@@ -554,6 +648,7 @@ mod tests {
 
         let inc = tokio_test::block_on(walk(
             &stub,
+            Path::new(""),
             anchor(),
             Direction::Incoming,
             &WalkConfig::default(),
@@ -568,8 +663,9 @@ mod tests {
         let out = walk_outgoing(
             outgoing,
             WalkConfig {
-                max_depth: 1,
+                max_depth: Some(1),
                 max_neighbors_per_node: 2,
+                ..Default::default()
             },
         );
         assert_eq!(out.levels[0].len(), 2);
@@ -588,8 +684,9 @@ mod tests {
         let bounded = walk_outgoing(
             outgoing.clone(),
             WalkConfig {
-                max_depth: 1,
+                max_depth: Some(1),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert!(bounded.max_depth_reached, "depth cap hit with a node found");
@@ -598,8 +695,9 @@ mod tests {
         let exhausted = walk_outgoing(
             outgoing,
             WalkConfig {
-                max_depth: 3,
+                max_depth: Some(3),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         assert!(
@@ -625,8 +723,9 @@ mod tests {
             let out = walk_outgoing(
                 outgoing.clone(),
                 WalkConfig {
-                    max_depth: 5,
+                    max_depth: Some(5),
                     max_neighbors_per_node: 8,
+                    ..Default::default()
                 },
             );
             let chain = out.path_to(&anchor(), &target).expect("target reachable");
@@ -637,6 +736,67 @@ mod tests {
         assert_eq!(seen.into_iter().next().unwrap(), vec![20, 40]);
     }
 
+    /// With no depth given the graph alone ends the walk, or the hop that
+    /// reaches the node looked for: nothing past it is asked, which the
+    /// failure waiting there would show.
+    #[test]
+    fn a_walk_ends_with_the_node_it_looks_for() {
+        let chain: Vec<u32> = (2..=9).map(|n| n * 10).collect();
+        let mut outgoing = HashMap::from([((10, 5), vec![node(20)])]);
+        for hop in chain.windows(2) {
+            outgoing.insert((hop[0], 1), vec![node(hop[1])]);
+        }
+        let mut stub = CallGraphStub::outgoing(outgoing);
+        stub.errors.insert((90, 1));
+        let to = |line| {
+            let target: NodeKey = (PathBuf::from("src/lib.rs"), line, 1);
+            let cfg = WalkConfig {
+                until: Some(&target),
+                ..Default::default()
+            };
+            let walked = tokio_test::block_on(walk(
+                &stub,
+                Path::new(""),
+                anchor(),
+                Direction::Outgoing,
+                &cfg,
+            ));
+            let hops = walked.path_to(&anchor(), &target).map(|path| path.len());
+            (hops, walked.failed_hops, walked.max_depth_reached)
+        };
+        assert_eq!(to(90), (Some(8), false, false));
+        assert_eq!(to(999), (None, true, false));
+    }
+
+    /// A library's callable is found and not walked past, whether it lies
+    /// outside the project or in a dependency directory under its root.
+    #[test]
+    fn a_library_is_not_walked_into() {
+        let at = |file: &str, line: u32| {
+            let mut item = node(line);
+            item.location.file = PathBuf::from(file);
+            item
+        };
+        let mut stub = CallGraphStub::outgoing(HashMap::from([(
+            (10, 5),
+            vec![
+                at("/usr/lib/std.rs", 20),
+                at("/repo/node_modules/dep/index.js", 30),
+                at("/repo/src/lib.rs", 40),
+            ],
+        )]));
+        stub.errors.extend([(20, 1), (30, 1)]);
+        let walked = tokio_test::block_on(walk(
+            &stub,
+            Path::new("/repo"),
+            anchor(),
+            Direction::Outgoing,
+            &WalkConfig::default(),
+        ));
+        assert_eq!(walked.levels[0].len(), 3);
+        assert!(!walked.failed_hops, "a library's callable was asked about");
+    }
+
     #[test]
     fn path_to_unreached_target_is_none() {
         let mut outgoing = HashMap::new();
@@ -644,13 +804,42 @@ mod tests {
         let out = walk_outgoing(
             outgoing,
             WalkConfig {
-                max_depth: 3,
+                max_depth: Some(3),
                 max_neighbors_per_node: 8,
+                ..Default::default()
             },
         );
         let missing: NodeKey = (PathBuf::from("src/lib.rs"), 999, 1);
         assert!(out.path_to(&anchor(), &missing).is_none());
-        // The anchor itself is never a path.
         assert!(out.path_to(&anchor(), &anchor()).is_none());
+    }
+
+    /// A function that calls itself, or is called by one it calls, is reached
+    /// from itself. It is still no discovery of the walk, so what counts the
+    /// levels does not count it.
+    #[test]
+    fn a_cycle_is_a_path_back_to_the_anchor() {
+        let back = || {
+            let mut item = node(10);
+            item.location.column = 5;
+            item
+        };
+        for (outgoing, hops) in [
+            (HashMap::from([((10, 5), vec![back()])]), 1),
+            (
+                HashMap::from([((10, 5), vec![node(20)]), ((20, 1), vec![back()])]),
+                2,
+            ),
+        ] {
+            let target = anchor();
+            let cfg = WalkConfig {
+                until: Some(&target),
+                ..Default::default()
+            };
+            let out = walk_outgoing(outgoing, cfg);
+            let path = out.path_to(&anchor(), &target).expect("a cycle");
+            assert_eq!((path.len(), path.last()), (hops, Some(&target)));
+            assert_eq!(out.levels.iter().flatten().count(), hops - 1);
+        }
     }
 }
