@@ -443,7 +443,7 @@ fn is_hidden_component(component: Component<'_>) -> bool {
 /// Whether a single path *component* name matches the default ignore set. A
 /// directory/file-name matcher, not a full-path substring matcher — callers
 /// apply it per component so a file named `targets.rs` is not caught by `target`.
-pub(crate) fn matches_default_pattern(name: &str) -> bool {
+fn matches_default_pattern(name: &str) -> bool {
     DEFAULT_IGNORE_PATTERNS.iter().any(|p| {
         if let Some(suffix) = p.strip_prefix('*') {
             name.ends_with(suffix)

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::collections::HashSet;
 
 use crate::error::LspError;
-use crate::infra::file_filter::{FileFilter, matches_default_pattern};
+use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding, error_codes};
 use crate::infra::lsp::{
     LspClient, LspFeature, LspManager, SupportLevel, get_alternative_suggestion, get_support_level,
@@ -362,48 +362,56 @@ pub fn dedup_symbols(symbols: Vec<Symbol>) -> Vec<Symbol> {
         .collect()
 }
 
-/// Source-priority tier for a navigation candidate, best first. `Vendored`
-/// is inside the project but under an ignored component (`vendor/`,
-/// `node_modules/`, `target/`, …); `External` is outside the project root
-/// entirely.
+/// Source-priority tier for a navigation candidate, best first. `Ignored` is
+/// inside the project but left out of it by its ignore rules (`node_modules/`,
+/// `target/`, …); `External` is outside the project root entirely.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum DefinitionTier {
-    InProjectSource,
-    Vendored,
+enum SourceTier {
+    Project,
+    Ignored,
     External,
 }
 
-fn definition_tier(path: &Path, project_root: &Path) -> DefinitionTier {
-    let Ok(relative) = path.strip_prefix(project_root) else {
-        return DefinitionTier::External;
-    };
-    // Component-wise on purpose: the shared ignore patterns match directory
-    // names (`target`, `vendor`), not full-path substrings — a file named
-    // `targets.rs` must not be demoted.
-    let vendored = relative.components().any(|c| {
-        matches!(c, std::path::Component::Normal(name)
-            if name.to_str().is_some_and(matches_default_pattern))
-    });
-    if vendored {
-        DefinitionTier::Vendored
-    } else {
-        DefinitionTier::InProjectSource
-    }
+/// Which files are source of the project itself, rather than a dependency or a
+/// build output kept under its root or a file outside it: those its ignore
+/// rules leave, so that a server's answer and a walk of the tree agree. Hidden
+/// ones count, since a server that names one has read it as source.
+pub(crate) struct ProjectSource {
+    root: PathBuf,
+    rules: FileFilter,
 }
 
-/// Whether `path` is source of the project itself, rather than a dependency
-/// or a build output kept under its root or a file outside it.
-pub(crate) fn is_project_source(path: &Path, project_root: &Path) -> bool {
-    definition_tier(path, project_root) == DefinitionTier::InProjectSource
+impl ProjectSource {
+    pub(crate) fn of(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            rules: FileFilter::for_paths(root, vec![root.to_path_buf()]),
+        }
+    }
+
+    pub(crate) fn holds(&self, path: &Path) -> bool {
+        self.tier(path) == SourceTier::Project
+    }
+
+    fn tier(&self, path: &Path) -> SourceTier {
+        if !path.starts_with(&self.root) {
+            SourceTier::External
+        } else if self.rules.is_ignored(path) {
+            SourceTier::Ignored
+        } else {
+            SourceTier::Project
+        }
+    }
 }
 
 pub(super) fn filter_locations_within_project(
     locations: Vec<Location>,
     project_root: &Path,
 ) -> Vec<Location> {
+    let source = ProjectSource::of(project_root);
     locations
         .into_iter()
-        .filter(|loc| is_project_source(&loc.file, project_root))
+        .filter(|location| source.holds(&location.file))
         .collect()
 }
 
@@ -417,13 +425,11 @@ pub(super) fn select_best_definition<'a>(
     uris: impl IntoIterator<Item = &'a str>,
     project_root: &Path,
 ) -> Option<usize> {
+    let source = ProjectSource::of(project_root);
     // On ties `min_by_key` keeps the first candidate, preserving server order.
     uris.into_iter()
         .enumerate()
-        .min_by_key(|(_, uri)| {
-            let tier = definition_tier(&uri_to_path(uri), project_root);
-            (tier, uri.ends_with(".d.ts"))
-        })
+        .min_by_key(|(_, uri)| (source.tier(&uri_to_path(uri)), uri.ends_with(".d.ts")))
         .map(|(index, _)| index)
 }
 
@@ -566,38 +572,6 @@ mod tests {
     }
 
     #[test]
-    fn definition_tier_classifies_per_component_not_substring() {
-        let root = Path::new("/proj");
-        assert_eq!(
-            definition_tier(Path::new("/proj/src/lib.rs"), root),
-            DefinitionTier::InProjectSource
-        );
-        // Vendored directory components, across languages.
-        for vendored in [
-            "/proj/vendor/dep/lib.go",
-            "/proj/.venv/lib/site.py",
-            "/proj/node_modules/dep/index.js",
-            "/proj/target/debug/gen.rs",
-        ] {
-            assert_eq!(
-                definition_tier(Path::new(vendored), root),
-                DefinitionTier::Vendored,
-                "{vendored}"
-            );
-        }
-        // A file *named* like a pattern is not a directory component match…
-        assert_eq!(
-            definition_tier(Path::new("/proj/src/targets.rs"), root),
-            DefinitionTier::InProjectSource
-        );
-        // …and anything outside the root is external.
-        assert_eq!(
-            definition_tier(Path::new("/usr/lib/go/fmt/print.go"), root),
-            DefinitionTier::External
-        );
-    }
-
-    #[test]
     fn select_best_definition_prefers_in_project_source_for_any_language() {
         let root = Path::new("/proj");
         let uris = [
@@ -633,18 +607,35 @@ mod tests {
         assert_eq!(select_best_definition(uris, root), Some(1));
     }
 
+    /// A directory named as a build output is source where the project's own
+    /// rules leave it, and only there.
     #[test]
-    fn filter_locations_keeps_only_in_project_source() {
-        let root = Path::new("/proj");
-        let locations = vec![
-            Location::point(PathBuf::from("/proj/src/lib.rs"), 1, 1),
-            Location::point(PathBuf::from("/proj/vendor/dep/lib.go"), 1, 1),
-            Location::point(PathBuf::from("/proj/dist/bundle.js"), 1, 1),
-            Location::point(PathBuf::from("/elsewhere/lib.rs"), 1, 1),
-        ];
-        let kept = filter_locations_within_project(locations, root);
-        assert_eq!(kept.len(), 1);
-        assert_eq!(kept[0].file, PathBuf::from("/proj/src/lib.rs"));
+    fn filter_locations_keeps_what_the_projects_ignore_rules_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let kept = || -> Vec<String> {
+            let locations = [
+                "src/targets.rs",
+                "packages/env/a.ts",
+                "out/a.js",
+                ".config/a.ts",
+            ]
+            .iter()
+            .map(|file| root.join(file))
+            .chain([PathBuf::from("/elsewhere/lib.rs")])
+            .map(|file| Location::point(file, 1, 1))
+            .collect();
+            filter_locations_within_project(locations, root)
+                .iter()
+                .map(|kept| kept.file.strip_prefix(root).unwrap().display().to_string())
+                .collect()
+        };
+        assert_eq!(kept(), ["src/targets.rs", ".config/a.ts"]);
+        std::fs::write(root.join(".gitignore"), "out/\n").unwrap();
+        assert_eq!(
+            kept(),
+            ["src/targets.rs", "packages/env/a.ts", ".config/a.ts"]
+        );
     }
 
     /// Bytes that are not UTF-8 text are named as that, not reported as a

@@ -32,7 +32,7 @@ use crate::cli::utils::shell_arg;
 use crate::cli::{LocationArg, ParsedLocation};
 use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions, IndexingDegradation};
 use crate::models::symbol::Symbol;
-use crate::services::lsp::helpers::is_project_source;
+use crate::services::lsp::helpers::ProjectSource;
 
 #[derive(Args, Debug)]
 pub struct CalleesArgs {
@@ -204,7 +204,8 @@ async fn execute_reach(app: &App, loc: LocationArg, depth: u32, limit: usize) ->
     // The project's own callables lead, each part nearest first, so a cut
     // list loses the library's before them.
     let mut reachable: Vec<&CallHierarchyItem> = walk.levels.iter().flatten().collect();
-    reachable.sort_by_key(|callee| !is_project_source(&callee.location.file, ctx.root()));
+    let source = ProjectSource::of(ctx.root());
+    reachable.sort_by_key(|callee| !source.holds(&callee.location.file));
     let total = reachable.len();
     let items: Vec<CallHierarchyOutput> = reachable
         .iter()

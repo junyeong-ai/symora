@@ -25,7 +25,7 @@ use crate::error::LspError;
 use crate::infra::ast::supertypes::supertypes_of_type;
 use crate::models::lsp::{CallHierarchyItem, Indexed, IndexingDegradation};
 use crate::models::symbol::{Language, SymbolKind};
-use crate::services::lsp::{LspService, helpers::is_project_source};
+use crate::services::lsp::{LspService, helpers::ProjectSource};
 use crate::services::symbols::SymbolExtractor;
 
 /// Traversal direction over the LSP call hierarchy.
@@ -181,11 +181,12 @@ async fn constructors_of(
     root: &Path,
     class: &NodeKey,
 ) -> Result<Vec<NodeKey>, LspError> {
+    let source = ProjectSource::of(root);
     let mut seen: HashSet<NodeKey> = HashSet::new();
     let mut pending = VecDeque::from([class.clone()]);
     while let Some(at) = pending.pop_front() {
         let (file, line, column) = &at;
-        if !is_project_source(file, root) || !seen.insert(at.clone()) {
+        if !source.holds(file) || !seen.insert(at.clone()) {
             continue;
         }
         let content = std::fs::read_to_string(file)?;
@@ -228,6 +229,7 @@ pub async fn walk(
     direction: Direction,
     cfg: &WalkConfig<'_>,
 ) -> CallGraphWalk {
+    let source = ProjectSource::of(root);
     let mut visited: HashSet<NodeKey> = HashSet::new();
     visited.insert(anchor.clone());
 
@@ -294,7 +296,7 @@ pub async fn walk(
                     continue;
                 }
                 predecessor.insert(key.clone(), parent.clone());
-                if is_project_source(&item.location.file, root) {
+                if source.holds(&item.location.file) {
                     next_frontier.push((key, Some(item.kind)));
                 }
                 level_items.push(item);
