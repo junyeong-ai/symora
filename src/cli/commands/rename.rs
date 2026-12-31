@@ -37,7 +37,8 @@ pub struct RenameArgs {
 
     /// Apply although the language server cannot confirm workspace readiness
     /// (`indexing: unconfirmed`), after reviewing a `--dry-run`; the response
-    /// keeps the marker. A readiness wait that timed out is still refused.
+    /// keeps the marker. A readiness wait that timed out and an answer that
+    /// leaves files out (`indexing: partial`) are still refused.
     #[arg(long)]
     pub accept_unconfirmed: bool,
 }
