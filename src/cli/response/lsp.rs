@@ -114,10 +114,21 @@ pub struct DiagnosticOutput {
     pub source: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// The declarations the server says the diagnostic follows from: the
+    /// function an argument does not fit, the property an object lacks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedOutput>,
 }
 
-impl From<&crate::models::diagnostic::Diagnostic> for DiagnosticOutput {
-    fn from(d: &crate::models::diagnostic::Diagnostic) -> Self {
+#[derive(Debug, Serialize)]
+pub struct RelatedOutput {
+    pub message: String,
+    #[serde(flatten)]
+    pub location: LocationOutput,
+}
+
+impl DiagnosticOutput {
+    pub fn of(d: &crate::models::diagnostic::Diagnostic, root: &Path) -> Self {
         Self {
             severity: d.severity.to_string(),
             message: d.message.clone(),
@@ -128,6 +139,14 @@ impl From<&crate::models::diagnostic::Diagnostic> for DiagnosticOutput {
             code: d.code.clone(),
             source: d.source.clone(),
             tags: d.tags.iter().map(|t| t.to_string()).collect(),
+            related: d
+                .related_information
+                .iter()
+                .map(|related| RelatedOutput {
+                    message: related.message.clone(),
+                    location: LocationOutput::from_location(&related.location, root),
+                })
+                .collect(),
         }
     }
 }

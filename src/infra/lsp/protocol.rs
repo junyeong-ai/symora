@@ -290,8 +290,6 @@ pub struct TextDocumentClientCapabilities {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_symbol: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code_action: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub code_lens: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub document_link: Option<Value>,

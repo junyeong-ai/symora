@@ -281,15 +281,6 @@ impl LspService for DaemonLspService {
         ))
     }
 
-    async fn quick_fixes(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<String>, LspError> {
-        parse(self.client.quick_fixes(file, line, column).await?)
-    }
-
     /// Forward the post-edit note to the daemon, where the caches and
     /// overlays live. Best-effort by contract: a daemon that is not
     /// running has nothing to catch up, and a forwarding failure must

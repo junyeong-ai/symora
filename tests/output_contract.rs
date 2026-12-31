@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use insta::assert_json_snapshot;
 use serde_json::json;
 use symora::cli::blast_radius::{BlastRadius, DepthBucket};
-use symora::cli::commands::diagnostics::{DiagnosticsOutput, EnhancedDiagnostic};
+use symora::cli::commands::diagnostics::DiagnosticsOutput;
 use symora::cli::commands::diff_impact::{
     ChangeType, ChangedSymbolImpact, DeletionResolution, DiffImpactOutput,
 };
@@ -26,8 +26,8 @@ use symora::cli::response::disclosure::{Cap, with_cap};
 use symora::cli::response::{
     AffectedFileOutput, CallHierarchyOutput, CoverageGap, Cutting, DefinitionOutput,
     DiagnosticOutput, EditOutput, FileChangeOutput, HoverOutput, ImpactOutput, LineRange,
-    LocationOutput, PositionOutput, RefOutput, Section, ServerStatusOutput, SymbolOutput,
-    TargetOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
+    LocationOutput, PositionOutput, RefOutput, RelatedOutput, Section, ServerStatusOutput,
+    SymbolOutput, TargetOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
 };
 use symora::models::diagnostic::DiagnosticsStatus;
 use symora::models::lsp::{CallHierarchyItem, IndexingDegradation};
@@ -468,6 +468,7 @@ fn diagnostic_output_full() {
         code: Some("E0308".to_string()),
         source: Some("rust-analyzer".to_string()),
         tags: vec!["unnecessary".to_string()],
+        related: vec![],
     };
     assert_json_snapshot!(out);
 }
@@ -477,21 +478,20 @@ fn diagnostics_output_flattened_section_with_status() {
     let out = DiagnosticsOutput {
         file: "src/main.rs".to_string(),
         status: DiagnosticsStatus::Unconfirmed,
-        diagnostics: Section::new(vec![EnhancedDiagnostic {
-            base: DiagnosticOutput {
-                severity: "error".to_string(),
-                message: "type mismatch".to_string(),
-                line: 30,
-                column: 8,
-                end_line: 30,
-                end_column: 16,
-                code: Some("E0308".to_string()),
-                source: Some("rust-analyzer".to_string()),
-                tags: vec![],
-            },
-            context: vec![],
-            suggestions: vec![],
-            suggestions_status: None,
+        diagnostics: Section::new(vec![DiagnosticOutput {
+            severity: "error".to_string(),
+            message: "type mismatch".to_string(),
+            line: 30,
+            column: 8,
+            end_line: 30,
+            end_column: 16,
+            code: Some("E0308".to_string()),
+            source: Some("rust-analyzer".to_string()),
+            tags: vec![],
+            related: vec![RelatedOutput {
+                message: "function defined here".to_string(),
+                location: sample_location(12, 4),
+            }],
         }]),
     };
     assert_json_snapshot!(out);

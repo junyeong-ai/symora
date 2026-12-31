@@ -141,15 +141,6 @@ impl LspService for DeterministicLspService {
         declined()
     }
 
-    async fn quick_fixes(
-        &self,
-        _file: &Path,
-        _line: u32,
-        _column: u32,
-    ) -> Result<Vec<String>, LspError> {
-        declined()
-    }
-
     async fn shutdown(&self) {
         self.inner.shutdown().await;
     }
@@ -231,6 +222,5 @@ mod tests {
             "outgoing_calls",
             s.outgoing_calls(f, 1, 1).await.map(|_| ()),
         );
-        declined_by("quick_fixes", s.quick_fixes(f, 1, 1).await.map(|_| ()));
     }
 }

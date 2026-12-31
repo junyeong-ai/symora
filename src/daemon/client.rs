@@ -632,7 +632,6 @@ impl DaemonClient {
         incoming_calls => methods::INCOMING_CALLS,
         outgoing_calls => methods::OUTGOING_CALLS,
         prepare_rename => methods::PREPARE_RENAME,
-        quick_fixes => methods::QUICK_FIXES,
     }
 
     // File-based LSP Operations

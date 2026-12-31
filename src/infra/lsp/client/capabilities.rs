@@ -108,12 +108,6 @@ pub(super) fn client_capabilities(language: Language, file_watching: bool) -> Cl
             "tagSupport": { "valueSet": [1] },
             "labelSupport": true
         })),
-        code_action: Some(serde_json::json!({
-            "dynamicRegistration": false,
-            "codeActionLiteralSupport": {
-                "codeActionKind": { "valueSet": ["", "quickfix"] }
-            }
-        })),
         code_lens: Some(serde_json::json!({
             "dynamicRegistration": false
         })),

@@ -23,8 +23,6 @@ pub enum LspFeature {
     IncomingCalls,
     /// callHierarchy/outgoingCalls
     OutgoingCalls,
-    /// textDocument/codeAction
-    CodeActions,
 }
 
 impl LspFeature {
@@ -41,7 +39,6 @@ impl LspFeature {
             Self::Rename => "rename",
             Self::IncomingCalls => "incoming calls",
             Self::OutgoingCalls => "outgoing calls",
-            Self::CodeActions => "code actions",
         }
     }
 }
@@ -154,9 +151,6 @@ fn default_alternative(feature: LspFeature) -> &'static str {
         Hover => "Try: symora search symbols \"<symbol>\" --signature",
         Diagnostics => "Run the project's own compiler or linter for the file's diagnostics.",
         Rename => "Find its occurrences with: rg -nwF \"<symbol>\"",
-        CodeActions => {
-            "Make the change by declaration: symora edit replace-body <location> --body - --dry-run"
-        }
     }
 }
 
@@ -187,7 +181,6 @@ mod tests {
             Rename,
             IncomingCalls,
             OutgoingCalls,
-            CodeActions,
         ];
         for language in Language::all() {
             for feature in features {
@@ -216,7 +209,6 @@ mod tests {
                 Rename,
                 IncomingCalls,
                 OutgoingCalls,
-                CodeActions,
             ] {
                 let suggestion = get_alternative_suggestion(language, feature);
                 assert!(

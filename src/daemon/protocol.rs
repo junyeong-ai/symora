@@ -152,7 +152,6 @@ pub mod methods {
     pub const DIAGNOSTICS: &str = "diagnostics";
     pub const INCOMING_CALLS: &str = "incoming_calls";
     pub const OUTGOING_CALLS: &str = "outgoing_calls";
-    pub const QUICK_FIXES: &str = "quick_fixes";
     pub const PREPARE_RENAME: &str = "prepare_rename";
     pub const RENAME: &str = "rename";
     pub const PING: &str = "ping";
@@ -188,7 +187,6 @@ pub mod methods {
             DIAGNOSTICS => Some("textDocument/publishDiagnostics"),
             INCOMING_CALLS => Some("callHierarchy/incomingCalls"),
             OUTGOING_CALLS => Some("callHierarchy/outgoingCalls"),
-            QUICK_FIXES => Some("textDocument/codeAction"),
             PREPARE_RENAME => Some("textDocument/prepareRename"),
             RENAME => Some("textDocument/rename"),
             _ => None,

@@ -18,18 +18,6 @@ pub struct DiagnosticsArgs {
     /// Filter by severity (error, warning, info, hint)
     #[arg(long, short = 's', value_delimiter = ',')]
     pub severity: Option<Vec<String>>,
-
-    /// Filter by source (e.g., rust-analyzer, eslint)
-    #[arg(long)]
-    pub source: Option<String>,
-
-    /// Include related code context
-    #[arg(long)]
-    pub with_context: bool,
-
-    /// Include fix suggestions from LSP
-    #[arg(long)]
-    pub with_suggestions: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -43,36 +31,7 @@ pub struct DiagnosticsOutput {
     pub status: DiagnosticsStatus,
     /// The diagnostics list, flattened in as the shared list contract.
     #[serde(flatten)]
-    pub diagnostics: Section<EnhancedDiagnostic>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct EnhancedDiagnostic {
-    #[serde(flatten)]
-    pub base: DiagnosticOutput,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub context: Vec<DiagnosticContextItem>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub suggestions: Vec<DiagnosticSuggestion>,
-    /// Present only when suggestions were requested but the quickfix lookup
-    /// failed ("unavailable") — an empty `suggestions` then means "unknown",
-    /// never an authoritative "no fixes available".
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub suggestions_status: Option<&'static str>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DiagnosticContextItem {
-    pub file: String,
-    pub line: u32,
-    pub snippet: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-#[derive(Debug, Serialize)]
-pub struct DiagnosticSuggestion {
-    pub title: String,
+    pub diagnostics: Section<DiagnosticOutput>,
 }
 
 /// Parse and validate the raw severity filter. Unknown values are
@@ -125,66 +84,20 @@ pub async fn execute(args: DiagnosticsArgs, app: &App) -> Result<()> {
     match app.lsp.diagnostics(&abs_file).await {
         Ok(report) => {
             let status = report.status;
-            let filtered: Vec<_> = report
+            let diagnostics = report
                 .items
-                .into_iter()
+                .iter()
                 .filter(|d| {
-                    if let Some(ref filter) = severity_filter
-                        && !filter.contains(&d.severity)
-                    {
-                        return false;
-                    }
-                    if let Some(ref source) = args.source
-                        && d.source.as_ref() != Some(source)
-                    {
-                        return false;
-                    }
-                    true
+                    severity_filter
+                        .as_ref()
+                        .is_none_or(|filter| filter.contains(&d.severity))
                 })
+                .map(|d| DiagnosticOutput::of(d, ctx.root()))
                 .collect();
-
-            let mut enhanced_diagnostics = Vec::with_capacity(filtered.len());
-
-            for d in &filtered {
-                let base = DiagnosticOutput::from(d);
-
-                let (context, (suggestions, suggestions_status)) = tokio::join!(
-                    async {
-                        if args.with_context {
-                            fetch_diagnostic_context(
-                                app,
-                                &abs_file,
-                                d.display_line(),
-                                d.display_column(),
-                                ctx.root(),
-                            )
-                            .await
-                        } else {
-                            vec![]
-                        }
-                    },
-                    async {
-                        if args.with_suggestions {
-                            fetch_suggestions(app, &abs_file, d.display_line(), d.display_column())
-                                .await
-                        } else {
-                            (vec![], None)
-                        }
-                    },
-                );
-
-                enhanced_diagnostics.push(EnhancedDiagnostic {
-                    base,
-                    context,
-                    suggestions,
-                    suggestions_status,
-                });
-            }
-
             let response = DiagnosticsOutput {
                 file: ctx.relative_path(&abs_file),
                 status,
-                diagnostics: Section::new(enhanced_diagnostics),
+                diagnostics: Section::new(diagnostics),
             };
             ctx.print_success(response);
         }
@@ -192,95 +105,6 @@ pub async fn execute(args: DiagnosticsArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
-}
-
-async fn fetch_diagnostic_context(
-    app: &App,
-    file: &std::path::Path,
-    line: u32,
-    column: u32,
-    root: &std::path::Path,
-) -> Vec<DiagnosticContextItem> {
-    let (def_result, type_def_result) = tokio::join!(
-        app.lsp.goto_definition(file, line, column),
-        app.lsp.goto_type_definition(file, line, column),
-    );
-
-    let mut context = Vec::new();
-    let mut seen_locations: Vec<(std::path::PathBuf, u32)> = Vec::new();
-
-    if let Ok(Some(def)) = def_result.map(|d| d.data.map(|d| d.location))
-        && (def.file != file || def.line != line)
-        && let Ok(content) = tokio::fs::read_to_string(&def.file).await
-    {
-        seen_locations.push((def.file.clone(), def.line));
-        let snippet = extract_snippet(&content, def.line);
-        context.push(DiagnosticContextItem {
-            file: def
-                .file
-                .strip_prefix(root)
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| def.file.display().to_string()),
-            line: def.line,
-            snippet,
-            reason: Some("definition".to_string()),
-        });
-    }
-
-    for type_def in type_def_result.map(|d| d.data).unwrap_or_default() {
-        let is_duplicate = seen_locations
-            .iter()
-            .any(|(f, l)| f == &type_def.file && *l == type_def.line);
-        if is_duplicate {
-            continue;
-        }
-        if let Ok(content) = tokio::fs::read_to_string(&type_def.file).await {
-            seen_locations.push((type_def.file.clone(), type_def.line));
-            let snippet = extract_snippet(&content, type_def.line);
-            context.push(DiagnosticContextItem {
-                file: type_def
-                    .file
-                    .strip_prefix(root)
-                    .map(|p| p.display().to_string())
-                    .unwrap_or_else(|_| type_def.file.display().to_string()),
-                line: type_def.line,
-                snippet,
-                reason: Some("type_definition".to_string()),
-            });
-        }
-    }
-
-    context
-}
-
-async fn fetch_suggestions(
-    app: &App,
-    file: &std::path::Path,
-    line: u32,
-    column: u32,
-) -> (Vec<DiagnosticSuggestion>, Option<&'static str>) {
-    let titles = match app.lsp.quick_fixes(file, line, column).await {
-        Ok(titles) => titles,
-        // The quickfix lookup failed — disclose it so an empty suggestion list
-        // reads as "unknown", never an authoritative "no fixes available".
-        Err(_) => return (vec![], Some("unavailable")),
-    };
-
-    let suggestions = titles
-        .into_iter()
-        .take(3)
-        .map(|title| DiagnosticSuggestion { title })
-        .collect();
-    (suggestions, None)
-}
-
-fn extract_snippet(content: &str, line: u32) -> String {
-    let idx = (line.saturating_sub(1)) as usize;
-    content
-        .lines()
-        .nth(idx)
-        .map(|l| l.trim().to_string())
-        .unwrap_or_default()
 }
 
 #[cfg(test)]

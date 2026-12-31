@@ -869,14 +869,6 @@ mod tests {
         ) -> Result<crate::models::lsp::Indexed<Vec<CallHierarchyItem>>, LspError> {
             Err(self.failed())
         }
-        async fn quick_fixes(
-            &self,
-            _file: &Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<String>, LspError> {
-            unreachable!()
-        }
     }
 
     fn callee_item(name: &str, file: &str, line: u32) -> CallHierarchyOutput {
