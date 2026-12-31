@@ -338,7 +338,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/symora/main/scripts/ins
 | `--interactive` | 단계마다 물어봄 |
 | `--verify-attestations` | GitHub 빌드 출처까지 검증(로그인된 `gh` 필요) |
 
-다운로드는 항상 SHA-256으로 검증합니다. `symora self update`는 `gh`가 있으면 빌드 출처도 검증합니다(v0.21.0부터).
+다운로드는 항상 SHA-256으로 검증합니다. `symora self update`는 `gh`가 있으면 빌드 출처도 검증합니다.
 
 </details>
 
