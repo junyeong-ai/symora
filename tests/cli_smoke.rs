@@ -2782,7 +2782,7 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
         listed["items"][1]["line"], 1,
         "another file does not move: {applied}"
     );
-    let search = "rg -nwF -- 'helper'";
+    let search = "rg -nwF --hidden --glob='!.git' -- 'helper' .";
     assert_eq!(
         listed["next_commands"],
         serde_json::json!([search]),

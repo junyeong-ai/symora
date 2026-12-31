@@ -52,6 +52,14 @@ pub fn hides_text(error: &std::io::Error) -> bool {
     hides_content(error) && error.kind() != std::io::ErrorKind::InvalidData
 }
 
+/// The command that finds a name, given as a shell word, in a project's text. A
+/// hidden directory is read too: `rg` skips it unasked as the servers do, and a
+/// workflow or a script there can use the name. The directory to search is
+/// given, since without one `rg` waits on a standard input that stays open.
+pub fn text_search_for(word: &str) -> String {
+    format!("rg -nwF --hidden --glob='!.git' -- {word} .")
+}
+
 /// What `work` returns for each share of `items`: a thread to a core, up to
 /// eight, each given a share of its own.
 pub fn in_shares<T: Sync, R: Send>(
