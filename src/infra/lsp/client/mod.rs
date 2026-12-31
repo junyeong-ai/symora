@@ -1149,9 +1149,11 @@ impl LspClient {
             let Some(uri) = text_document.get("uri").and_then(Value::as_str) else {
                 continue;
             };
+            // gopls gives a file that is not open version 0, where the protocol
+            // has `null`. Those sent here start at 1.
             if let Some(version) = text_document
                 .get("version")
-                .filter(|version| !version.is_null())
+                .filter(|version| !version.is_null() && version.as_u64() != Some(0))
             {
                 let expected = version.as_u64();
                 let current = cache
@@ -2325,6 +2327,34 @@ mod tests {
             answer(&client, id, Err(error_codes::CONTENT_MODIFIED)).await;
             let error = request.await.unwrap().unwrap_err();
             assert_eq!(error.error_code(), error_codes::CONTENT_MODIFIED);
+        }
+    }
+
+    /// An edit of a file that is not open is of the text on disk, however the
+    /// server writes that it has no version.
+    #[tokio::test]
+    async fn an_edit_is_refused_only_for_a_version_the_document_no_longer_has() {
+        let root = tempfile::tempdir().unwrap();
+        let [open, closed] = ["open.go", "closed.go"].map(|name| root.path().join(name));
+        std::fs::write(&open, "a").unwrap();
+        std::fs::write(&closed, "a").unwrap();
+        let client = test_client();
+        let mut cache = client.document_cache.write().await;
+        cache.insert(path_to_uri(&open), DocumentState::new("a", None));
+        drop(cache);
+        for (path, version, is_accepted) in [
+            (&open, serde_json::json!(1), true),
+            (&open, serde_json::json!(2), false),
+            (&closed, Value::Null, true),
+            (&closed, serde_json::json!(0), true),
+            (&closed, serde_json::json!(1), false),
+        ] {
+            let edit = serde_json::json!({ "documentChanges": [{
+                "textDocument": { "uri": path_to_uri(path), "version": version },
+                "edits": [{ "newText": "b" }]
+            }] });
+            let checked = client.validate_workspace_edit(&edit).await;
+            assert_eq!(checked.is_ok(), is_accepted, "{edit}");
         }
     }
 
