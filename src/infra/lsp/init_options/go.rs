@@ -13,7 +13,6 @@ pub(super) fn go_init_options(root: &Path) -> Value {
         "staticcheck": true,
         "gofumpt": false,
         "semanticTokens": true,
-        "memoryMode": "DegradeClosed",
         // Derived from the project's ignore policy so gopls and symora's walk
         // agree on which files exist (see init_options/exclude.rs). gopls skips
         // dotted dirs and testdata itself, so the policy need not name them.
