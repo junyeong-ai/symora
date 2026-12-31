@@ -8,6 +8,7 @@ pub mod input_error;
 pub mod left_out;
 pub mod location;
 pub mod output;
+pub mod overrides;
 pub mod python_members;
 pub mod response;
 mod source_text;
@@ -185,7 +186,7 @@ pub enum Commands {
     // Edit
     /// Source mutations: replace-body, insert-before/after, delete, pattern
     Edit(EditArgs),
-    /// Rename symbol
+    /// Rename a symbol, with what it overrides and what overrides it
     Rename(RenameArgs),
 
     // Daemon (Unix only)

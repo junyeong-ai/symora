@@ -164,6 +164,38 @@ pub struct RenameResult {
     pub changes: Vec<FileChangeWithEdits>,
 }
 
+impl RenameResult {
+    /// Whether an edit starts where `declared` does.
+    pub fn edits(&self, declared: &Location) -> bool {
+        let at = (declared.line, declared.column);
+        self.changes
+            .iter()
+            .filter(|change| change.file == declared.file)
+            .flat_map(|change| &change.edits)
+            .map(|edit| &edit.range.start)
+            .any(|start| (start.line + 1, start.character + 1) == at)
+    }
+
+    /// Add the edits of `more` this does not hold. Those read from another
+    /// revision of a file stay apart, which refuses the whole when applied.
+    pub fn add(&mut self, more: Self) {
+        for change in more.changes {
+            let known = self.changes.iter_mut().find(|known| {
+                (&known.file, known.expected_hash) == (&change.file, change.expected_hash)
+            });
+            let Some(known) = known else {
+                self.changes.push(change);
+                continue;
+            };
+            for edit in change.edits {
+                if !known.edits.iter().any(|known| known.range == edit.range) {
+                    known.edits.push(edit);
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallHierarchyItem {
     pub name: String,

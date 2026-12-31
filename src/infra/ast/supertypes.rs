@@ -118,6 +118,50 @@ fn named_at<'t>(
     })
 }
 
+/// A use of a member through `super()`, and the class it is written in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuperUse {
+    pub class: WrittenName,
+    pub member: WrittenName,
+}
+
+/// Every use of the member `name` through `super()` in `content`, a Python file.
+pub fn super_uses(content: &str, name: &str) -> Vec<SuperUse> {
+    if !content.contains("super") {
+        return Vec::new();
+    }
+    let Some(tree) = parse(content, Language::Python) else {
+        return Vec::new();
+    };
+    let text = |node: Node| &content[node.byte_range()];
+    let mut uses = Vec::new();
+    let mut pending = vec![(tree.root_node(), None)];
+    while let Some((node, class)) = pending.pop() {
+        let class = match node.kind() {
+            "class_definition" => node.child_by_field_name("name"),
+            _ => class,
+        };
+        let through = (node.kind() == "attribute")
+            .then(|| node.child_by_field_name("object"))
+            .flatten()
+            .filter(|object| object.kind() == "call")
+            .and_then(|call| call.child_by_field_name("function"));
+        if through.is_some_and(|function| text(function) == "super")
+            && let (Some(class), Some(member)) = (class, node.child_by_field_name("attribute"))
+            && text(member) == name
+        {
+            uses.push(SuperUse {
+                class: WrittenName::of(content, class),
+                member: WrittenName::of(content, member),
+            });
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor).map(|child| (child, class)));
+    }
+    uses.sort_by_key(|found| (found.member.line, found.member.column));
+    uses
+}
+
 /// Every Protocol `content`, a Python file, declares.
 pub fn python_protocols(content: &str) -> Vec<PythonProtocol> {
     let Some(tree) = parse(content, Language::Python) else {
@@ -252,6 +296,31 @@ fn last_name(written: Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A use is of the class whose body holds it, the innermost, whatever
+    /// function or argument it stands in, and only through `super()` itself.
+    #[test]
+    fn a_use_through_super_is_of_the_class_it_is_written_in() {
+        let content = "\
+class A:
+    é = 1; b = super().run
+    class B:
+        def run(self):
+            return [super(B, self).run() for _ in x]
+    def stop(self):
+        super().stop(); self.run(); sup().run(); super().run.now
+super().run()
+";
+        let uses: Vec<(String, u32, u32)> = super_uses(content, "run")
+            .into_iter()
+            .map(|found| (found.class.name, found.member.line, found.member.column))
+            .collect();
+        let expected = [("A", 2, 24), ("B", 5, 36), ("A", 7, 58)];
+        assert_eq!(
+            uses,
+            expected.map(|(class, line, column)| (class.to_string(), line, column))
+        );
+    }
 
     /// The supertypes of the type declaring the member `save`, and whether one
     /// is written as no name; `None` where no type declares it.

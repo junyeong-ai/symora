@@ -889,6 +889,66 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
     );
 }
 
+/// ty renames one declaration of a Python member and leaves those that override
+/// it, or that it overrides, with the old name. All are renamed, from whichever
+/// is asked about: past a class that declares none, and across the bases of a
+/// class with several. What only shares the name keeps it, and what is declared
+/// outside the project is named, as is a use through `super()` that ty does not
+/// resolve.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_python_member_is_renamed_with_every_override() {
+    if !ty_on_path() {
+        return;
+    }
+    let fee = "class Fee:\n    def charge(self): ...\n\n\n\
+               class Late(Fee):\n    def charge(self): ...\n";
+    let pay = "from threading import Thread\n\nfrom fee import Fee\n\n\n\
+               class Base:\n    kind = 1\n    __rate = 1\n\n    def charge(self): ...\n\n\n\
+               class Gateway(Base): ...\n\n\n\
+               class Card(Gateway):\n    kind = 2\n    __rate = 2\n\n    \
+               def charge(self):\n        return super().charge() + super().kind\n\n\n\
+               class Mixed(Card, Fee):\n    def charge(self): ...\n\n\n\
+               class Other:\n    def charge(self): ...\n\n\n\
+               class Worker(Thread):\n    def run(self):\n        super().run()\n\n\n\
+               Card().charge()\nOther().charge()\n";
+    let repo = repository(&[("fee.py", fee), ("pay.py", pay)]);
+    let session = Session::new(
+        "a_python_member_is_renamed_with_every_override",
+        repo.path(),
+    );
+    let file = repo.path().join("pay.py");
+    let at = |name: &str, occurrence| {
+        let (line, column) = find_identifier(&file, name, occurrence);
+        format!("pay.py:{line}:{column}")
+    };
+    let edits = |name: &str, occurrence| {
+        let page = session.ask(&["rename", &at(name, occurrence), "renamed", "--dry-run"]);
+        let count = page["changes"][0]["edit_count"].as_u64();
+        (count.unwrap_or_else(|| panic!("{page}")), page)
+    };
+    let (attributes, kind) = edits("kind", 1);
+    assert_eq!(attributes, 2, "an attribute is a member too: {kind}");
+    assert!(kind["hints"].to_string().contains(&at("kind", 3)), "{kind}");
+    assert_eq!(edits("__rate", 1).0, 1, "no class overrides another's");
+    let (runs, worker) = edits("run", 1);
+    assert!(
+        runs == 1 && worker["hints"].to_string().contains("`Thread/run`"),
+        "{worker}"
+    );
+
+    let applied = session.ask(&["rename", &at("charge", 6), "bill"]);
+    assert!(applied.get("error").is_none(), "{applied}");
+    let read = |name: &str| std::fs::read_to_string(repo.path().join(name)).unwrap();
+    assert_eq!(read("fee.py"), fee.replace("charge", "bill"));
+    let other = "class Other:\n    def charge";
+    let expected = pay
+        .replace("charge", "bill")
+        .replace(&other.replace("charge", "bill"), other)
+        .replace("Other().bill", "Other().charge");
+    assert_eq!(read("pay.py"), expected);
+}
+
 /// An entry of `__all__` is left dangling by the delete of what it names,
 /// though ty counts it as no reference: the guard refuses over it and says
 /// where it is, and a delete without the guard lists it.

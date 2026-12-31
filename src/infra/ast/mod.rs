@@ -15,7 +15,7 @@ pub use module_exports::module_export;
 pub use module_imports::{ModuleImport, module_imports, names_in};
 pub use python_exports::python_exports;
 pub use supertypes::{
-    NamedSupertypes, PythonProtocol, WrittenName, python_protocols, supertypes_of_member,
-    supertypes_of_type,
+    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, python_protocols, super_uses,
+    supertypes_of_member, supertypes_of_type,
 };
 pub use test_regions::{has_test_regions, test_regions};

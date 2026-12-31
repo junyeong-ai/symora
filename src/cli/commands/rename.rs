@@ -2,18 +2,24 @@ use std::collections::HashSet;
 
 use anyhow::Result;
 use clap::Args;
+use futures::{StreamExt, TryStreamExt};
 use serde::Serialize;
 
 use crate::app::App;
+use crate::cli::analysis::anchor_at;
 use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::left_out::left_out_hints;
+use crate::cli::overrides::family_of;
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
 use crate::cli::utils::find_named_at_position;
 use crate::cli::{OutputError, ParsedLocation};
+use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
+use crate::error::LspError;
 use crate::infra::ast::python_exports;
 use crate::models::lsp::{
-    FileChangeWithEdits, FindSymbolsOptions, IndexingDegradation, Position, Range, TextEdit,
+    FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
+    RenameResult, TextEdit,
 };
 use crate::models::symbol::Language;
 
@@ -70,12 +76,8 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
 
     let old_name = get_symbol_name_at_position(app, &loc).await;
 
-    let answer = match app
-        .lsp
-        .rename(&loc.file, loc.line, loc.column, &args.new_name)
-        .await
-    {
-        Ok(answer) => answer,
+    let (answer, kept) = match rename(app, &loc, &args.new_name).await {
+        Ok(renamed) => renamed,
         Err(e) => {
             ctx.print_error(e);
             return Ok(());
@@ -159,7 +161,12 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                         },
                         indexing: answer.indexing,
                         coverage_gaps: member.iter().map(Qualifier::coverage_gap).collect(),
-                        hints: member.into_iter().map(|q| q.hint).chain(left_out).collect(),
+                        hints: member
+                            .into_iter()
+                            .map(|q| q.hint)
+                            .chain(left_out)
+                            .chain(kept)
+                            .collect(),
                     };
                     ctx.print_success(response);
                 }
@@ -169,6 +176,75 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// The edits that rename what is at `loc` with every declaration it is through
+/// inheritance ([`family_of`]), and hints of those that keep the name.
+async fn rename(
+    app: &App,
+    loc: &ParsedLocation,
+    new_name: &str,
+) -> Result<(Indexed<Option<RenameResult>>, Vec<String>), LspError> {
+    let lsp = app.lsp.as_ref();
+    let (file, line, column) = (&*loc.file, loc.line, loc.column);
+    let mut answer = lsp.rename(file, line, column, new_name).await?;
+    let Some(renamed) = &mut answer.data else {
+        return Ok((answer, Vec::new()));
+    };
+    if Language::from_path(file) != Language::Python {
+        return Ok((answer, Vec::new()));
+    }
+    let options = FindSymbolsOptions::default().with_depth(10);
+    let symbols = lsp.find_symbols(file, options.clone()).await?;
+    let anchor = anchor_at(lsp, loc, &symbols, line, column, options).await?;
+    // A name of its own that an import gives the symbol is renamed alone.
+    let Some(declared) = anchor.symbol.filter(|at| renamed.edits(&at.location)) else {
+        return Ok((answer, Vec::new()));
+    };
+    let family = family_of(lsp, app.root(), &declared).await?;
+    let more: Vec<_> = futures::stream::iter(&family.members)
+        .map(|at| lsp.rename(&at.file, at.line, at.column, new_name))
+        .buffered(SERVER_QUERY_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for (at, more) in family.members.iter().zip(more) {
+        answer.indexing = answer.indexing.max(more.indexing);
+        renamed.add(more.data.unwrap_or_default());
+        if !renamed.edits(at) {
+            return Err(LspError::Protocol(format!(
+                "The language server renames `{}` and not {}:{}, which it overrides or which \
+                 overrides it",
+                declared.name,
+                at.file.display(),
+                at.line
+            )));
+        }
+    }
+    for used in family.super_uses {
+        if !renamed.edits(&used) {
+            renamed.changes.push(FileChangeWithEdits {
+                edits: vec![renaming(&declared.name, (used.line, used.column), new_name)],
+                file: used.file,
+                expected_hash: None,
+            });
+        }
+    }
+    Ok((answer, family.kept))
+}
+
+/// The edit that writes `new_name` over `name` at a 1-indexed position.
+fn renaming(name: &str, (line, column): (u32, u32), new_name: &str) -> TextEdit {
+    let at = |character| Position {
+        line: line - 1,
+        character,
+    };
+    TextEdit {
+        range: Range {
+            start: at(column - 1),
+            end: at(column - 1 + name.chars().count() as u32),
+        },
+        new_text: new_name.to_string(),
+    }
 }
 
 /// Rename the `__all__` entries of each Python module whose global the
@@ -196,18 +272,10 @@ fn rename_exports(changes: &mut [FileChangeWithEdits], new_name: &str) {
             .filter(|edit| edit.new_text == new_name)
             .map(|edit| (edit.range.start.line + 1, edit.range.start.character + 1));
         for entry in python_exports(&content, renamed) {
-            let (line, start) = (entry.line - 1, entry.column - 1);
-            if !edited.insert((change.file.clone(), line, start)) {
-                continue;
+            if edited.insert((change.file.clone(), entry.line - 1, entry.column - 1)) {
+                let at = (entry.line, entry.column);
+                change.edits.push(renaming(&entry.name, at, new_name));
             }
-            let at = |character| Position { line, character };
-            change.edits.push(TextEdit {
-                range: Range {
-                    start: at(start),
-                    end: at(start + entry.name.chars().count() as u32),
-                },
-                new_text: new_name.to_string(),
-            });
         }
     }
 }
