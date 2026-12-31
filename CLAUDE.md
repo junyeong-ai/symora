@@ -36,6 +36,7 @@ Write a test so that it can fail, and inject the defect once to see it:
 
 - A test that skips where the environment cannot produce its condition (permission bits do not bind root) probes the environment itself, never the output under test.
 - An assertion that a field is absent first establishes that the command succeeded (`json_ok`), since an `error` response lacks every field.
+- A test reads a response through `common::parse_response`, which holds it to the field order and truncation every command promises.
 - A test that reaches a daemon runs its own copy of the binary: a daemon belongs to an executable's path, so one a manual run left behind would answer.
 
 ## Publishing

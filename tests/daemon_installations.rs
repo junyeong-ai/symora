@@ -4,6 +4,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)]
+mod common;
 mod progress;
 
 fn copy_binary(destination: &Path) {
@@ -46,7 +48,7 @@ fn json_ok(exe: &Path, home: &Path, action: &str) -> serde_json::Value {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert!(value.get("error").is_none(), "{value}");
     value
 }
@@ -111,7 +113,7 @@ fn settings_apply_from_the_next_request_and_a_restart_spares_other_sessions() {
             String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
-        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
         assert!(value.get("error").is_none(), "{value}");
         value
     };
@@ -245,7 +247,7 @@ fn a_command_spanning_a_daemon_restart_fails_rather_than_going_on() {
     std::fs::write(log.with_extension("release"), "").unwrap();
     let out = refs.wait_with_output().unwrap();
 
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_eq!(value["error"]["code"], "lsp_unavailable", "{value}");
     assert_eq!(
         value["error"]["hint"], "The daemon was stopping or being replaced — retry.",
@@ -260,7 +262,7 @@ fn a_command_spanning_a_daemon_restart_fails_rather_than_going_on() {
     .current_dir(&project)
     .output()
     .unwrap();
-    let value: serde_json::Value = serde_json::from_slice(&rerun.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&rerun.stdout).unwrap();
     assert_eq!(value["target"]["name"], "alpha", "{value}");
     assert_eq!(value["count"], 1, "{value}");
 }
@@ -297,7 +299,7 @@ fn a_request_in_flight_when_its_daemon_stops_is_answered() {
     std::fs::write(log.with_extension("release"), "").unwrap();
     let out = symbols.wait_with_output().unwrap();
 
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert!(out.status.success(), "{value}");
     assert_eq!(value["backend"], "document", "{value}");
     assert_eq!(value["count"], 2, "{value}");
@@ -329,7 +331,7 @@ fn zero_idle_timeout_allows_start_and_project_request() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_listed(&value);
     let status = json_ok(exe, home.path(), "status");
     assert_eq!(status["active_projects"], 1, "{status}");
@@ -487,7 +489,7 @@ fn installation_replaces_a_stale_build_at_its_own_key() {
         .output()
         .unwrap();
     assert!(!output.status.success());
-    let rejected: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let rejected: serde_json::Value = common::parse_response(&output.stdout).unwrap();
     assert!(
         rejected["error"]["message"]
             .as_str()
@@ -731,7 +733,7 @@ fn concurrent_readers_cannot_replace_a_mutation_request_snapshot() {
         .output()
         .unwrap();
     assert!(!restart.status.success());
-    let rejected: serde_json::Value = serde_json::from_slice(&restart.stdout).unwrap();
+    let rejected: serde_json::Value = common::parse_response(&restart.stdout).unwrap();
     assert_eq!(rejected["error"]["code"], "conflict", "{rejected}");
     let reader = project_command(
         &exe,
@@ -747,7 +749,7 @@ fn concurrent_readers_cannot_replace_a_mutation_request_snapshot() {
         String::from_utf8_lossy(&reader.stdout),
         String::from_utf8_lossy(&reader.stderr)
     );
-    let reader_payload: serde_json::Value = serde_json::from_slice(&reader.stdout).unwrap();
+    let reader_payload: serde_json::Value = common::parse_response(&reader.stdout).unwrap();
     assert!(reader_payload.get("error").is_none(), "{reader_payload}");
     assert!(
         root.join("changed").exists(),
@@ -768,7 +770,7 @@ fn concurrent_readers_cannot_replace_a_mutation_request_snapshot() {
         std::thread::sleep(Duration::from_millis(10));
     }
     let output = mutation.wait_with_output().unwrap();
-    let payload: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let payload: serde_json::Value = common::parse_response(&output.stdout).unwrap();
     assert!(!output.status.success(), "{payload}");
     assert_eq!(payload["error"]["code"], "cancelled", "{payload}");
     assert_eq!(
@@ -814,7 +816,7 @@ fn project_request_starts_daemon_when_listener_disappears_after_ping() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_listed(&value);
     assert_eq!(json_ok(exe, home.path(), "status")["running"], true);
 }
@@ -890,7 +892,7 @@ fn assert_accepted_project_request_is_not_retried(close: RequestClose) {
     .unwrap();
     finished.store(true, Ordering::Release);
     assert_eq!(stand_in.join().unwrap(), 1);
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_eq!(value["error"]["code"], "lsp_unavailable", "{value}");
     assert_eq!(
         value["error"]["message"], "Connection closed before 'hover' was answered",
@@ -974,7 +976,7 @@ fn an_edit_notification_does_not_start_daemon_when_listener_disappears_after_pin
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert!(value.get("error").is_none(), "{value}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "fn beta() {}\n");
     assert_eq!(
@@ -1004,7 +1006,7 @@ fn a_daemon_socket_path_too_long_to_bind_runs_in_process() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_eq!(value["count"], 1, "{value}");
 }
 
@@ -1023,7 +1025,7 @@ fn a_daemon_socket_path_too_long_to_bind_leaves_nothing_to_stop_or_start() {
             .current_dir(&project)
             .output()
             .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+        let value: serde_json::Value = common::parse_response(&out.stdout).unwrap_or_else(|e| {
             panic!(
                 "{args:?}: {e}: {}{}",
                 String::from_utf8_lossy(&out.stdout),
@@ -1109,7 +1111,7 @@ fn an_environment_naming_its_paths_relatively_runs_in_process() {
                 .output()
                 .unwrap();
             let value: serde_json::Value =
-                serde_json::from_slice(&out.stdout).unwrap_or_else(|e| {
+                common::parse_response(&out.stdout).unwrap_or_else(|e| {
                     panic!(
                         "{role} {args:?}: {e}: {}{}",
                         String::from_utf8_lossy(&out.stdout),
@@ -1175,7 +1177,7 @@ fn an_unwritable_daemon_directory_runs_in_process() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_eq!(value["count"], 1, "{value}");
     assert!(!home.path().join(".symora").exists());
 }

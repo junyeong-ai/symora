@@ -2,7 +2,10 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::Command;
 
-const SYMORA: &str = env!("CARGO_BIN_EXE_symora");
+#[allow(dead_code)]
+mod common;
+
+use common::SYMORA;
 
 fn json_ok(root: &Path, home: &Path, args: &[&str]) -> serde_json::Value {
     let out = Command::new(SYMORA)
@@ -19,7 +22,7 @@ fn json_ok(root: &Path, home: &Path, args: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert!(value.get("error").is_none(), "{value}");
     value
 }
@@ -79,7 +82,7 @@ fn a_returned_failure_still_discloses_ignored_configuration() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let value: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
     assert_eq!(value["error"]["code"], "invalid_argument", "{value}");
     assert_eq!(
         value["config_errors"].as_array().unwrap().len(),
