@@ -126,6 +126,7 @@ fn daemon_runtime_reads_global_config() {
         let config = symora::daemon::server::DaemonRuntimeConfig::load().unwrap();
         assert_eq!(config.idle_timeout.as_secs(), 600);
         assert_eq!(config.max_concurrent, 7);
+        assert_eq!(config.max_servers, 2);
         std::fs::write(
             ".symora/config.toml",
             "[daemon]\nidle_timeout_mins = 30\n[lsp]\ntimeout_secs = 9\n",
@@ -148,7 +149,7 @@ fn daemon_runtime_reads_global_config() {
     std::fs::create_dir(home.path().join("symora")).unwrap();
     std::fs::write(
         home.path().join("symora/config.toml"),
-        "[daemon]\nidle_timeout_mins = 10\nmax_concurrent = 7\n",
+        "[daemon]\nidle_timeout_mins = 10\nmax_concurrent = 7\nmax_servers = 2\n",
     )
     .unwrap();
     // A project parse failure must not affect daemon-wide settings.

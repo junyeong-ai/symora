@@ -17,6 +17,7 @@ pub struct DaemonRuntimeConfig {
     pub bind_lock_path: PathBuf,
     pub idle_timeout: Duration,
     pub max_concurrent: usize,
+    pub max_servers: usize,
 }
 
 impl DaemonRuntimeConfig {
@@ -35,6 +36,7 @@ impl DaemonRuntimeConfig {
             bind_lock_path: base.join(format!("daemon-{id}.bind.lock")),
             idle_timeout: Duration::from_secs(settings.idle_timeout_mins * 60),
             max_concurrent: settings.max_concurrent,
+            max_servers: settings.max_servers,
         })
     }
 

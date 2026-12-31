@@ -23,22 +23,6 @@ use crate::models::lsp::{path_to_uri, uri_to_path};
 
 pub const WATCHED_FILES_METHOD: &str = "workspace/didChangeWatchedFiles";
 
-/// Whether a manager keeps the servers it starts current with the disk.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum FileWatch {
-    /// Its owner answers until stopped — the daemon — so a file
-    /// that changes on disk meanwhile has to reach the servers.
-    On,
-    /// Its owner answers one command and exits. Its servers read the disk as
-    /// it is, and a watch would cost a walk of the whole tree for nothing.
-    /// They are still offered file watching, so none watches the tree itself
-    /// for changes the one answer could not use: a server not offered it
-    /// starts its own watcher, which held rust-analyzer's readiness past the
-    /// indexing wait a command allows.
-    #[default]
-    Off,
-}
-
 /// Paths no server is told about: VCS object stores (the reference client's
 /// default exclusions — a `**` watcher would otherwise receive every object a
 /// git operation writes) and symora's own state directory.

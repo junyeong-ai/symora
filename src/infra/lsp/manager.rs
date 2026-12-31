@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -8,12 +9,32 @@ use futures::future::join_all;
 use tokio::sync::{OnceCell, mpsc, watch};
 
 use super::client::LspClient;
-use super::servers::{self, ServerConfig};
-use super::watch::{Batch, FileWatch, RawEvent, WorkspaceWatcher};
+use super::limit::{Command, ServerLimit};
+use super::servers::{self, ServerConfig, ServerLaunch};
+use super::watch::{Batch, RawEvent, WorkspaceWatcher};
 use crate::error::{LspError, UnreadInput};
 use crate::models::symbol::Language;
 
-enum ClientState {
+/// Whom a pool's servers answer, which decides what keeping them takes.
+pub enum PoolOwner {
+    /// Commands until it is stopped. A file that changes on disk between two
+    /// of them has to reach the servers, and the servers kept for the next
+    /// one count toward the limit it shares with its other pools.
+    Daemon(Arc<ServerLimit>),
+    /// One command, exiting with it. Its servers read the disk as
+    /// it is, and a watch would cost a walk of the whole tree for nothing.
+    /// They are still offered file watching, so none watches the tree itself
+    /// for changes the one answer could not use: a server not offered it
+    /// starts its own watcher, which held rust-analyzer's readiness past the
+    /// indexing wait a command allows.
+    OneCommand,
+}
+
+/// Every section under this lock is synchronous, so a `StartSlot` can release
+/// its entry from `Drop`.
+pub(super) type Pool = Mutex<HashMap<Language, ClientState>>;
+
+pub(super) enum ClientState {
     /// A start is in flight. Its `StartSlot` holds the sending half; the
     /// channel closes when the slot drops, whatever ended the start.
     Initializing(watch::Receiver<()>),
@@ -27,7 +48,7 @@ impl ClientState {
         Self::Live { client }
     }
 
-    fn client(&self) -> Option<Arc<LspClient>> {
+    pub(super) fn client(&self) -> Option<Arc<LspClient>> {
         match self {
             Self::Live { client } => Some(Arc::clone(client)),
             Self::Initializing(_) => None,
@@ -42,19 +63,6 @@ impl ClientState {
     }
 }
 
-enum Reservation {
-    /// Another caller holds the entry; read it again.
-    Taken,
-    /// The pool is at capacity and every entry is mid-start.
-    Full(watch::Receiver<()>),
-    /// The entry is claimed. `evict` has already left the pool, so the
-    /// claim never counts against capacity beside the client it replaces.
-    Granted {
-        done: watch::Sender<()>,
-        evict: Option<Arc<LspClient>>,
-    },
-}
-
 /// A start's claim on its pool entry. The start runs as its own task, so a
 /// caller that stops waiting neither cancels it nor strands the entry: the
 /// slot either fills the entry with the started client or, dropped without
@@ -64,24 +72,18 @@ struct StartSlot {
     manager: Arc<LspManager>,
     language: Language,
     done: watch::Sender<()>,
+    command: Option<Arc<Command>>,
 }
 
 impl StartSlot {
-    async fn run(self, evict: Option<Arc<LspClient>>) -> Result<Arc<LspClient>, LspError> {
-        if let Some(victim) = evict
-            && let Err(e) = victim.shutdown().await
-        {
-            tracing::warn!(
-                "Failed to evict {:?} before starting {:?}: {}",
-                victim.language(),
-                self.language,
-                e
-            );
+    async fn run(self, launch: ServerLaunch) -> Result<Arc<LspClient>, LspError> {
+        if let Some(command) = &self.command {
+            command.make_room().await;
         }
         let mut admitted = None;
         let started = self
             .manager
-            .spawn_server(self.language, |client| {
+            .spawn_server(self.language, &launch, |client| {
                 self.fill(client);
                 admitted = Some(Arc::clone(client));
             })
@@ -103,7 +105,9 @@ impl StartSlot {
     fn fill(&self, client: &Arc<LspClient>) {
         let mut clients = self.manager.pool();
         if self.holds(&clients) {
-            client.mark_used();
+            if let Some(command) = &self.command {
+                command.hold(client);
+            }
             clients.insert(self.language, ClientState::live(Arc::clone(client)));
         }
     }
@@ -127,12 +131,10 @@ impl Drop for StartSlot {
 
 pub struct LspManager {
     root: PathBuf,
-    /// Every section under this lock is synchronous, so a `StartSlot` can
-    /// release its entry from `Drop`.
-    clients: Mutex<HashMap<Language, ClientState>>,
+    clients: Arc<Pool>,
     configs: HashMap<Language, ServerConfig>,
     runtime_config: Arc<crate::config::LspRuntimeConfig>,
-    file_watch: FileWatch,
+    owner: PoolOwner,
     /// Started with the first server, so every server that registers file
     /// watchers is told about changes from its start on. Servers starting
     /// together share one start: two walks of the tree would compete for the
@@ -144,12 +146,16 @@ impl LspManager {
     pub fn new(
         root: PathBuf,
         runtime_config: Arc<crate::config::LspRuntimeConfig>,
-        file_watch: FileWatch,
+        owner: PoolOwner,
     ) -> Self {
+        let clients = Arc::default();
+        if let PoolOwner::Daemon(limit) = &owner {
+            limit.count(&clients);
+        }
         Self {
             root,
-            file_watch,
-            clients: Mutex::new(HashMap::new()),
+            owner,
+            clients,
             configs: servers::merged(&runtime_config.servers),
             runtime_config,
             watcher: OnceCell::new(),
@@ -180,10 +186,16 @@ impl LspManager {
         self: &Arc<Self>,
         language: Language,
     ) -> Result<Arc<LspClient>, LspError> {
+        let command = match &self.owner {
+            PoolOwner::Daemon(limit) => Some(limit.running_command()),
+            PoolOwner::OneCommand => None,
+        };
         loop {
             let pooled = self.pool().get(&language).map(|state| match state {
                 ClientState::Live { client } => {
-                    client.mark_used();
+                    if let Some(command) = &command {
+                        command.hold(client);
+                    }
                     Ok(Arc::clone(client))
                 }
                 ClientState::Initializing(done) => Err(done.clone()),
@@ -204,53 +216,43 @@ impl LspManager {
                 None => {}
             }
 
-            let (done, evict) = match self.reserve(language) {
-                Reservation::Taken => continue,
-                Reservation::Full(mut settling) => {
-                    let _ = settling.changed().await;
-                    continue;
-                }
-                Reservation::Granted { done, evict } => (done, evict),
-            };
-
-            let slot = StartSlot {
-                manager: Arc::clone(self),
-                language,
-                done,
+            // Resolution is the only install gate: an executable we can
+            // resolve is "installed", and spawning it is the truth test. It
+            // comes before the claim, so a server that is not installed takes
+            // no other's place.
+            let launch = self
+                .config(language)
+                .ok_or_else(|| LspError::UnsupportedLanguage(format!("{:?}", language)))?
+                .launch(&self.root)?;
+            let Some(slot) = self.claim(language, command.clone()) else {
+                continue;
             };
             let limit = self.runtime_config.request_timeout();
-            return match tokio::spawn(crate::infra::deadline::scope(limit, slot.run(evict))).await {
+            return match tokio::spawn(crate::infra::deadline::scope(limit, slot.run(launch))).await
+            {
                 Ok(started) => started,
                 Err(e) => std::panic::resume_unwind(e.into_panic()),
             };
         }
     }
 
-    /// Claim the entry for a new start, choosing the least-recently-used
-    /// client to evict when the pool is at capacity.
-    fn reserve(&self, language: Language) -> Reservation {
-        let mut clients = self.pool();
-        if clients.contains_key(&language) {
-            return Reservation::Taken;
-        }
-        let cap = self.runtime_config.max_concurrent_servers.max(1);
-        let evict = self.pick_eviction_target(&clients);
-        if clients.len() >= cap && evict.is_none() {
-            // At capacity with nothing evictable: every occupant is
-            // mid-startup. Wait for one to settle instead of exceeding the
-            // cap with another Initializing entry.
-            let settling = clients.values().find_map(|state| match state {
-                ClientState::Initializing(done) => Some(done.clone()),
-                ClientState::Live { .. } => None,
-            });
-            return Reservation::Full(
-                settling.expect("a full pool with nothing to evict holds only starts"),
-            );
-        }
-        let evict = evict.and_then(|victim| clients.remove(&victim)?.client());
+    /// Claim the entry for a new start, unless another caller holds it.
+    fn claim(
+        self: &Arc<Self>,
+        language: Language,
+        command: Option<Arc<Command>>,
+    ) -> Option<StartSlot> {
         let (done, starting) = watch::channel(());
-        clients.insert(language, ClientState::Initializing(starting));
-        Reservation::Granted { done, evict }
+        match self.pool().entry(language) {
+            Entry::Occupied(_) => return None,
+            Entry::Vacant(entry) => entry.insert(ClientState::Initializing(starting)),
+        };
+        Some(StartSlot {
+            manager: Arc::clone(self),
+            language,
+            done,
+            command,
+        })
     }
 
     /// Drop a pooled client whose server exited, unless it was already
@@ -275,46 +277,17 @@ impl LspManager {
         pooled
     }
 
-    /// Pick an inactive client before one with requests in flight, oldest first.
-    /// Returns `None` when there's still headroom under
-    /// `max_concurrent_servers`.
-    ///
-    /// Initializing clients retain their pool claims. Live clients remain
-    /// evictable while a caller waits for workspace readiness.
-    fn pick_eviction_target(&self, clients: &HashMap<Language, ClientState>) -> Option<Language> {
-        let cap = self.runtime_config.max_concurrent_servers.max(1);
-        if clients.len() < cap {
-            return None;
-        }
-        clients
-            .iter()
-            .filter_map(|(lang, state)| match state {
-                ClientState::Live { client } => Some((*lang, client.usage())),
-                _ => None,
-            })
-            .min_by_key(|(_, usage)| (usage.in_flight, usage.last_used))
-            .map(|(lang, _)| lang)
-    }
-
     /// Start `language`'s server, handing its client to `admit` before the
     /// server is told `initialized` (`LspClient::start`).
     async fn spawn_server(
         self: &Arc<Self>,
         language: Language,
+        launch: &ServerLaunch,
         admit: impl FnOnce(&Arc<LspClient>),
     ) -> Result<Arc<LspClient>, LspError> {
-        let config = self
-            .configs
-            .get(&language)
-            .ok_or_else(|| LspError::UnsupportedLanguage(format!("{:?}", language)))?;
-
-        // Resolution is the only install gate: an executable we can
-        // resolve is "installed", and spawning it is the truth test.
-        let launch = config.launch(&self.root)?;
-
-        let offers_file_watching = match self.file_watch {
-            FileWatch::Off => true,
-            FileWatch::On => self.watch_workspace().await,
+        let offers_file_watching = match self.owner {
+            PoolOwner::OneCommand => true,
+            PoolOwner::Daemon(_) => self.watch_workspace().await,
         };
         let client = LspClient::new(
             language,
@@ -324,7 +297,7 @@ impl LspManager {
         );
         crate::infra::deadline::run(
             self.runtime_config.request_timeout(),
-            client.start(&launch, || admit(&client)),
+            client.start(launch, || admit(&client)),
         )
         .await?;
 
@@ -457,30 +430,22 @@ impl LspManager {
 
     /// Take every entry `which` selects out of the pool and stop its server.
     async fn stop(&self, mut which: impl FnMut(&ClientState) -> bool) -> usize {
-        let stopping: Vec<(Language, Arc<LspClient>)> = self
+        let stopping: Vec<Arc<LspClient>> = self
             .pool()
             .extract_if(|_, state| which(state))
-            .filter_map(|(lang, state)| state.client().map(|c| (lang, c)))
+            .filter_map(|(_, state)| state.client())
             .collect();
 
         let count = stopping.len();
-        join_all(stopping.into_iter().map(|(lang, client)| async move {
-            if let Err(e) = client.shutdown().await {
-                tracing::warn!("Error shutting down {:?} server: {}", lang, e);
-            } else {
-                tracing::info!("{:?} language server stopped", lang);
-            }
-        }))
-        .await;
+        stop_servers(stopping).await;
         count
     }
 
     pub async fn cleanup_idle(&self, timeout: Duration) -> usize {
         self.stop(|state| match state {
-            ClientState::Live { client } => {
-                let usage = client.usage();
-                !usage.in_flight && usage.last_used.elapsed() > timeout
-            }
+            ClientState::Live { client } => client
+                .unused_since()
+                .is_some_and(|since| since.elapsed() > timeout),
             ClientState::Initializing(_) => false,
         })
         .await
@@ -581,7 +546,7 @@ impl LspManager {
     /// restarted; a pool that answers one command and exits takes it down
     /// with it, and the next command starts another.
     fn unread_input(&self, language: Language, began: std::time::Instant) -> Option<UnreadInput> {
-        if self.file_watch != FileWatch::On {
+        if matches!(self.owner, PoolOwner::OneCommand) {
             return None;
         }
         let untaken = self.peek_client(language)?.input_untaken_since(began)?;
@@ -590,6 +555,18 @@ impl LspManager {
             secs: untaken.as_secs(),
         })
     }
+}
+
+/// Stop servers that have left their pools, all of them at once.
+pub(super) async fn stop_servers(clients: Vec<Arc<LspClient>>) {
+    join_all(clients.into_iter().map(|client| async move {
+        let language = client.language();
+        match client.shutdown().await {
+            Ok(()) => tracing::info!("{language:?} language server stopped"),
+            Err(e) => tracing::warn!("Error shutting down {language:?} server: {e}"),
+        }
+    }))
+    .await;
 }
 
 /// Forward each batch of watcher events to the pool until the watcher or the
@@ -628,12 +605,6 @@ pub(crate) mod tests {
     /// than waiting for it.
     pub(crate) const IDLE_LIMIT: Duration = Duration::from_secs(60);
 
-    fn manager_with_cap(cap: usize) -> LspManager {
-        let mut config = crate::config::LspRuntimeConfig::default();
-        config.max_concurrent_servers = cap;
-        LspManager::new(PathBuf::from("/test"), Arc::new(config), FileWatch::Off)
-    }
-
     #[cfg(unix)]
     #[tokio::test]
     async fn shutdown_sends_exit_to_all_servers_before_waiting_for_processes() {
@@ -666,7 +637,7 @@ pub(crate) mod tests {
         let manager = Arc::new(LspManager::new(
             root.path().to_path_buf(),
             Arc::new(config),
-            FileWatch::Off,
+            PoolOwner::OneCommand,
         ));
         let python = manager.get_client(Language::Python).await.unwrap();
         let go = manager.get_client(Language::Go).await.unwrap();
@@ -706,62 +677,13 @@ pub(crate) mod tests {
         assert!(!go.is_running().await);
     }
 
-    #[test]
-    fn eviction_returns_none_under_capacity() {
-        let manager = manager_with_cap(4);
-        let mut clients = HashMap::new();
-        clients.insert(
-            Language::Rust,
-            ClientState::Initializing(watch::channel(()).1),
-        );
-        assert_eq!(manager.pick_eviction_target(&clients), None);
-    }
-
-    #[test]
-    fn eviction_never_selects_initializing_clients() {
-        let manager = manager_with_cap(1);
-        let mut clients = HashMap::new();
-        clients.insert(
-            Language::Rust,
-            ClientState::Initializing(watch::channel(()).1),
-        );
-        // Pool is at capacity but the only occupant is mid-startup:
-        // nothing is evictable.
-        assert_eq!(manager.pick_eviction_target(&clients), None);
-    }
-
-    #[tokio::test]
-    async fn admission_refreshes_use_before_the_start_returns() {
-        let manager = Arc::new(manager_with_cap(1));
-        let client = LspClient::new(
-            Language::Go,
-            manager.root().clone(),
-            Arc::clone(&manager.runtime_config),
-            false,
-        );
-        client.age_use(2 * IDLE_LIMIT);
-        let Reservation::Granted { done, evict } = manager.reserve(Language::Go) else {
-            panic!("the empty pool must admit a start");
-        };
-        assert!(evict.is_none());
-        let slot = StartSlot {
-            manager: Arc::clone(&manager),
-            language: Language::Go,
-            done,
-        };
-        let admitted_at = std::time::Instant::now();
-        slot.fill(&client);
-        assert!(client.usage().last_used >= admitted_at);
-        assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
-        assert!(Arc::ptr_eq(
-            &manager.peek_client(Language::Go).unwrap(),
-            &client
-        ));
-    }
-
     #[tokio::test]
     async fn idle_cleanup_never_removes_initializing_clients() {
-        let manager = manager_with_cap(1);
+        let manager = LspManager::new(
+            PathBuf::from("/test"),
+            Arc::default(),
+            PoolOwner::OneCommand,
+        );
         let (starting, done) = watch::channel(());
         manager
             .pool()
@@ -854,24 +776,24 @@ exec sleep 600
             /// A pool whose Go server is the fake, answering `initialize`
             /// per `behavior` after `delay_secs`.
             fn manager(&self, behavior: &str, delay_secs: u32) -> Arc<LspManager> {
-                self.manager_watching(behavior, delay_secs, FileWatch::On)
+                self.manager_watching(behavior, delay_secs, daemon())
             }
 
             fn manager_watching(
                 &self,
                 behavior: &str,
                 delay_secs: u32,
-                file_watch: FileWatch,
+                owner: PoolOwner,
             ) -> Arc<LspManager> {
                 let budget = START_BUDGET_SECS + u64::from(delay_secs);
-                self.budgeted(behavior, delay_secs, file_watch, budget)
+                self.budgeted(behavior, delay_secs, owner, budget)
             }
 
             fn budgeted(
                 &self,
                 behavior: &str,
                 delay_secs: u32,
-                file_watch: FileWatch,
+                owner: PoolOwner,
                 budget_secs: u64,
             ) -> Arc<LspManager> {
                 let mut config = crate::models::config::SymoraConfig::default();
@@ -883,28 +805,14 @@ exec sleep 600
                 Arc::new(LspManager::new(
                     self.dir.path().to_path_buf(),
                     Arc::new(crate::config::LspRuntimeConfig::from(&config)),
-                    file_watch,
+                    owner,
                 ))
             }
 
-            /// A pool holding at most `cap` servers, each of `languages`
-            /// served by the fake.
-            fn capped(&self, languages: &[&str], cap: usize, behavior: &str) -> Arc<LspManager> {
-                let mut config = crate::models::config::SymoraConfig::default();
-                config.lsp.timeout_secs = START_BUDGET_SECS;
-                for language in languages {
-                    config
-                        .lsp
-                        .servers
-                        .insert(language.to_string(), self.server(behavior, 0));
-                }
-                let mut runtime = crate::config::LspRuntimeConfig::from(&config);
-                runtime.max_concurrent_servers = cap;
-                Arc::new(LspManager::new(
-                    self.dir.path().to_path_buf(),
-                    Arc::new(runtime),
-                    FileWatch::Off,
-                ))
+            /// A daemon's pool that shares `limit`.
+            fn sharing(&self, limit: &Arc<ServerLimit>) -> Arc<LspManager> {
+                let owner = PoolOwner::Daemon(Arc::clone(limit));
+                self.manager_watching("serve", 0, owner)
             }
 
             pub(crate) fn server(
@@ -1053,6 +961,35 @@ exec sleep 600
             }
         }
 
+        /// The owner of a pool that shares its limit with no other.
+        fn daemon() -> PoolOwner {
+            PoolOwner::Daemon(ServerLimit::new(1))
+        }
+
+        /// A command that asked `manager` for its server and runs until it is
+        /// [ended](end), as one between two of its requests does.
+        async fn asking(
+            limit: &Arc<ServerLimit>,
+            manager: &Arc<LspManager>,
+        ) -> (Arc<LspClient>, tokio::task::JoinHandle<()>) {
+            let (given, client) = tokio::sync::oneshot::channel();
+            let (limit, manager) = (Arc::clone(limit), Arc::clone(manager));
+            let command = tokio::spawn(async move {
+                let asked = async {
+                    let client = manager.get_client(Language::Go).await.unwrap();
+                    given.send(client).ok().unwrap();
+                    std::future::pending().await
+                };
+                limit.one_command(asked).await
+            });
+            (bounded(client).await.unwrap(), command)
+        }
+
+        async fn end(command: tokio::task::JoinHandle<()>) {
+            command.abort();
+            assert!(command.await.unwrap_err().is_cancelled());
+        }
+
         async fn bounded<T>(future: impl std::future::Future<Output = T>) -> T {
             tokio::time::timeout(Duration::from_secs(2 * START_BUDGET_SECS), future)
                 .await
@@ -1076,7 +1013,7 @@ exec sleep 600
             let manager = Arc::new(LspManager::new(
                 fake.dir.path().to_path_buf(),
                 Arc::clone(&runtime),
-                FileWatch::Off,
+                PoolOwner::OneCommand,
             ));
             let client = bounded(manager.get_client(Language::Go)).await.unwrap();
             let expected = format!(
@@ -1126,30 +1063,23 @@ exec sleep 600
         }
 
         #[tokio::test]
-        async fn idle_cleanup_keeps_requests_in_flight_until_the_last_drop() {
+        async fn idle_cleanup_spares_a_server_until_the_last_command_that_asked_it_ends() {
             let fake = FakeServer::new();
-            let manager = fake.manager("serve", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
-            let mut first =
-                Box::pin(client.request::<serde_json::Value>("textDocument/hover", None));
-            let mut second =
-                Box::pin(client.request::<serde_json::Value>("textDocument/hover", None));
-            tokio::select! {
-                _ = &mut first => panic!("request answered"),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            tokio::select! {
-                _ = &mut second => panic!("request answered"),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
+            let limit = ServerLimit::new(1);
+            let manager = fake.sharing(&limit);
+            let (client, first) = asking(&limit, &manager).await;
+            let (_, second) = asking(&limit, &manager).await;
+            client.age_use(2 * IDLE_LIMIT);
+            assert_eq!(manager.cleanup_idle(Duration::ZERO).await, 0);
+            end(first).await;
             assert_eq!(manager.cleanup_idle(Duration::ZERO).await, 0);
             assert!(client.is_running().await);
-            drop(first);
-            assert_eq!(manager.cleanup_idle(Duration::ZERO).await, 0);
-            drop(second);
-            assert!(!client.usage().in_flight);
-            assert_eq!(bounded(manager.cleanup_idle(Duration::ZERO)).await, 1);
-            drop((client, manager));
+            end(second).await;
+            // Idle from the command's end, not from its request.
+            assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
+            client.age_use(2 * IDLE_LIMIT);
+            manager.peek_client(Language::Go).unwrap();
+            assert_eq!(bounded(manager.cleanup_idle(IDLE_LIMIT)).await, 1);
             fake.assert_all_gone().await;
         }
 
@@ -1169,91 +1099,68 @@ exec sleep 600
         }
 
         #[tokio::test]
-        async fn handout_refreshes_use_but_peeks_and_notifications_do_not() {
-            let fake = FakeServer::new();
-            let manager = fake.manager("serve", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
-            client.age_use(2 * IDLE_LIMIT);
-            let stamp = client.usage().last_used;
-            let again = bounded(manager.get_client(Language::Go)).await.unwrap();
-            assert!(Arc::ptr_eq(&client, &again));
-            assert!(client.usage().last_used > stamp);
-            assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
-            let stamp = client.usage().last_used;
-            manager.peek_client(Language::Go).unwrap();
-            client
-                .notify("workspace/didChangeWatchedFiles", None)
-                .await
-                .unwrap();
-            assert_eq!(client.usage().last_used, stamp);
-            drop((client, again, manager));
-            fake.assert_all_gone().await;
+        async fn a_start_over_the_limit_first_stops_the_server_unused_longest() {
+            let fakes = [(); 3].map(|()| FakeServer::new());
+            let limit = ServerLimit::new(2);
+            let managers = fakes.each_ref().map(|fake| fake.sharing(&limit));
+            for asked in [0, 1, 0, 2] {
+                bounded(managers[asked].get_client(Language::Go))
+                    .await
+                    .unwrap();
+            }
+            assert_eq!(
+                fakes.each_ref().map(FakeServer::serving),
+                [true, false, true]
+            );
         }
 
-        /// The request that times out is waited out under a budget of its
-        /// own, so the start before it runs under the full start budget and
-        /// how long the fake takes to answer `initialize` never counts.
         #[tokio::test]
-        async fn request_timeout_and_cancellation_release_and_refresh_use() {
+        async fn a_server_that_is_not_installed_takes_no_place() {
             let fake = FakeServer::new();
-            let manager = fake.manager("serve", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
-            client.age_use(2 * IDLE_LIMIT);
-            let stamp = client.usage().last_used;
-            let request = client.request::<serde_json::Value>("textDocument/hover", None);
-            let mut request = Box::pin(request);
-            tokio::select! {
-                _ = &mut request => panic!("request answered"),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            assert!(client.usage().in_flight);
-            drop(request);
-            assert!(!client.usage().in_flight);
-            assert!(client.usage().last_used > stamp);
-            assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
-            client.age_use(2 * IDLE_LIMIT);
-            let stamp = client.usage().last_used;
-            let unanswered = crate::infra::deadline::scope(
-                Duration::from_secs(WAITED_OUT_SECS),
-                client.request::<serde_json::Value>("textDocument/hover", None),
-            );
+            let limit = ServerLimit::new(1);
+            let manager = fake.sharing(&limit);
+            bounded(manager.get_client(Language::Go)).await.unwrap();
+
+            let absent = FakeServer::new();
+            let other = absent.sharing(&limit);
+            std::fs::remove_file(absent.dir.path().join("fake-ls")).unwrap();
             assert!(matches!(
-                bounded(unanswered).await,
-                Err(LspError::Timeout(_))
+                bounded(other.get_client(Language::Go)).await,
+                Err(LspError::ServerNotInstalled { .. })
             ));
-            assert!(!client.usage().in_flight);
-            assert!(client.usage().last_used > stamp);
-            assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
-            assert_eq!(bounded(manager.cleanup_idle(Duration::ZERO)).await, 1);
-            fake.assert_all_gone().await;
+            assert!(fake.serving());
         }
 
+        /// Its caller gave up, so no command's end is left to bring the count
+        /// back when the start is done.
         #[tokio::test]
-        async fn eviction_prefers_idle_clients_then_the_least_recently_used() {
-            let fake = FakeServer::new();
-            let manager = fake.capped(&["go", "python", "rust"], 2, "serve");
-            let active = bounded(manager.get_client(Language::Go)).await.unwrap();
-            let mut request =
-                Box::pin(active.request::<serde_json::Value>("textDocument/hover", None));
-            tokio::select! {
-                _ = &mut request => panic!("request answered"),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {}
-            }
-            let idle = bounded(manager.get_client(Language::Python)).await.unwrap();
-            assert_eq!(
-                manager.pick_eviction_target(&manager.pool()),
-                Some(Language::Python)
-            );
-            let newest = bounded(manager.get_client(Language::Rust)).await.unwrap();
-            assert!(active.is_running().await);
-            assert!(!idle.is_running().await);
-            drop(request);
-            assert_eq!(
-                manager.pick_eviction_target(&manager.pool()),
-                Some(Language::Rust)
-            );
-            drop((active, idle, newest, manager));
-            fake.assert_all_gone().await;
+        async fn a_start_its_caller_abandoned_is_stopped_where_it_is_over_the_limit() {
+            let (used, abandoned) = (FakeServer::new(), FakeServer::new());
+            let limit = ServerLimit::new(1);
+            let manager = used.sharing(&limit);
+            let (_, running) = asking(&limit, &manager).await;
+
+            let other = abandoned.sharing(&limit);
+            abandoned.hold();
+            let start = tokio::spawn({
+                let (limit, other) = (Arc::clone(&limit), Arc::clone(&other));
+                async move {
+                    let asked = async { drop(other.get_client(Language::Go).await) };
+                    limit.one_command(asked).await
+                }
+            });
+            bounded(async {
+                while !abandoned.started() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            end(start).await;
+            abandoned.release();
+            abandoned.assert_all_gone().await;
+            assert!(used.serving());
+            end(running).await;
+            assert!(used.serving());
         }
 
         #[tokio::test]
@@ -1271,7 +1178,7 @@ exec sleep 600
         async fn an_abandoned_start_neither_leaks_nor_blocks_the_next_caller() {
             waited_out(async |budget| {
                 let fake = FakeServer::new();
-                let manager = fake.budgeted("hang", 0, FileWatch::On, budget);
+                let manager = fake.budgeted("hang", 0, daemon(), budget);
                 // Abandoned once the server has run, so the leak check below is
                 // about a process that existed rather than one the start budget
                 // killed before it could record itself.
@@ -1370,7 +1277,9 @@ exec sleep 600
             let manager = fake.manager("watch", 0);
             let received = fake.received();
             let mut told_before_admitted = None;
-            let client = bounded(manager.spawn_server(Language::Go, |_| {
+            let go = manager.config(Language::Go).unwrap();
+            let launch = go.launch(manager.root()).unwrap();
+            let client = bounded(manager.spawn_server(Language::Go, &launch, |_| {
                 // Long enough for the server to record anything sent to it.
                 std::thread::sleep(Duration::from_millis(300));
                 told_before_admitted = Some(
@@ -1411,7 +1320,9 @@ exec sleep 600
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 0);
             let mut while_admitted = None;
-            let client = bounded(manager.spawn_server(Language::Go, |client| {
+            let go = manager.config(Language::Go).unwrap();
+            let launch = go.launch(manager.root()).unwrap();
+            let client = bounded(manager.spawn_server(Language::Go, &launch, |client| {
                 while_admitted = Some(ClientState::live(Arc::clone(client)).follows_the_disk());
             }))
             .await
@@ -1574,7 +1485,7 @@ exec sleep 600
         async fn an_abandoned_request_is_cancelled_at_the_server() {
             // Ids: initialize 1, find-references 2, hover 3.
             let fake = FakeServer::new();
-            let manager = fake.manager_watching("record", 0, FileWatch::Off);
+            let manager = fake.manager_watching("record", 0, PoolOwner::OneCommand);
             let client = bounded(manager.get_client(Language::Go)).await.unwrap();
             for method in ["textDocument/references", "textDocument/hover"] {
                 let sent = format!("\"method\":\"{method}\"");
@@ -1596,27 +1507,6 @@ exec sleep 600
         }
 
         #[tokio::test]
-        async fn concurrent_starts_stay_within_the_server_limit() {
-            let fake = FakeServer::new();
-            let manager = fake.capped(&["go", "python", "rust"], 1, "exits");
-            bounded(manager.get_client(Language::Go)).await.unwrap();
-
-            let (python, rust) = bounded(async {
-                tokio::join!(
-                    manager.get_client(Language::Python),
-                    manager.get_client(Language::Rust)
-                )
-            })
-            .await;
-            let clients = (python.unwrap(), rust.unwrap());
-
-            assert_eq!(manager.pooled_clients().len(), 1);
-
-            drop((clients, manager));
-            fake.assert_all_gone().await;
-        }
-
-        #[tokio::test]
         async fn a_tsx_file_is_opened_as_typescriptreact() {
             let fake = FakeServer::new();
             let mut config = crate::models::config::SymoraConfig::default();
@@ -1628,7 +1518,7 @@ exec sleep 600
             let manager = Arc::new(LspManager::new(
                 fake.dir.path().to_path_buf(),
                 Arc::new(crate::config::LspRuntimeConfig::from(&config)),
-                FileWatch::Off,
+                PoolOwner::OneCommand,
             ));
             let client = bounded(manager.get_client(Language::TypeScript))
                 .await
@@ -1649,7 +1539,7 @@ exec sleep 600
         #[tokio::test]
         async fn a_one_shot_pool_offers_file_watching_without_watching() {
             let fake = FakeServer::new();
-            let manager = fake.manager_watching("watch", 0, FileWatch::Off);
+            let manager = fake.manager_watching("watch", 0, PoolOwner::OneCommand);
             let client = bounded(manager.get_client(Language::Go)).await.unwrap();
             bounded(fake.until_received("\"didChangeWatchedFiles\":{\"dynamicRegistration\":true"))
                 .await;

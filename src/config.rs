@@ -25,10 +25,6 @@ pub struct LspRuntimeConfig {
     /// over servers::defaults() by LspManager at construction. Only
     /// validated (canonical-key) entries reach this map.
     pub servers: BTreeMap<String, crate::models::config::ServerOverride>,
-    /// Hard cap on simultaneously running language servers. Prevents
-    /// memory-bound monorepos from spawning a server per language and
-    /// running out of file descriptors / RAM.
-    pub max_concurrent_servers: usize,
     /// How long a stopping server has to answer `shutdown`.
     pub shutdown_wait: Duration,
     /// How long a server has to exit once sent `exit`.
@@ -46,7 +42,6 @@ impl Default for LspRuntimeConfig {
             ),
             entry_files: BTreeMap::new(),
             servers: BTreeMap::new(),
-            max_concurrent_servers: crate::constants::defaults::LSP_MAX_CONCURRENT_SERVERS,
             shutdown_wait: crate::constants::defaults::LSP_SHUTDOWN_WAIT,
             exit_wait: crate::constants::defaults::LSP_EXIT_WAIT,
         }
@@ -62,7 +57,6 @@ impl From<&SymoraConfig> for LspRuntimeConfig {
             diagnostics_wait: Duration::from_millis(config.lsp.diagnostics_wait_ms),
             entry_files: config.project.entry_files.clone(),
             servers: config.lsp.servers.clone(),
-            max_concurrent_servers: crate::constants::defaults::LSP_MAX_CONCURRENT_SERVERS,
             shutdown_wait: crate::constants::defaults::LSP_SHUTDOWN_WAIT,
             exit_wait: crate::constants::defaults::LSP_EXIT_WAIT,
         }

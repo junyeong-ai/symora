@@ -10,7 +10,7 @@ use crate::daemon::protocol::{Request, RequestId, Response, RpcError, methods};
 
 use super::Instance;
 use super::config::DaemonRuntimeConfig;
-use super::context::ProjectsMap;
+use super::context::Projects;
 use super::dispatch::dispatch;
 
 fn serialize_response(response: &impl Serialize) -> String {
@@ -23,7 +23,7 @@ fn serialize_response(response: &impl Serialize) -> String {
 
 pub(super) async fn handle_connection(
     stream: UnixStream,
-    projects: ProjectsMap,
+    projects: Arc<Projects>,
     semaphore: Arc<Semaphore>,
     config: Arc<DaemonRuntimeConfig>,
     instance: Instance,
@@ -163,7 +163,7 @@ pub(super) async fn handle_connection(
 /// Answer one RPC, and whether it asked the daemon to stop.
 async fn process_request(
     request: Request,
-    projects: &ProjectsMap,
+    projects: &Projects,
     config: &DaemonRuntimeConfig,
     instance: &Instance,
 ) -> (Response, bool) {
@@ -180,14 +180,12 @@ async fn process_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
     use std::time::Duration;
-    use tokio::sync::RwLock;
 
     #[tokio::test]
     async fn a_queued_request_expires_without_dispatch_and_the_connection_remains_usable() {
         let root = tempfile::tempdir().unwrap();
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         let semaphore = Arc::new(Semaphore::new(0));
         let config = Arc::new(DaemonRuntimeConfig {
             socket_path: root.path().join("daemon.sock"),
@@ -196,6 +194,7 @@ mod tests {
             bind_lock_path: root.path().join("bind.lock"),
             idle_timeout: Duration::from_secs(60),
             max_concurrent: 1,
+            max_servers: 1,
         });
         let (shutdown, _) = watch::channel(false);
         let (client, server) = UnixStream::pair().unwrap();
@@ -260,7 +259,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_bound_to_another_instance_is_refused_before_its_work() {
         let root = tempfile::tempdir().unwrap();
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         let config = Arc::new(DaemonRuntimeConfig {
             socket_path: root.path().join("daemon.sock"),
             pid_path: root.path().join("daemon.pid"),
@@ -268,6 +267,7 @@ mod tests {
             bind_lock_path: root.path().join("bind.lock"),
             idle_timeout: Duration::from_secs(60),
             max_concurrent: 1,
+            max_servers: 1,
         });
         let instance = Instance::new();
         let (shutdown, _) = watch::channel(false);
@@ -336,6 +336,7 @@ mod tests {
             bind_lock_path: root.join("bind.lock"),
             idle_timeout: Duration::from_secs(60),
             max_concurrent: 1,
+            max_servers: 1,
         })
     }
 
@@ -354,7 +355,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_queued_when_its_daemon_stops_is_answered_as_stopping() {
         let root = tempfile::tempdir().unwrap();
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::new()));
+        let projects = Projects::new(1);
         let (shutdown, _) = watch::channel(false);
         let (client, server) = UnixStream::pair().unwrap();
         let handler = tokio::spawn(handle_connection(
@@ -401,8 +402,8 @@ mod tests {
     /// answered that the daemon stopped.
     #[tokio::test]
     async fn a_request_in_progress_is_answered_as_stopping_once_the_drain_gives_it_up() {
+        use crate::infra::lsp::PoolOwner;
         use crate::infra::lsp::manager::tests::server_lifetime::{FakeServer, START_BUDGET_SECS};
-        use crate::infra::lsp::watch::FileWatch;
         use crate::services::lsp::DefaultLspService;
 
         let fake = FakeServer::new();
@@ -421,13 +422,14 @@ mod tests {
         ctx.lsp = Arc::new(DefaultLspService::new(
             root,
             Arc::new(crate::config::LspRuntimeConfig::from(&config)),
-            FileWatch::Off,
+            PoolOwner::OneCommand,
         ));
         let ctx = Arc::new(ctx);
-        let projects: ProjectsMap = Arc::new(RwLock::new(HashMap::from([(
-            root.to_path_buf(),
-            Arc::clone(&ctx),
-        )])));
+        let projects = Projects::new(1);
+        projects
+            .write()
+            .await
+            .insert(root.to_path_buf(), Arc::clone(&ctx));
         let (shutdown, _) = watch::channel(false);
         let (abandon, given_up) = watch::channel(false);
         let (client, server) = UnixStream::pair().unwrap();

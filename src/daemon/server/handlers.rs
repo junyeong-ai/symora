@@ -10,11 +10,11 @@ use crate::models::symbol::Language;
 use crate::services::lsp::LspService;
 
 use super::config::DaemonRuntimeConfig;
-use super::context::{ProjectContext, ProjectsMap};
+use super::context::{ProjectContext, Projects};
 use super::dispatch::{parse_params, to_json};
 
 pub(super) async fn handle_status(
-    projects: &ProjectsMap,
+    projects: &Projects,
     config: &DaemonRuntimeConfig,
     start_time: Instant,
 ) -> Result<serde_json::Value, RpcError> {
