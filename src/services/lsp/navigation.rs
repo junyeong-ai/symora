@@ -25,20 +25,18 @@ pub(super) async fn find_references(
     let max_file_size = service.max_file_size_bytes();
     let file = file.to_path_buf();
     let manager = Arc::clone(&service.manager);
-    let project_root = manager.root().to_path_buf();
 
     service
         .execute_with_retry(&file, |client| {
             let file = file.clone();
             let manager = Arc::clone(&manager);
-            let project_root = project_root.clone();
             async move {
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let given =
+                let mut given =
                     give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(given.degradation()));
@@ -73,12 +71,17 @@ pub(super) async fn find_references(
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
-                let all_locations: Vec<Location> = locations
+                let mut uses: Vec<Location> = locations
                     .iter()
                     .map(|l| convert_location(l, &mut conv))
                     .collect();
-
-                let uses = filter_locations_within_project(all_locations, &project_root);
+                given
+                    .left_out
+                    .extend(ProjectSource::of(manager.root()).narrow(
+                        &mut uses,
+                        |at| at,
+                        (&file, line, column),
+                    ));
                 Ok(indexing.finish(uses).leaving_out(given.left_out))
             }
         })

@@ -7,13 +7,14 @@ use futures::StreamExt;
 
 use crate::app::App;
 use crate::cli::commands::common::parse_symbol_kind;
+use crate::cli::left_out::{left_out_hints, unmarked};
 use crate::cli::response::disclosure::{Cap, CoverageReason, LowerBound, RowFailure, with_cap};
 use crate::cli::response::{ReferenceCount, Section, SymbolOutput, SymbolSource};
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::shell_arg;
 use crate::cli::{FileSymbols, OutputContext, OutputError, resolve_project_file};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
-use crate::models::lsp::FindSymbolsOptions;
+use crate::models::lsp::{FindSymbolsOptions, LeftOut};
 use crate::models::symbol::{Symbol, SymbolFilter, SymbolKind};
 
 #[derive(Args, Debug)]
@@ -139,13 +140,13 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
             let total = declarations.len();
             let listed = &declarations[..total.min(limit)];
             let supertypes = Supertypes::new(app.lsp.as_ref(), ctx.root());
-            let (counts, uncounted) = match args.refs {
+            let (counts, short) = match args.refs {
                 true => {
-                    let (counts, uncounted) =
+                    let (counts, short) =
                         count_references(app, &supertypes, &abs_path, &answer, listed).await;
-                    (Some(counts), uncounted)
+                    (Some(counts), short)
                 }
-                false => (None, Vec::new()),
+                false => (None, Shortfall::default()),
             };
             // Every row is of this one file, so of this one member.
             let member = counts
@@ -169,7 +170,8 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
 
             let mut hints: Vec<String> = member.into_iter().map(|q| q.hint).collect();
             hints.extend(unreferenced_hint(&items));
-            hints.extend(supertypes.hints(&uncounted));
+            hints.extend(left_out_hints(&short.left_out, ctx.root()));
+            hints.extend(supertypes.hints(&short.uncounted));
             if let Some(counts) = &counts {
                 hints.extend(uncounted_hints(listed, counts, ctx));
             }
@@ -217,6 +219,13 @@ pub async fn execute(args: SymbolsArgs, app: &App) -> Result<()> {
 /// one file never share that position.
 type ReferenceCounts = HashMap<(u32, u32), ReferenceCount>;
 
+/// What the counts of a listing leave out.
+#[derive(Default)]
+struct Shortfall {
+    left_out: Vec<LeftOut>,
+    uncounted: Vec<Uncounted>,
+}
+
 /// The declarations a listing counts references for: every listed one, and
 /// beneath one that holds members, those members. What anything else holds —
 /// a function's local function or type — is internal to it and is not counted.
@@ -231,34 +240,48 @@ fn countable<'a>(symbols: &'a [Symbol], out: &mut Vec<&'a Symbol>) {
 
 /// Each listed declaration's references, asked where the language server
 /// reads that declaration ([`FileSymbols::served_as`]): a count taken at a
-/// position it reads as another declaration would be that declaration's. With
-/// them, what each count leaves out ([`Supertypes`]).
+/// position it reads as another declaration would be that declaration's.
 async fn count_references(
     app: &App,
     supertypes: &Supertypes<'_>,
     file: &Path,
     answer: &FileSymbols,
     listed: &[Symbol],
-) -> (ReferenceCounts, Vec<Uncounted>) {
+) -> (ReferenceCounts, Shortfall) {
     let mut targets = Vec::new();
     countable(listed, &mut targets);
-    let (counts, uncounted): (_, Vec<_>) = futures::stream::iter(targets.into_iter().cloned())
+    let measured: Vec<_> = futures::stream::iter(targets.into_iter().cloned())
         .map(|symbol: Symbol| async move {
             let key = (symbol.location.line, symbol.location.column);
             let outcome = answer
                 .references_of(app.lsp.as_ref(), file, &symbol, app.root())
                 .await;
-            let uncounted = match &outcome {
-                Ok(Some(analysis)) => supertypes.uncounted_of(analysis, Given::References).await,
-                _ => None,
-            };
             let count = ReferenceCount::of(&outcome, app.test_scope());
-            ((key, count), uncounted)
+            let analysis = outcome.ok().flatten();
+            let uncounted = match &analysis {
+                Some(analysis) => supertypes.uncounted_of(analysis, Given::References).await,
+                None => None,
+            };
+            (
+                key,
+                count,
+                analysis.map(|answer| answer.left_out),
+                uncounted,
+            )
         })
         .buffered(SERVER_QUERY_CONCURRENCY)
-        .unzip()
+        .collect()
         .await;
-    (counts, uncounted.into_iter().flatten().collect())
+    let mut counts = ReferenceCounts::new();
+    let mut short = Shortfall::default();
+    for (key, count, left_out, uncounted) in measured {
+        counts.insert(key, count);
+        short
+            .left_out
+            .extend(left_out.into_iter().flat_map(unmarked));
+        short.uncounted.extend(uncounted);
+    }
+    (counts, short)
 }
 
 /// What left each listed declaration without a count, where that is a

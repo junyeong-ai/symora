@@ -264,7 +264,7 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 
 ## 검색 대상
 
-`search symbols`는 `.gitignore`를 따르고, `.symora/ignore`로 더 뺄 수 있습니다. 숨김 파일은 빠지지만 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. `.gitignore`와 `.symora/ignore`로 뺀 파일에 있는 참조는 `refs`도 세지 않습니다.
+`search symbols`는 `.gitignore`를 따르고, `.symora/ignore`로 더 뺄 수 있습니다. 숨김 파일은 빠지지만 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. `.gitignore`와 `.symora/ignore`로 뺀 파일에 있는 참조와 호출은 세지 않습니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다.
 
 내장 문법이 있는 언어는 그 문법으로 읽습니다. 그 밖의 언어는 이름이 적힌 파일만 language server에 묻고, 서버가 없으면 `coverage_gaps`에 적습니다.
 

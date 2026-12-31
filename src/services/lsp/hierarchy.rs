@@ -67,7 +67,7 @@ async fn call_hierarchy(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let given = match incoming {
+                let mut given = match incoming {
                     true => {
                         give_uses(&client, max_file_size, UsesOf::references(&file, position))
                             .await?
@@ -140,6 +140,13 @@ async fn call_hierarchy(
                     for other in elsewhere(&client, &file, &content, (line, column)).await? {
                         add_callers(&mut callers, &other.uses, &mut conv);
                     }
+                    given
+                        .left_out
+                        .extend(ProjectSource::of(manager.root()).narrow(
+                            &mut callers,
+                            |caller| &caller.location,
+                            (&file, line, column),
+                        ));
                     Ok(indexing.finish(callers).leaving_out(given.left_out))
                 } else {
                     let calls: Option<Vec<CallHierarchyOutgoingCall>> = client

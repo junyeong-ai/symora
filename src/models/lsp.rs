@@ -57,8 +57,8 @@ pub struct Indexed<T> {
     pub left_out: Vec<LeftOut>,
 }
 
-/// Files that spell a symbol's name and that an answer about its uses does
-/// not cover.
+/// Files that may use a symbol, or do, and whose uses an answer about it does
+/// not count.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LeftOut {
     pub files: Vec<std::path::PathBuf>,
@@ -77,6 +77,9 @@ pub enum LeftOutCause {
     Built {
         declaration: crate::models::symbol::Location,
     },
+    /// The server names uses in them, and they are not the project's source:
+    /// its ignore rules leave them out, or they lie outside its root.
+    NotSource,
 }
 
 impl<T> Indexed<T> {

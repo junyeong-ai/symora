@@ -264,7 +264,7 @@ This installs the Claude Code skill, as the install script already does. The ski
 
 ## What a search reads
 
-`search symbols` follows `.gitignore`, and `.symora/ignore` leaves out more. Hidden files are skipped unless you name the path, as in `search symbols render --path .storybook`. `refs` leaves out references in the files `.gitignore` and `.symora/ignore` leave out.
+`search symbols` follows `.gitignore`, and `.symora/ignore` leaves out more. Hidden files are skipped unless you name the path, as in `search symbols render --path .storybook`. References and calls in the files `.gitignore` and `.symora/ignore` leave out are not counted. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too.
 
 A language with a built-in grammar is read by it. In any other language, the language server lists the files that spell the name, and if it is not installed, `coverage_gaps` says so.
 

@@ -11,7 +11,6 @@ use crate::cli::analysis::{
     DerivedCallers, callers_from_references, constructions_of, join_callers,
 };
 use crate::cli::declarations_of;
-use crate::cli::left_out::left_out_hints;
 use crate::cli::python_members::{Qualifier, qualifier};
 use crate::cli::response::disclosure::{Cap, OutsideCallables, with_cap};
 use crate::cli::response::{
@@ -150,7 +149,7 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
 
     let member = qualifier(app, &anchor.file);
     let mut hints: Vec<String> = member.iter().map(|q| q.hint.clone()).collect();
-    hints.extend(left_out_hints(&left_out, ctx.root()));
+    hints.extend(anchor.left_out_hints(&left_out, ctx.root()));
     if let (Some(mut constructions), Some(symbol)) = (constructions, &anchor.symbol) {
         let found = match &constructions.sites {
             Some(sites) => {
