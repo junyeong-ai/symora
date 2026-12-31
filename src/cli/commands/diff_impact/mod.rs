@@ -7,21 +7,21 @@ use futures::StreamExt;
 use serde::Serialize;
 
 use crate::app::App;
-use crate::cli::analysis::{Constructions, DerivedCallers, callers_from_references, join_callers};
+use crate::cli::analysis::{Constructions, DerivedCallers, callers_from_references};
 use crate::cli::errors::OutputError;
 use crate::cli::python_members::{MemberGap, PythonMembers};
 use crate::cli::response::disclosure::{
     Cap, CoverageReason, DIFF_IN_PARTS, LowerBound, RowFailure, name_some, with_cap,
 };
 use crate::cli::response::{
-    CallHierarchyOutput, Cutting, INDEXING_DEGRADED, LocationOutput, NOT_CALLABLE,
-    REFERENCES_DERIVED, ReferenceCount, Section, test_files,
+    CallHierarchyOutput, Cutting, LocationOutput, NOT_CALLABLE, REFERENCES_DERIVED, ReferenceCount,
+    Section, test_files,
 };
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
 use crate::cli::{FileSymbols, SymbolBackend, declarations_of, declared_in, names_one};
 use crate::constants::defaults::REFERENCE_COUNT_CONCURRENCY;
-use crate::models::lsp::{CallHierarchyItem, FindSymbolsOptions};
+use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 use crate::services::symbols::{SymbolExtractor, TypeHeaders};
 
@@ -57,12 +57,6 @@ pub struct DiffImpactArgs {
     /// (`callers_status: references_derived`)
     #[arg(long)]
     pub callers: bool,
-
-    /// Ask every added or modified symbol's callers of the language server's
-    /// call hierarchy instead, a second workspace search per symbol; implies
-    /// --callers
-    #[arg(long)]
-    pub call_hierarchy: bool,
 
     /// Maximum added and modified symbols whose references are counted, and
     /// apart from them, deleted symbols listed (0 = unlimited): a deletion,
@@ -103,9 +97,12 @@ pub struct DiffImpactOutput {
     /// authoritative.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub refs_status_counts: BTreeMap<&'static str, usize>,
-    /// How many rows carry each `callers_status`, as `refs_status_counts`
-    /// counts reference statuses. Omitted when every caller list asked for
-    /// is the server's authoritative answer, and without `--callers`.
+    /// With `--callers`, "references_derived": a caller holds one of the
+    /// references its row counts, a use as a value as well as a call.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub callers_status: Option<&'static str>,
+    /// How many rows carry a `callers_status` of their own, as
+    /// `refs_status_counts` counts reference statuses. Omitted when none does.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub callers_status_counts: BTreeMap<&'static str, usize>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -171,11 +168,12 @@ pub struct ChangedSymbolImpact {
     /// declaration) — with the counts absent rather than zero.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refs_status: Option<&'static str>,
-    /// Present only when callers were requested but the list is not
-    /// authoritative: "indexing_degraded" (a lower bound), the reason the
-    /// incoming-call query failed, as `refs_status` names one, or
-    /// "unavailable" where no reference count was taken to ask it from, when
-    /// `callers` is absent: what calls the symbol is unknown, not "nothing".
+    /// Present only when callers were requested and `callers` is absent or
+    /// short: "not_callable" for a type or a value, whose references are no
+    /// calls, "unavailable" where no reference count was taken to read them
+    /// off or a referencing file could not be read, which leaves what calls
+    /// the symbol unknown, not "nothing", or the workspace member's reason
+    /// `refs_status` gives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub callers_status: Option<&'static str>,
     /// Present only on Deleted rows: whether the deleted symbol was identified
@@ -183,8 +181,8 @@ pub struct ChangedSymbolImpact {
     /// a live-symbol measurement.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub deletion: Option<DeletionResolution>,
-    /// With `--callers`, the incoming calls the server answered, in the shared
-    /// list shape: `count` is every caller it named and `items` stops at
+    /// With `--callers`, the callables that hold the row's references, in the
+    /// shared list shape: `count` is every one and `items` stops at
     /// `lsp.calls_limit`. Absent without `--callers` and where no list was
     /// obtained (`callers_status` says why).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -368,14 +366,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         unmeasured: unreadable,
         unfinished,
         hints: row_hints,
-    } = analyze_hunks(
-        app,
-        &hunks,
-        base.tree_ish(),
-        CallerSource::asked(&args),
-        args.max_symbols,
-    )
-    .await;
+    } = analyze_hunks(app, &hunks, base.tree_ish(), args.callers, args.max_symbols).await;
     hints.extend(unmeasured_hints(&unreadable, root));
     unmeasured.extend(unreadable.into_iter().map(|(file, _)| file));
     let capped = !unfinished.is_empty();
@@ -402,10 +393,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
     }
     hints.extend(row_hints);
     let timed_out = Some(CoverageReason::TimedOut.as_str());
-    if changes
-        .iter()
-        .any(|c| c.refs_status == timed_out || c.callers_status == timed_out)
-    {
+    if changes.iter().any(|c| c.refs_status == timed_out) {
         hints.push(
             LowerBound::AnalysisTimedOut {
                 secs: app.config().lsp.timeout_secs,
@@ -419,7 +407,6 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
     let total_references = counted.then(|| changes.iter().filter_map(|c| c.refs).sum());
     let refs_status_counts = status_counts(changes.iter().map(|c| c.refs_status));
     let callers_status_counts = status_counts(changes.iter().map(|c| c.callers_status));
-    let relist = callers_relist(&changes, args.call_hierarchy);
     let rerun = budget_rerun(&changes, &args);
 
     let output = DiffImpactOutput {
@@ -429,6 +416,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         incomplete: capped,
         total_references,
         refs_status_counts,
+        callers_status: args.callers.then_some(REFERENCES_DERIVED),
         callers_status_counts,
         test_files: counted.then(|| test_files(&test_refs, root)),
         changes: Section::new(changes).with_next_commands(rerun.into_iter().collect()),
@@ -447,7 +435,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         &Cutting {
             first: &["/unmeasured_files"],
             narrowing: "narrow the diff with --path",
-            relist: relist.as_deref(),
+            relist: Some(RELIST_CALLERS),
         },
     );
     Ok(())
@@ -459,10 +447,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
 fn budget_rerun(changes: &[ChangedSymbolImpact], args: &DiffImpactArgs) -> Option<String> {
     let timed_out = Some(CoverageReason::TimedOut.as_str());
     let mut files: Vec<&str> = Vec::new();
-    for row in changes
-        .iter()
-        .filter(|row| row.refs_status == timed_out || row.callers_status == timed_out)
-    {
+    for row in changes.iter().filter(|row| row.refs_status == timed_out) {
         if !files.contains(&row.location.file.as_str()) {
             files.push(&row.location.file);
         }
@@ -470,11 +455,7 @@ fn budget_rerun(changes: &[ChangedSymbolImpact], args: &DiffImpactArgs) -> Optio
     if files.is_empty() {
         return None;
     }
-    let mode = match (args.call_hierarchy, args.callers) {
-        (true, _) => " --call-hierarchy",
-        (false, true) => " --callers",
-        (false, false) => "",
-    };
+    let callers = if args.callers { " --callers" } else { "" };
     let staged = if args.staged { " --staged" } else { "" };
     let max_symbols = match args.max_symbols {
         crate::constants::defaults::DIFF_IMPACT_MAX_SYMBOLS => String::new(),
@@ -485,7 +466,7 @@ fn budget_rerun(changes: &[ChangedSymbolImpact], args: &DiffImpactArgs) -> Optio
         .map(|file| format!(" --path={}", shell_arg(&literal_pathspec(file))))
         .collect();
     Some(format!(
-        "symora diff-impact{staged}{mode}{max_symbols}{paths} -- {}",
+        "symora diff-impact{staged}{callers}{max_symbols}{paths} -- {}",
         shell_arg(&args.revision)
     ))
 }
@@ -499,29 +480,10 @@ fn literal_pathspec(path: &str) -> String {
     }
 }
 
-/// How a reader lists a row's callers whole where the size target cut them:
-/// `callers` reading them as the row's were, off the references unless the
-/// call hierarchy was asked, at the row's own position. Absent where no row
-/// lists a caller, so no callers list can be cut.
-fn callers_relist(changes: &[ChangedSymbolImpact], call_hierarchy: bool) -> Option<String> {
-    let source = match call_hierarchy {
-        true => "",
-        false => " --from-references",
-    };
-    changes
-        .iter()
-        .any(|row| {
-            row.callers
-                .as_ref()
-                .is_some_and(|callers| !callers.items.is_empty())
-        })
-        .then(|| {
-            format!(
-                "list a row's cut callers whole, at its file:line:column, with symora \
-                 callers{source} -- <location>"
-            )
-        })
-}
+/// How a reader lists a row's callers whole where the size target cut them,
+/// read off the references as the row's were.
+const RELIST_CALLERS: &str = "list a row's cut callers whole, at its file:line:column, with \
+                              symora callers --from-references -- <location>";
 
 /// Whether a file holds documentation or configuration (Markdown, MDX,
 /// YAML, TOML, JSON), which search leaves out unless named. Their servers
@@ -932,36 +894,11 @@ impl Plan {
     }
 }
 
-/// Where `--callers` reads each row's callers from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CallerSource {
-    /// The references the row's count was taken from: the callables whose
-    /// code holds one, for a row that is itself a function, method or
-    /// constructor. No query beyond the reference count is made.
-    References,
-    /// The language server's incoming calls, asked at the row's position:
-    /// a second workspace search per row, beside the reference count's.
-    CallHierarchy,
-}
-
-impl CallerSource {
-    fn asked(args: &DiffImpactArgs) -> Option<Self> {
-        if args.call_hierarchy {
-            Some(Self::CallHierarchy)
-        } else {
-            args.callers.then_some(Self::References)
-        }
-    }
-}
-
 /// A row once its references were asked: what is still to be read off them.
 struct Measured {
     impact: ChangedSymbolImpact,
     /// The references its count reads as test code's.
     test_refs: Vec<Location>,
-    /// The callers the server named, where derived ones join them, and the
-    /// status its answer has alone.
-    named: Option<(Vec<CallHierarchyItem>, Option<&'static str>)>,
     /// The references its callers are read off, where any are.
     derive_from: Option<Vec<Location>>,
     /// Where it runs, for a constructor run by calling its type.
@@ -997,7 +934,7 @@ async fn analyze_hunks(
     app: &App,
     hunks: &[DiffHunk],
     preimage_ref: &str,
-    callers: Option<CallerSource>,
+    callers: bool,
     max_symbols: usize,
 ) -> HunkAnalysis {
     let Plan {
@@ -1027,7 +964,6 @@ async fn analyze_hunks(
                 Row::Settled(impact) => Measured {
                     impact,
                     test_refs: Vec::new(),
-                    named: None,
                     derive_from: None,
                     constructions: None,
                     uncounted: None,
@@ -1067,23 +1003,11 @@ async fn analyze_hunks(
     let root = app.output.root();
     let limit = app.config().lsp.calls_limit;
     for row in &mut measured {
-        // Where the server names the callers the constructions give, it reports
-        // them as calls itself, and its list stands alone.
-        let mut reported = false;
         if let Some(references) = row.derive_from.take() {
             match callers_from_references(&references, |file| {
                 declarations.get(file).and_then(|read| read.as_deref().ok())
             }) {
-                Some(DerivedCallers {
-                    callers: derived,
-                    outside,
-                }) => {
-                    let (mut callers, status) = row.named.take().unwrap_or_default();
-                    let named = !callers.is_empty() && !derived.is_empty();
-                    reported = !join_callers(&mut callers, derived) && named;
-                    if reported {
-                        row.impact.callers_status = status;
-                    }
+                Some(DerivedCallers { callers, outside }) => {
                     row.impact.callers = Some(with_cap(
                         Section::with_total(
                             callers
@@ -1093,7 +1017,7 @@ async fn analyze_hunks(
                                 .collect(),
                             callers.len(),
                         )
-                        .with_hints(outside.hint().filter(|_| !reported).into_iter().collect()),
+                        .with_hints(outside.hint().into_iter().collect()),
                         Cap::Config("lsp.calls_limit"),
                     ));
                 }
@@ -1119,10 +1043,7 @@ async fn analyze_hunks(
                 "{}:{}: {}.",
                 row.impact.location.file,
                 row.impact.location.line,
-                match reported {
-                    true => constructions.uncounted_hint(name),
-                    false => constructions.hint(name),
-                }
+                constructions.hint(name)
             ));
         }
     }
@@ -1388,8 +1309,7 @@ async fn plan_hunks(app: &App, hunks: &[DiffHunk], preimage_ref: &str, max_symbo
 
 /// A live changed symbol's row: its references asked where the language
 /// server reads it, as `symbols --refs` asks them, and with `--callers` the
-/// references to read its callers off, or with `--call-hierarchy` its
-/// callers asked at that same position.
+/// references to read its callers off.
 async fn analyze_symbol_impact(
     app: &App,
     supertypes: &Supertypes<'_>,
@@ -1397,77 +1317,30 @@ async fn analyze_symbol_impact(
     file: &Path,
     sym: &Symbol,
     change_type: ChangeType,
-    callers: Option<CallerSource>,
+    callers: bool,
 ) -> Measured {
     let lsp = app.lsp.as_ref();
     let root = app.output.root();
     let outcome = answer.references_of(lsp, file, sym, root).await;
     let count = ReferenceCount::of(&outcome, app.test_scope());
-    let mut callers_failure = None;
 
     let constructions = match &outcome {
         Ok(Some(analysis)) => analysis.constructions().cloned(),
         _ => None,
     };
-    let given = match callers {
-        Some(CallerSource::CallHierarchy) => Given::ReferencesAndCallers,
-        _ => Given::References,
-    };
     let uncounted = match &outcome {
-        Ok(Some(analysis)) => supertypes.uncounted_of(analysis, given).await,
+        Ok(Some(analysis)) => supertypes.uncounted_of(analysis, Given::References).await,
         _ => None,
     };
-    let sites = constructions
-        .as_ref()
-        .and_then(|constructions| constructions.sites.clone());
-    let mut named = None;
-    let mut derive_from = None;
-    let (callers, callers_status) = match (callers, &outcome) {
-        (None, _) => (None, None),
-        (Some(CallerSource::References), _) if !sym.kind.is_callable() => {
-            (None, Some(NOT_CALLABLE))
+    let (derive_from, callers_status) = match &outcome {
+        _ if !callers => (None, None),
+        _ if !sym.kind.is_callable() => (None, Some(NOT_CALLABLE)),
+        Ok(Some(analysis)) => {
+            let sites = constructions.as_ref().and_then(|c| c.sites.as_deref());
+            let references = [analysis.references(), sites.unwrap_or_default()].concat();
+            (Some(references), None)
         }
-        (Some(CallerSource::References), Ok(Some(analysis))) => {
-            let mut references = analysis.references().to_vec();
-            references.extend(sites.unwrap_or_default());
-            derive_from = Some(references);
-            (None, Some(REFERENCES_DERIVED))
-        }
-        (Some(CallerSource::CallHierarchy), Ok(Some(analysis))) => {
-            let anchor = analysis.anchor();
-            match lsp
-                .incoming_calls(&anchor.file, anchor.line, anchor.column)
-                .await
-            {
-                // Callers the constructions name join the server's, which
-                // makes the list no longer the server's answer alone.
-                Ok(calls) if sites.is_some() => {
-                    named = Some((calls.data, calls.indexing.map(|_| INDEXING_DEGRADED)));
-                    derive_from = sites;
-                    (None, Some(REFERENCES_DERIVED))
-                }
-                Ok(calls) => (
-                    Some(with_cap(
-                        Section::with_total(
-                            calls
-                                .data
-                                .iter()
-                                .take(app.config().lsp.calls_limit)
-                                .map(|c| CallHierarchyOutput::caller(c, root))
-                                .collect(),
-                            calls.data.len(),
-                        ),
-                        Cap::Config("lsp.calls_limit"),
-                    )),
-                    calls.indexing.map(|_| INDEXING_DEGRADED),
-                ),
-                Err(error) => {
-                    callers_failure = RowFailure::of(&error);
-                    (None, Some(CoverageReason::of(&error).as_str()))
-                }
-            }
-        }
-        (Some(_), _) => (None, Some(CoverageReason::Unavailable.as_str())),
+        _ => (None, Some(CoverageReason::Unavailable.as_str())),
     };
 
     let refs_status = count.status();
@@ -1490,17 +1363,16 @@ async fn analyze_symbol_impact(
             test_refs: test_refs.as_ref().map(Vec::len),
             prod_refs,
             refs_status,
-            callers,
+            callers: None,
             callers_status,
             deletion: None,
         },
         test_refs: test_refs.unwrap_or_default(),
-        named,
         derive_from,
         constructions,
         uncounted,
         refs_failure,
-        callers_failure,
+        callers_failure: None,
     }
 }
 
@@ -1989,51 +1861,9 @@ mod tests {
         assert_eq!(v["callers"]["items"][0]["call_site"]["line"], 10, "{v}");
     }
 
-    /// A row's cut callers are listed whole by `callers` read as the row's
-    /// were, at the row; with no caller listed, no list can be cut.
     #[test]
-    fn a_rows_cut_callers_are_listed_whole_by_callers_read_as_the_rows_were() {
-        let row = |callers: Option<Section<CallHierarchyOutput>>| ChangedSymbolImpact {
-            name: Some("compute".to_string()),
-            kind: Some("function".to_string()),
-            location: loc(),
-            change_type: ChangeType::Modified,
-            refs: Some(3),
-            test_refs: Some(0),
-            prod_refs: Some(3),
-            refs_status: None,
-            callers,
-            callers_status: None,
-            deletion: None,
-        };
-        let caller = || CallHierarchyOutput {
-            name: "use".to_string(),
-            kind: "function".to_string(),
-            location: loc(),
-            call_site: None,
-            body: None,
-            body_omitted: None,
-        };
-        let listed = [row(None), row(Some(Section::new(vec![caller()])))];
-
-        let derived = callers_relist(&listed, false).expect("a caller is listed");
-        let hierarchy = callers_relist(&listed, true).expect("a caller is listed");
-
-        assert!(
-            derived.ends_with("with symora callers --from-references -- <location>"),
-            "{derived}"
-        );
-        assert!(
-            hierarchy.ends_with("with symora callers -- <location>"),
-            "{hierarchy}"
-        );
-        for relist in [&derived, &hierarchy] {
-            crate::cli::assert_named_commands_parse(relist);
-        }
-        assert_eq!(
-            callers_relist(&[row(None), row(Some(Section::new(Vec::new())))], false),
-            None
-        );
+    fn a_rows_cut_callers_are_listed_by_a_command_that_runs() {
+        crate::cli::assert_named_commands_parse(RELIST_CALLERS);
     }
 
     /// Rows the budget left name one run over the files they lie in, each
@@ -2072,7 +1902,6 @@ mod tests {
             staged: true,
             path: None,
             callers: true,
-            call_hierarchy: false,
             max_symbols: crate::constants::defaults::DIFF_IMPACT_MAX_SYMBOLS,
         };
 

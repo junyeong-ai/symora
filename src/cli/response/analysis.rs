@@ -141,7 +141,7 @@ pub struct RefsOutput {
 
 /// The `*_status` of a count taken under degraded workspace indexing, which
 /// makes it a lower bound.
-pub const INDEXING_DEGRADED: &str = "indexing_degraded";
+const INDEXING_DEGRADED: &str = "indexing_degraded";
 
 /// The `callers_status` of callers read off the references to a symbol
 /// rather than asked of the server's call hierarchy: the callables whose

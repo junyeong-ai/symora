@@ -19,8 +19,8 @@ mod lsp;
 mod symbol;
 
 pub use analysis::{
-    AffectedFileOutput, INDEXING_DEGRADED, ImpactOutput, NOT_CALLABLE, REFERENCES_DERIVED,
-    RefOutput, ReferenceCount, RefsOutput, TargetOutput, TestOutput, share, test_files,
+    AffectedFileOutput, ImpactOutput, NOT_CALLABLE, REFERENCES_DERIVED, RefOutput, ReferenceCount,
+    RefsOutput, TargetOutput, TestOutput, share, test_files,
 };
 pub use editing::{
     CallerFileDiagnostics, CallerVerification, EditDiagnostics, EditOutput, FileChangeOutput,

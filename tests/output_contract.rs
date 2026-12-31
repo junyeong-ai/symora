@@ -791,7 +791,8 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
         excluded_files_count: Some(1),
         total_references: Some(4),
         refs_status_counts: BTreeMap::from([("indexing_degraded", 1)]),
-        callers_status_counts: BTreeMap::from([("not_callable", 1), ("references_derived", 1)]),
+        callers_status: Some("references_derived"),
+        callers_status_counts: BTreeMap::from([("not_callable", 1)]),
         incomplete: false,
         hints: vec![
             "--path leaves out 1 of the 3 files the diff changes, which this answer does not \
@@ -808,7 +809,6 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
                 refs: Some(3),
                 test_refs: Some(1),
                 prod_refs: Some(2),
-                callers_status: Some("references_derived"),
                 callers: Some(with_cap(
                     Section::with_total(vec![CallHierarchyOutput::caller(&caller, &root())], 2),
                     Cap::Config("lsp.calls_limit"),

@@ -21,8 +21,7 @@ appended on a document-symbol request and answers it once the test creates
 the one with `.release` appended, or after 30 seconds, so that a test can act
 while one is in flight and choose when it is answered. `error-on-shutdown` logs an
 error before it answers shutdown, as a server whose teardown fails does.
-`failed-references` and `failed-incoming-calls` answer those requests with
-an internal error.
+`failed-references` answers every references request with an internal error.
 """
 
 import json
@@ -170,8 +169,7 @@ while True:
         result = document_symbols(path_of(params["textDocument"]["uri"]))
     elif method == "textDocument/references" and "unanswered-references" in modes:
         continue
-    elif (method == "textDocument/references" and "failed-references" in modes) or (
-            method == "callHierarchy/incomingCalls" and "failed-incoming-calls" in modes):
+    elif method == "textDocument/references" and "failed-references" in modes:
         send({"jsonrpc": "2.0", "id": message["id"],
               "error": {"code": -32603, "message": f"{method} failed"}})
         continue

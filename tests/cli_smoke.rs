@@ -2206,7 +2206,7 @@ fn callers_are_read_off_the_references_counted() {
         [
             (
                 "target".to_string(),
-                Some("references_derived".to_string()),
+                None,
                 vec![("use".to_string(), 5), ("keep".to_string(), 13)]
             ),
             (
@@ -2230,9 +2230,10 @@ fn callers_are_read_off_the_references_counted() {
     );
     assert_eq!(
         page["callers_status_counts"],
-        serde_json::json!({"not_callable": 1, "references_derived": 1}),
+        serde_json::json!({"not_callable": 1}),
         "{page}"
     );
+    assert_eq!(page["callers_status"], "references_derived", "{page}");
     let asked = std::fs::read_to_string(repo.join(".symora/log")).unwrap();
     assert!(
         !asked.contains("callHierarchy"),
@@ -2272,11 +2273,7 @@ fn a_path_confines_the_changes_not_where_their_references_are_found() {
     assert_eq!(page["excluded_files_count"], 1, "{page}");
     assert_eq!(
         callers_by_row(&page),
-        [(
-            "one".to_string(),
-            Some("references_derived".to_string()),
-            vec![("use".to_string(), 5)]
-        )],
+        [("one".to_string(), None, vec![("use".to_string(), 5)])],
         "{page}"
     );
     assert_eq!(
@@ -2336,8 +2333,7 @@ fn a_diff_the_budget_cut_short_names_the_budget_and_the_path() {
 }
 
 /// A row a query failed for says so, in a hint naming the failure and the
-/// rows it left: a count `symbols --refs` and `diff-impact` lack, and on
-/// `diff-impact --call-hierarchy` the callers of a row whose count was taken.
+/// rows it left, a count `symbols --refs` and `diff-impact` lack.
 #[cfg(unix)]
 #[test]
 fn a_row_a_query_failed_for_names_the_failure() {
@@ -2352,24 +2348,21 @@ fn a_row_a_query_failed_for_names_the_failure() {
     let repo = dir.path();
     let server = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/lsp/reference_server.py");
-    let configure = |mode: &str| {
-        let config = serde_json::json!({"lsp": {"servers": {"python": {
-            "command": "python3",
-            "args": [server, repo.join(".symora/log"), mode],
-        }}}});
-        std::fs::write(
-            repo.join(".symora/config.toml"),
-            toml::to_string(&config).unwrap(),
-        )
-        .unwrap();
-    };
+    let config = serde_json::json!({"lsp": {"servers": {"python": {
+        "command": "python3",
+        "args": [server, repo.join(".symora/log"), "failed-references"],
+    }}}});
+    std::fs::write(
+        repo.join(".symora/config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
     let names = |hints: &serde_json::Value, expected: &str| {
         hints
             .as_array()
             .is_some_and(|hints| hints.iter().any(|hint| hint == expected))
     };
 
-    configure("failed-references");
     let listing = json_ok(repo, &["symbols", "a.py", "--refs"]);
     assert_eq!(
         listing["items"][0]["refs_status"], "unavailable",
@@ -2393,20 +2386,6 @@ fn a_row_a_query_failed_for_names_the_failure() {
             &page["hints"],
             "No references were counted for one (a.py:1): Server error [-32603]: \
              textDocument/references failed."
-        ),
-        "{page}"
-    );
-
-    configure("failed-incoming-calls");
-    let page = diff_impact_in_process(repo, &["--call-hierarchy"]);
-    let row = &page["changes"]["items"][0];
-    assert_eq!(row["refs"], 1, "{page}");
-    assert_eq!(row["callers_status"], "unavailable", "{page}");
-    assert!(
-        names(
-            &page["hints"],
-            "No callers were listed for one (a.py:1): Server error [-32603]: \
-             callHierarchy/incomingCalls failed."
         ),
         "{page}"
     );
@@ -2621,38 +2600,6 @@ fn a_symbols_response_past_its_size_target_cuts_members_before_declarations() {
     assert!(
         !said.iter().any(|hint| hint.contains("pass --limit")),
         "raising --limit lists no more of what the fitter cut: {page}"
-    );
-}
-
-/// `--call-hierarchy` asks the server's call hierarchy for every changed
-/// symbol instead, the class's included: this fake, as ty does, names
-/// the calls alone, so the function passed as a value from `keep` is no
-/// caller here, and the class's construction in `make` is one.
-#[cfg(unix)]
-#[test]
-fn call_hierarchy_asks_the_server_for_every_changed_symbol() {
-    let Some(dir) = repo_with_changed_callables() else {
-        return;
-    };
-    let repo = dir.path();
-    let page = diff_impact_in_process(repo, &["--call-hierarchy"]);
-    assert_eq!(
-        callers_by_row(&page),
-        [
-            ("target".to_string(), None, vec![("use".to_string(), 5)]),
-            ("Shape".to_string(), None, vec![("make".to_string(), 9)]),
-        ],
-        "{page}"
-    );
-    assert!(page.get("callers_status_counts").is_none(), "{page}");
-    let asked = std::fs::read_to_string(repo.join(".symora/log")).unwrap();
-    assert_eq!(
-        asked
-            .lines()
-            .filter(|line| line.starts_with("callHierarchy/incomingCalls"))
-            .count(),
-        2,
-        "{asked}"
     );
 }
 
@@ -3009,7 +2956,7 @@ fn an_error_a_server_logs_while_stopping_shows_only_under_verbose() {
 /// the callables holding the class's references that the syntax tree reads
 /// as called — `make` and `total`, not the import or the annotation — marked
 /// as derived, and every surface says they are a lower bound: `callers`,
-/// both diff-impact modes, and `refs`, whose count stays the references to
+/// `diff-impact --callers`, and `refs`, whose count stays the references to
 /// `__init__` itself.
 #[cfg(unix)]
 #[test]
@@ -3046,33 +2993,28 @@ fn a_python_constructors_callers_are_its_classs_calls() {
             })
         })
     };
-    for mode in ["--callers", "--call-hierarchy"] {
-        let page = diff_impact_in_process(repo, &[mode]);
-        let row = page["changes"]["items"]
-            .as_array()
-            .expect("changes")
-            .iter()
-            .find(|row| row["name"] == "__init__")
-            .unwrap_or_else(|| panic!("{mode}: {page}"));
-        assert_eq!(row["refs"], 0, "{mode}: {page}");
-        assert_eq!(
-            row["callers_status"], "references_derived",
-            "{mode}: {page}"
-        );
-        let callers: Vec<(&str, u64)> = row["callers"]["items"]
-            .as_array()
-            .expect("callers")
-            .iter()
-            .map(|caller| {
-                (
-                    caller["name"].as_str().unwrap(),
-                    caller["call_site"]["line"].as_u64().unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(callers, [("make", 5), ("total", 9)], "{mode}: {page}");
-        assert!(lower_bound(&page["hints"]), "{mode}: {page}");
-    }
+    let page = diff_impact_in_process(repo, &["--callers"]);
+    let row = page["changes"]["items"]
+        .as_array()
+        .expect("changes")
+        .iter()
+        .find(|row| row["name"] == "__init__")
+        .unwrap_or_else(|| panic!("{page}"));
+    assert_eq!(row["refs"], 0, "{page}");
+    assert_eq!(page["callers_status"], "references_derived", "{page}");
+    let callers: Vec<(&str, u64)> = row["callers"]["items"]
+        .as_array()
+        .expect("callers")
+        .iter()
+        .map(|caller| {
+            (
+                caller["name"].as_str().unwrap(),
+                caller["call_site"]["line"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(callers, [("make", 5), ("total", 9)], "{page}");
+    assert!(lower_bound(&page["hints"]), "{page}");
 
     let out = symora()
         .args(["callers", "shapes.py:2"])
