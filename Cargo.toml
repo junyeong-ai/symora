@@ -18,7 +18,7 @@ path = "src/main.rs"
 [dependencies]
 # Async runtime — tracked on the latest tokio 1.x. Minor bumps are
 # semver-compatible and gated by the test suite; 2.0 is a deliberate migration.
-tokio = { version = "1.55.0", features = ["full"] }
+tokio = { version = "1.55.1", features = ["full"] }
 futures = "0.3.34"
 tokio-util = { version = "0.7.20", features = ["io", "rt"] }
 
@@ -30,7 +30,7 @@ serde = { version = "1.0.230", features = ["derive"] }
 # preserve_order keeps JSON object key order on round-trip (structs already
 # serialize in declaration order; this only affects `Value` maps), so a response
 # edited as a `Value` before it is printed keeps the order its fields declare.
-serde_json = { version = "1.0.157", features = ["preserve_order"] }
+serde_json = { version = "1.0.158", features = ["preserve_order"] }
 serde_repr = "0.1.21"
 # Reports the config keys deserialization ignored, so a mistyped or retired
 # setting is disclosed instead of silently doing nothing.
@@ -43,7 +43,7 @@ toml = { version = "1.2.3", features = ["preserve_order"] }
 semver = "1.0.28"
 
 # Error Handling
-thiserror = "2.0.24"
+thiserror = "2.0.27"
 anyhow = "1.0.105"
 
 # AST Parsing
@@ -61,11 +61,11 @@ tree-sitter-ruby = "0.23.1"
 tree-sitter-c-sharp = "0.25.1"
 tree-sitter-lua = "0.5"
 tree-sitter-kotlin-sg = "0.4.1"
-tree-sitter-swift = "0.7.4"
+tree-sitter-swift = "0.7.6"
 tree-sitter-scala = "0.26.15"
 tree-sitter-elixir = "0.3.5"
 tree-sitter-dart = "0.3.0"
-tree-sitter-hcl = "1.1.0"
+tree-sitter-hcl = "2.0.0"
 streaming-iterator = "0.1.9"
 
 # Logging
@@ -74,7 +74,7 @@ tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
 
 # Utilities
 dirs = "7.0.0"
-async-trait = "0.1.92"
+async-trait = "0.1.95"
 ignore = "0.4.35"
 globset = "0.4.22"
 
