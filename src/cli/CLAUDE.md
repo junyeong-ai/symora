@@ -12,3 +12,4 @@ A command that goes around one of these answers about another symbol, miscounts 
 - Omit what is unknown. A zero, an empty string or an empty list reads as a fact: a count not taken is absent, with a `*_status` that says why.
 - State what was observed, never a verdict. A static zero is not "unused", a test reference is not coverage, and a caller graph is not a risk score.
 - Declare every field that is no list before the lists: a reader may see only the head of a response.
+- Give a list that grows with the project the shared `Section` shape. The size limit can shorten nothing else, so a bare array takes the room of the lists beside it.

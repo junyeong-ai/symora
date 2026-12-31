@@ -338,7 +338,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/symora/main/scripts/ins
 | `--interactive` | Ask at each step |
 | `--verify-attestations` | Also verify GitHub build provenance (needs a logged-in `gh`) |
 
-Every download is checked against its SHA-256. With `gh` installed, `symora self update` also verifies build provenance (releases from v0.21.0).
+Every download is checked against its SHA-256. With `gh` installed, `symora self update` also verifies build provenance.
 
 </details>
 
