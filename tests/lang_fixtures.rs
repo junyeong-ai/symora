@@ -977,6 +977,117 @@ fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
     );
 }
 
+/// tsc searches the projects it has loaded alone, so each answer here is of a
+/// workspace whose projects no other references: the first one asked for, and
+/// the one after a project joined.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
+    if !tsc_on_path() {
+        return;
+    }
+    let project = "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"src\"]}\n";
+    let uses = |import: &str, call: &str| {
+        format!(
+            "import {import} from \"../../core/src/index.js\";\n\nexport const used = {call};\n"
+        )
+    };
+    let repo = repository(&[
+        ("core/tsconfig.json", project),
+        (
+            "core/src/index.ts",
+            "export function area(radius: number): number {\n  return 3 * radius ** 2;\n}\n\
+             export { area as surface };\nexport default function edge(): number {\n  return 1;\n}\n",
+        ),
+        ("named/tsconfig.json", project),
+        ("named/src/a.ts", &uses("{ area }", "area(1)")),
+        ("renamed/tsconfig.json", project),
+        ("renamed/src/a.ts", &uses("{ surface }", "surface(1)")),
+        ("default/tsconfig.json", project),
+        ("default/src/a.ts", &uses("anything", "anything()")),
+        // The project's own configuration leaves this one out.
+        ("named/test/a.ts", &uses("{ area }", "area(2)")),
+    ]);
+    let session = Session::new(
+        "tsc_finds_the_uses_in_projects_nothing_has_opened",
+        repo.path(),
+    );
+    let files = |page: &Value, list: &str| {
+        let mut files: Vec<String> = page[list]
+            .as_array()
+            .unwrap_or_else(|| panic!("no {list} in {page}"))
+            .iter()
+            .map(|item| item["file"].as_str().unwrap().to_string())
+            .collect();
+        files.dedup();
+        files.sort();
+        files
+    };
+
+    let renamed = session.ask(&["rename", "core/src/index.ts:1:17", "size", "--dry-run"]);
+    assert_eq!(
+        files(&renamed, "changes"),
+        ["core/src/index.ts", "named/src/a.ts", "named/test/a.ts"],
+        "{renamed}"
+    );
+    let callers = session.ask(&["callers", "core/src/index.ts:1"]);
+    assert_eq!(
+        files(&callers, "items"),
+        ["named/src/a.ts", "named/test/a.ts", "renamed/src/a.ts"],
+        "{callers}"
+    );
+    let defaulted = session.ask(&["refs", "core/src/index.ts:5"]);
+    assert_eq!(
+        files(&defaulted, "items"),
+        ["default/src/a.ts"],
+        "{defaulted}"
+    );
+
+    let late = repo.path().join("late");
+    std::fs::create_dir_all(late.join("src")).unwrap();
+    std::fs::write(late.join("tsconfig.json"), project).unwrap();
+    std::fs::write(late.join("src/a.ts"), uses("{ area }", "area(3)")).unwrap();
+    session.settled(
+        &["refs", "core/src/index.ts:1"],
+        |page| files(page, "items").contains(&"late/src/a.ts".to_string()),
+        "a project added while the server runs is searched",
+    );
+}
+
+/// More files that no project includes than tsc is given at once: those that
+/// spell the name are found, and where they are too many the answer says it is
+/// short and no rename is applied from it.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
+    if !tsc_on_path() {
+        return;
+    }
+    let repo = repository(&[(
+        "core.js",
+        "export function common() {}\nexport function rare() {}\n",
+    )]);
+    for file in 0..120 {
+        let name = if file == 119 { "rare" } else { "common" };
+        std::fs::write(
+            repo.path().join(format!("use{file:03}.js")),
+            format!("import {{ {name} }} from \"./core.js\";\n{name}();\n"),
+        )
+        .unwrap();
+    }
+    let session = Session::new(
+        "tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed",
+        repo.path(),
+    );
+    let rare = session.ask(&["refs", "core.js:2"]);
+    assert_eq!(rare["count"], 2, "{rare}");
+    assert_eq!(rare["indexing"], "unconfirmed", "{rare}");
+    let common = session.ask(&["refs", "core.js:1"]);
+    assert_eq!(common["indexing"], "partial", "{common}");
+    let refused = session.ask(&["rename", "core.js:1:17", "usual", "--accept-unconfirmed"]);
+    assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+}
+
 /// tsc serves a workspace whose root `tsconfig.json` references its packages:
 /// references cross the package boundary, diagnostics answer for the content
 /// just written, and a function passed to a call is no declaration.

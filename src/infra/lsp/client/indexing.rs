@@ -8,7 +8,9 @@
 //! files to the end before it searches them (`Project::files`, ty_project
 //! lib.rs), so its first answer is read from the whole workspace
 //! ([`reads_the_workspace_to_answer`]). Any other server's answers stay
-//! unconfirmed.
+//! unconfirmed, tsc's among them though it is made to hold every project
+//! (`projects`): one that imports a package through built declarations with no
+//! declaration map uses those, and nothing it answers says so.
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -188,6 +190,7 @@ impl LspClient {
     /// remains signal-driven; elapsed time does not confirm indexing.
     pub fn note_document_changed(&self) {
         bump_content_generation();
+        self.projects.outdate();
     }
 
     pub async fn await_indexing_signal(&self) -> Option<IndexingDegradation> {

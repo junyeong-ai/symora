@@ -26,6 +26,7 @@ mod capabilities;
 mod diagnostic_pull;
 mod indexing;
 mod process;
+mod projects;
 
 use capabilities::{client_capabilities, offers_pull_diagnostics};
 use diagnostic_pull::{DIAGNOSTIC_METHOD, PullProviders};
@@ -37,7 +38,7 @@ pub use indexing::{IndexingEvent, IndexingQuery, IndexingState};
 
 type PendingRequest = oneshot::Sender<Response>;
 
-const MAX_OPEN_DOCUMENTS: usize = 100;
+pub const MAX_OPEN_DOCUMENTS: usize = 100;
 const MAX_DIAGNOSTICS_CACHE: usize = 200;
 
 /// Monotonic workspace-content generation. Bumped whenever any client
@@ -151,6 +152,7 @@ use std::collections::VecDeque;
 
 struct DocumentCache {
     docs: HashMap<String, DocumentState>,
+    /// The documents that make room for others, least recently used last.
     lru_order: VecDeque<String>,
 }
 
@@ -170,12 +172,34 @@ impl DocumentCache {
     }
 
     fn touch(&mut self, uri: &str) {
-        self.lru_order.retain(|u| u != uri);
-        self.lru_order.push_front(uri.to_string());
+        if let Some(at) = self.lru_order.iter().position(|open| open == uri) {
+            self.lru_order.remove(at);
+            self.lru_order.push_front(uri.to_string());
+        }
+    }
+
+    /// Keep an open document open until it is unpinned or its file is gone.
+    fn pin(&mut self, uri: &str) {
+        self.lru_order.retain(|open| open != uri);
+    }
+
+    fn unpin(&mut self, uri: &str) {
+        if self.docs.contains_key(uri) && !self.lru_order.iter().any(|open| open == uri) {
+            self.lru_order.push_front(uri.to_string());
+        }
+    }
+
+    fn pinned(&self) -> Vec<String> {
+        self.docs
+            .keys()
+            .filter(|uri| !self.lru_order.contains(uri))
+            .cloned()
+            .collect()
     }
 
     fn insert(&mut self, uri: String, state: DocumentState) -> Option<String> {
-        let evicted = if self.docs.len() >= MAX_OPEN_DOCUMENTS && !self.docs.contains_key(&uri) {
+        let evicted = if self.lru_order.len() >= MAX_OPEN_DOCUMENTS && !self.docs.contains_key(&uri)
+        {
             self.evict_lru()
         } else {
             None
@@ -380,6 +404,7 @@ pub struct LspClient {
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
+    projects: projects::HeldProjects,
     /// Kept only for a language whose server is offered pull diagnostics.
     pull_providers: std::sync::Mutex<PullProviders>,
     /// The settings snapshot used for this session's configuration replies.
@@ -435,6 +460,7 @@ impl LspClient {
             file_watching,
             watched_files: std::sync::Mutex::new(WatchRegistry::default()),
             watched_backlog: Arc::default(),
+            projects: projects::HeldProjects::default(),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
         })
@@ -1265,9 +1291,13 @@ impl LspClient {
             complete: false,
         };
         let (version, outcome, evicted) = {
-            let language_id = self
-                .language
-                .document_id(&crate::models::lsp::uri_to_path(uri));
+            // tsc reads both of its languages, whichever of them it serves.
+            let path = crate::models::lsp::uri_to_path(uri);
+            let language = match Language::from_path(&path) {
+                own @ (Language::TypeScript | Language::JavaScript) => own,
+                _ => self.language,
+            };
+            let language_id = language.document_id(&path);
 
             if let Some(state) = cache.get_mut(uri) {
                 state.disk = disk;
@@ -1636,6 +1666,7 @@ impl LspClient {
     /// They join its [`Backlog`], so the caller never waits on the server and
     /// no budget of anyone's cuts them off while it lives.
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
+        self.projects.note(changes);
         let events = self
             .watched_files
             .lock()
@@ -1729,6 +1760,25 @@ mod test_support {
 mod tests {
     use super::test_support::{notify_client, test_client};
     use super::*;
+
+    #[test]
+    fn a_pinned_document_makes_room_for_no_other() {
+        let mut cache = DocumentCache::new();
+        let open = |cache: &mut DocumentCache, name: String| {
+            cache.insert(name, DocumentState::new("", None))
+        };
+        for name in ["pinned", "released"] {
+            open(&mut cache, name.to_string());
+            cache.pin(name);
+        }
+        cache.unpin("released");
+        cache.get_mut("pinned");
+        let closed: Vec<String> = (0..MAX_OPEN_DOCUMENTS)
+            .filter_map(|n| open(&mut cache, n.to_string()))
+            .collect();
+        assert_eq!(closed, ["released"]);
+        assert_eq!(cache.pinned(), ["pinned"]);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

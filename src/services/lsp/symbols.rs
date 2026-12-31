@@ -11,6 +11,7 @@ use crate::services::symbols::SymbolExtractor;
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
+use super::projects::hold_declarations;
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn find_symbols(
@@ -189,7 +190,8 @@ pub(super) async fn workspace_symbols(
                     tracing::warn!("No {} files found in workspace for indexing", language);
                     Some(crate::models::lsp::IndexingDegradation::Unconfirmed)
                 };
-                let indexing = client.indexing_query(waited);
+                let loaded = hold_declarations(&client, max_file_size, &query).await?;
+                let indexing = client.indexing_query(waited.max(loaded));
 
                 let params = serde_json::json!({ "query": query });
                 tracing::debug!(

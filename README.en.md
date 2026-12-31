@@ -197,6 +197,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
+| `indexing: "partial"` | Too many TypeScript or JavaScript files that may use the name are in no `tsconfig.json` or `jsconfig.json`, so the server did not read them all | Add one that includes them. Until then search the name with `rg` |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 

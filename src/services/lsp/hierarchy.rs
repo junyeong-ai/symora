@@ -11,6 +11,7 @@ use crate::models::lsp::{CallHierarchyItem, Indexed, path_to_uri};
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
+use super::projects::{REFERENCES, hold_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn incoming_calls(
@@ -60,12 +61,21 @@ async fn call_hierarchy(
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
                 client.sync_document(&uri, &content).await?;
+                let position =
+                    to_lsp_position(line, column, &content, client.position_encoding().await);
                 let waited = ensure_indexed(&client, &file, manager.root()).await;
-                let indexing = client.indexing_query(waited);
+                let loaded = match incoming {
+                    true => {
+                        hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?
+                    }
+                    // The file's own project resolves what it calls.
+                    false => None,
+                };
+                let indexing = client.indexing_query(waited.max(loaded));
 
                 let prepare_params = serde_json::json!({
                     "textDocument": { "uri": uri },
-                    "position": to_lsp_position(line, column, &content, client.position_encoding().await)
+                    "position": position
                 });
 
                 let items: Option<Vec<LspCallHierarchyItem>> = client
@@ -98,7 +108,9 @@ async fn call_hierarchy(
                     let calls: Option<Vec<CallHierarchyIncomingCall>> = client
                         .request("callHierarchy/incomingCalls", Some(follow_params))
                         .await
-                        .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, feature))?;
+                        .map_err(|err| {
+                            unsupported_if_unimplemented(err, &manager, &file, feature)
+                        })?;
 
                     Ok(indexing.finish(
                         calls
@@ -111,22 +123,24 @@ async fn call_hierarchy(
                                     &mut conv,
                                 );
                                 CallHierarchyItem {
-                                name: c.from.name,
-                                kind: convert_symbol_kind(c.from.kind, &location.file),
-                                location,
-                                call_site: c
-                                    .from_ranges
-                                    .first()
-                                    .map(|r| uri_range_to_location(&c.from.uri, r, &mut conv)),
+                                    name: c.from.name,
+                                    kind: convert_symbol_kind(c.from.kind, &location.file),
+                                    location,
+                                    call_site: c
+                                        .from_ranges
+                                        .first()
+                                        .map(|r| uri_range_to_location(&c.from.uri, r, &mut conv)),
                                 }
                             })
-                            .collect()
+                            .collect(),
                     ))
                 } else {
                     let calls: Option<Vec<CallHierarchyOutgoingCall>> = client
                         .request("callHierarchy/outgoingCalls", Some(follow_params))
                         .await
-                        .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, feature))?;
+                        .map_err(|err| {
+                            unsupported_if_unimplemented(err, &manager, &file, feature)
+                        })?;
 
                     Ok(indexing.finish(
                         calls
@@ -139,16 +153,16 @@ async fn call_hierarchy(
                                     &mut conv,
                                 );
                                 CallHierarchyItem {
-                                name: c.to.name,
-                                kind: convert_symbol_kind(c.to.kind, &location.file),
-                                location,
-                                call_site: c
-                                    .from_ranges
-                                    .first()
-                                    .map(|r| uri_range_to_location(&uri, r, &mut conv)),
+                                    name: c.to.name,
+                                    kind: convert_symbol_kind(c.to.kind, &location.file),
+                                    location,
+                                    call_site: c
+                                        .from_ranges
+                                        .first()
+                                        .map(|r| uri_range_to_location(&uri, r, &mut conv)),
                                 }
                             })
-                            .collect()
+                            .collect(),
                     ))
                 }
             }

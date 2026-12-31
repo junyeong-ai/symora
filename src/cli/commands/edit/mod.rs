@@ -23,6 +23,7 @@ use crate::cli::utils::{shell_arg, text_search};
 use crate::infra::ast::python_exports;
 use crate::models::lsp::IndexingDegradation;
 use crate::models::symbol::{Language, Location, Symbol};
+use crate::services::source_scan::{is_identifier_char, spells_identifier};
 use crate::utils::char_to_byte_index;
 
 mod pattern;
@@ -494,12 +495,14 @@ fn ensure_anchor_not_stale(symbol: &Symbol, lines: &[String]) -> Result<()> {
     // begins on a leading `///`/`#[…]` line the name never occurs on, and
     // anchoring there would falsely refuse a destructive edit on every
     // documented symbol. An absent name line means the file drifted under the
-    // resolved position — fail closed either way.
+    // resolved position — fail closed either way. The whole identifier, since
+    // a substring would let a stale `process` pass on a replacement line like
+    // `fn preprocess()`.
     let name_line = symbol.location.line;
     let on_name_line = name_line
         .checked_sub(1)
         .and_then(|i| lines.get(i as usize))
-        .is_some_and(|declaration| line_has_whole_identifier(declaration, name));
+        .is_some_and(|declaration| spells_identifier(declaration, name));
     if !on_name_line {
         anyhow::bail!(stale_revision(format!(
             "Symbol '{name}' is no longer on line {name_line} of the current file — it moved or was \
@@ -508,25 +511,6 @@ fn ensure_anchor_not_stale(symbol: &Symbol, lines: &[String]) -> Result<()> {
         )));
     }
     Ok(())
-}
-
-fn is_identifier_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
-}
-
-/// Whether `name` occurs in `line` as a WHOLE identifier — bounded by a
-/// non-identifier character or a line edge on both sides — not merely as a
-/// substring. A substring match would let a stale `process` pass on a
-/// replacement line like `fn preprocess()` or `let process_status = …`,
-/// approving a destructive edit on the wrong code (the failure this guard
-/// exists to prevent).
-fn line_has_whole_identifier(line: &str, name: &str) -> bool {
-    line.match_indices(name).any(|(idx, matched)| {
-        let before = line[..idx].chars().next_back();
-        let after = line[idx + matched.len()..].chars().next();
-        before.is_none_or(|c| !is_identifier_char(c))
-            && after.is_none_or(|c| !is_identifier_char(c))
-    })
 }
 
 /// Delete = splice to zero lines ([`deleted_lines`]), plus the safety check
@@ -909,6 +893,12 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
                         "The readiness wait exhausted its budget; retrying may help once the \
                          language server confirms readiness. Otherwise check `{refs_command}` \
                          yourself and rerun without --expect-no-references."
+                    ),
+                    IndexingDegradation::Partial => format!(
+                        "More files that may use it belong to no tsconfig.json or \
+                         jsconfig.json, or each to its own, than the language server holds \
+                         open at once. Include them in one and retry, or check \
+                         `{refs_command}` yourself and rerun without --expect-no-references."
                     ),
                     IndexingDegradation::Unconfirmed => format!(
                         "The language server has not confirmed workspace readiness, and \

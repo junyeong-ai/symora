@@ -8,6 +8,7 @@ use crate::models::lsp::{Indexed, PrepareRenameResult, RenameResult, path_to_uri
 use super::converters::*;
 use super::helpers::*;
 use super::position::encoded_offset_to_byte;
+use super::projects::{REFERENCES, hold_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn prepare_rename(
@@ -133,26 +134,26 @@ pub(super) async fn rename(
                 verify_document_snapshot(&file, &content, expected_hash)?;
 
                 client.sync_document(&uri, &content).await?;
+                let position =
+                    to_lsp_position(line, column, &content, client.position_encoding().await);
                 let waited = ensure_indexed(&client, &file, manager.root()).await;
-                let indexing = client.indexing_query(waited);
+                let loaded =
+                    hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?;
+                let indexing = client.indexing_query(waited.max(loaded));
                 let params = serde_json::json!({
                     "textDocument": { "uri": uri },
-                    "position": to_lsp_position(line, column, &content, client.position_encoding().await),
+                    "position": position,
                     "newName": new_name
                 });
                 let result: serde_json::Value = client
                     .request("textDocument/rename", Some(params))
                     .await
-                    .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, LspFeature::Rename))?;
+                    .map_err(|err| {
+                        unsupported_if_unimplemented(err, &manager, &file, LspFeature::Rename)
+                    })?;
                 let snapshots = client.validate_workspace_edit(&result).await?;
-                verify_workspace_edit_target(
-                    &file,
-                    expected_hash,
-                    &snapshots,
-                )?;
-                Ok(indexing.finish(
-                    (result, client.position_encoding().await, snapshots)
-                ))
+                verify_workspace_edit_target(&file, expected_hash, &snapshots)?;
+                Ok(indexing.finish((result, client.position_encoding().await, snapshots)))
             }
         })
         .await?;

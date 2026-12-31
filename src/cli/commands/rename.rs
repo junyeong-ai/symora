@@ -215,8 +215,9 @@ fn rename_exports(changes: &mut [FileChangeWithEdits], new_name: &str) {
 /// A preview still runs: it shows what has been computed so far, marked as
 /// the lower bound it is.
 ///
-/// The two degradations differ in what can settle them. A timed-out wait is
-/// one a retry can still see confirmed, so it is never applied. An
+/// The degradations differ in what can settle them. A timed-out wait is one a
+/// retry can still see confirmed, and an edit set known to be partial would
+/// leave the files it lacks with the old name, so neither is ever applied. An
 /// unconfirmed one is usually a server with no readiness channel at all,
 /// where no retry ever confirms, so the caller may accept it once they have
 /// reviewed the preview.
@@ -230,6 +231,11 @@ fn refuse_partial_rename(
         IndexingDegradation::TimedOut => {
             "Use `--dry-run` to inspect the edits. The readiness wait exhausted its budget; \
              retrying may help when the language server subsequently confirms readiness."
+        }
+        IndexingDegradation::Partial => {
+            "More files that may use the name belong to no tsconfig.json or jsconfig.json, or \
+             each to its own, than the language server holds open at once. Include them in one \
+             and retry, or rename them by hand."
         }
         IndexingDegradation::Unconfirmed if accept_unconfirmed => return None,
         IndexingDegradation::Unconfirmed => {
@@ -257,6 +263,10 @@ fn rename_message(dry_run: bool, indexing: Option<IndexingDegradation>) -> Optio
         (true, Some(IndexingDegradation::Unconfirmed)) => Some(
             "Preview only. Workspace readiness was not confirmed; review the edits, then apply \
              them with --accept-unconfirmed.",
+        ),
+        (true, Some(IndexingDegradation::Partial)) => Some(
+            "Preview only. The language server was not given every file that may use the name, so \
+             the edits are short and application is refused.",
         ),
         (true, Some(IndexingDegradation::TimedOut)) => Some(
             "Preview only. The readiness wait timed out; application is refused until a retry \
@@ -342,6 +352,7 @@ mod tests {
     fn unverified_rename_edits_are_preview_only_unless_an_unconfirmed_one_is_accepted() {
         for degradation in [
             IndexingDegradation::TimedOut,
+            IndexingDegradation::Partial,
             IndexingDegradation::Unconfirmed,
         ] {
             let error = refuse_partial_rename(Some(degradation), false, false).unwrap();
@@ -352,10 +363,12 @@ mod tests {
         assert!(
             refuse_partial_rename(Some(IndexingDegradation::Unconfirmed), false, true).is_none()
         );
-        assert!(
-            refuse_partial_rename(Some(IndexingDegradation::TimedOut), false, true).is_some(),
-            "a wait a retry can still settle is never accepted"
-        );
+        for degradation in [IndexingDegradation::TimedOut, IndexingDegradation::Partial] {
+            assert!(
+                refuse_partial_rename(Some(degradation), false, true).is_some(),
+                "an edit set known to be short is never accepted: {degradation:?}"
+            );
+        }
         assert!(refuse_partial_rename(None, false, false).is_none());
         assert!(refuse_partial_rename(None, true, false).is_none());
     }

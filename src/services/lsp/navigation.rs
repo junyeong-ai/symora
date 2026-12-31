@@ -12,6 +12,7 @@ use crate::models::symbol::Location;
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
+use super::projects::{IMPLEMENTATIONS, REFERENCES, hold_uses};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn find_references(
@@ -31,24 +32,32 @@ pub(super) async fn find_references(
             let manager = Arc::clone(&manager);
             let project_root = project_root.clone();
             async move {
-
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
                 client.sync_document(&uri, &content).await?;
+                let position =
+                    to_lsp_position(line, column, &content, client.position_encoding().await);
                 let waited = ensure_indexed(&client, &file, manager.root()).await;
-                let indexing = client.indexing_query(waited);
+                let loaded =
+                    hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?;
+                let indexing = client.indexing_query(waited.max(loaded));
 
                 let params = serde_json::json!({
                     "textDocument": { "uri": uri },
-                    "position": to_lsp_position(line, column, &content, client.position_encoding().await),
+                    "position": position,
                     "context": { "includeDeclaration": true }
                 });
 
                 let result: serde_json::Value = client
-                    .request("textDocument/references", Some(params))
+                    .request(REFERENCES, Some(params))
                     .await
                     .map_err(|err| {
-                        unsupported_if_unimplemented(err, &manager, &file, LspFeature::FindReferences)
+                        unsupported_if_unimplemented(
+                            err,
+                            &manager,
+                            &file,
+                            LspFeature::FindReferences,
+                        )
                     })?;
 
                 if result.is_null() {
@@ -60,12 +69,15 @@ pub(super) async fn find_references(
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
-                let all_locations: Vec<Location> =
-                    locations.iter().map(|l| convert_location(l, &mut conv)).collect();
+                let all_locations: Vec<Location> = locations
+                    .iter()
+                    .map(|l| convert_location(l, &mut conv))
+                    .collect();
 
-                Ok(indexing.finish(
-                    filter_locations_within_project(all_locations, &project_root)
-                ))
+                Ok(indexing.finish(filter_locations_within_project(
+                    all_locations,
+                    &project_root,
+                )))
             }
         })
         .await
@@ -228,24 +240,28 @@ pub(super) async fn find_implementations(
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
                 client.sync_document(&uri, &content).await?;
+                let position =
+                    to_lsp_position(line, column, &content, client.position_encoding().await);
                 let waited = ensure_indexed(&client, &file, manager.root()).await;
-                let indexing = client.indexing_query(waited);
+                let loaded = hold_uses(
+                    &client,
+                    max_file_size,
+                    &file,
+                    position,
+                    // A type that extends an implementation spells that one's
+                    // name rather than the symbol's.
+                    &[REFERENCES, IMPLEMENTATIONS],
+                )
+                .await?;
+                let indexing = client.indexing_query(waited.max(loaded));
 
                 let params = TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier::new(&uri),
-                    position: to_lsp_position(
-                        line,
-                        column,
-                        &content,
-                        client.position_encoding().await,
-                    ),
+                    position,
                 };
 
                 let result: serde_json::Value = client
-                    .request(
-                        "textDocument/implementation",
-                        Some(serde_json::to_value(params)?),
-                    )
+                    .request(IMPLEMENTATIONS, Some(serde_json::to_value(params)?))
                     .await
                     .map_err(|err| {
                         unsupported_if_unimplemented(

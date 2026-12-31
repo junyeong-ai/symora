@@ -7,6 +7,7 @@ mod info;
 mod lifecycle;
 mod navigation;
 mod position;
+mod projects;
 mod rename;
 mod service;
 mod symbols;
