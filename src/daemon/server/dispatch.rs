@@ -244,12 +244,16 @@ mod tests {
     use std::collections::HashMap;
     use tokio::sync::RwLock;
 
+    /// A project whose Go server is missing, whatever the machine has.
     fn project(timeout: u64) -> tempfile::TempDir {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join(".symora")).unwrap();
         std::fs::write(
             root.path().join(".symora/config.toml"),
-            format!("[lsp]\ntimeout_secs = {timeout}\n"),
+            format!(
+                "[lsp]\ntimeout_secs = {timeout}\n\
+                 [lsp.servers.go]\ncommand = \"/nonexistent/gopls\"\n"
+            ),
         )
         .unwrap();
         root
