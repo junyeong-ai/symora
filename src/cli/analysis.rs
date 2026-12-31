@@ -307,16 +307,6 @@ impl Constructions {
             ),
         }
     }
-
-    /// What `member`'s reference count leaves out, where its callers are the
-    /// server's own and none was read off these constructions.
-    pub fn uncounted_hint(&self, member: &str) -> String {
-        format!(
-            "`{member}` runs where `{type_name}` is called, which its server reports as a call \
-             of `{member}` and not as a reference to it, so the reference count leaves those out",
-            type_name = self.type_name
-        )
-    }
 }
 
 /// Whether `language` runs a member by calling the type that declares it
