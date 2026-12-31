@@ -244,7 +244,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | The file changed after it was read | Nothing is written; the answer is `conflict` |
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
 | A rename may be missing places | `rename` refuses to apply. If the answer is `unconfirmed`, review the preview and pass `--accept-unconfirmed` |
-| You want to check the result | `--with-diagnostics` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
+| You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
 One file is replaced atomically. `rename` can touch several, and that is not one transaction: if a write fails partway, the error names the files already changed.
 

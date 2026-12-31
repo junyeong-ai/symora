@@ -244,7 +244,7 @@ flowchart LR
 | 그사이 파일이 바뀌었을 때 | 쓰지 않고 `conflict`로 거부합니다 |
 | 선언을 지울 때 | `edit delete --expect-no-references`는 참조가 없다고 확인될 때만 지웁니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`라면 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용합니다 |
-| 고친 뒤 확인할 때 | `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
+| 고친 뒤 확인할 때 | `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
 
 파일 하나는 원자적으로 바뀌지만, 여러 파일을 고치는 `rename`은 하나의 트랜잭션이 아닙니다. 중간에 실패하면 오류가 이미 바뀐 파일을 알려 줍니다.
 
