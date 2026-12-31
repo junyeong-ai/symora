@@ -1153,14 +1153,6 @@ pub(crate) mod tests {
         ) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError> {
             unreachable!()
         }
-        async fn quick_fixes(
-            &self,
-            _file: &Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<String>, LspError> {
-            unreachable!()
-        }
     }
 
     /// `routes.rs` calls `process_order` (declared in `svc.rs`) from inside

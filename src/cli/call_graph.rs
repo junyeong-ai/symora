@@ -441,14 +441,6 @@ pub(crate) mod test_support {
         ) -> Result<Indexed<Option<RenameResult>>, LspError> {
             unreachable!()
         }
-        async fn quick_fixes(
-            &self,
-            _file: &Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<String>, LspError> {
-            unreachable!()
-        }
     }
 }
 

@@ -854,14 +854,6 @@ mod tests {
         ) -> Result<Indexed<Vec<crate::models::lsp::CallHierarchyItem>>, LspError> {
             unreachable!()
         }
-        async fn quick_fixes(
-            &self,
-            _file: &Path,
-            _line: u32,
-            _column: u32,
-        ) -> Result<Vec<String>, LspError> {
-            unreachable!()
-        }
     }
 
     /// How each failure of a read anchor resolution needs reads: the read's

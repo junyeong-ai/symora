@@ -28,7 +28,7 @@ pub use editing::{
 };
 pub use lsp::{
     CallHierarchyOutput, CallSite, DefinitionOutput, DiagnosticOutput, DisclosesIndexing,
-    HoverOutput, TypeInfoOutput,
+    HoverOutput, RelatedOutput, TypeInfoOutput,
 };
 pub use symbol::{ServerStatusOutput, SymbolOutput, SymbolSource};
 

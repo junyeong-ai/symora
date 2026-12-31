@@ -16,7 +16,15 @@ expression: out
       "end_line": 30,
       "end_column": 16,
       "code": "E0308",
-      "source": "rust-analyzer"
+      "source": "rust-analyzer",
+      "related": [
+        {
+          "message": "function defined here",
+          "file": "src/main.rs",
+          "line": 12,
+          "column": 4
+        }
+      ]
     }
   ]
 }

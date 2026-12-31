@@ -917,7 +917,11 @@ async fn diagnostics_for(app: &App, file: &Path) -> crate::cli::response::EditDi
                 DiagnosticsStatus::Unsupported => "unsupported",
             },
             count: Some(report.items.len()),
-            items: report.items.iter().map(DiagnosticOutput::from).collect(),
+            items: report
+                .items
+                .iter()
+                .map(|d| DiagnosticOutput::of(d, app.output.root()))
+                .collect(),
         },
         Err(e) => {
             tracing::warn!("Diagnostics pull failed for {}: {e}", file.display());

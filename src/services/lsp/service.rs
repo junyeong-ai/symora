@@ -221,15 +221,6 @@ impl LspService for DefaultLspService {
         hierarchy::outgoing_calls(self, file, line, column).await
     }
 
-    async fn quick_fixes(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<String>, LspError> {
-        info::quick_fixes(self, file, line, column).await
-    }
-
     async fn shutdown(&self) {
         DefaultLspService::shutdown(self).await;
     }

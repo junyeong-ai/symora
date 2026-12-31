@@ -180,13 +180,6 @@ async fn dispatch_project(
             .await
         }
 
-        methods::QUICK_FIXES => {
-            handle_position(params, Arc::clone(&ctx), |ctx, f, l, c| async move {
-                to_json(ctx.lsp.quick_fixes(&f, l, c).await?)
-            })
-            .await
-        }
-
         // File-based operations
         methods::DIAGNOSTICS => {
             handle_file(params, Arc::clone(&ctx), |ctx, f| async move {

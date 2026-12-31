@@ -119,14 +119,6 @@ pub trait LspService: Send + Sync {
         column: u32,
     ) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError>;
 
-    /// The titles of the fixes the server offers at a position.
-    async fn quick_fixes(
-        &self,
-        file: &Path,
-        line: u32,
-        column: u32,
-    ) -> Result<Vec<String>, LspError>;
-
     /// Symora itself just wrote these files. Both implementations bring
     /// the language layer in line with the new bytes — invalidate per-file
     /// symbol caches, advance the workspace-content generation so cached
