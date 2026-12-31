@@ -49,7 +49,7 @@ An absent marker is false.
 | `degraded_column` | Check the position in the source before editing there. |
 | `member_shadowed`, `member_unresolved` | The Python environment does not resolve this package to this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
 
-Zero references does not mean unused. Look for registration, reflection, serialization and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
+A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg` for registration, reflection, serialization, attributes of a mock and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
 
 ## Environment
 
