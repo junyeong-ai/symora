@@ -9,6 +9,9 @@ use super::init_options;
 
 pub const CONFIGURATION_METHOD: &str = "workspace/didChangeConfiguration";
 
+/// The section rust-analyzer asks for.
+pub const RUST_ANALYZER: &str = "rust-analyzer";
+
 pub struct ServerConfiguration {
     pub initialization_options: Option<Value>,
     pub settings: Value,
@@ -28,6 +31,15 @@ impl ServerConfiguration {
             if let Some(overrides) = &overrides.settings {
                 merge(&mut settings, Value::Object(overrides.clone()));
             }
+        }
+        // rust-analyzer drops the options it was started with for the section
+        // it is answered, so that section holds them too.
+        if language == Language::Rust {
+            let mut options = initialization_options.clone().unwrap_or_default();
+            if let Some(section) = settings.get(RUST_ANALYZER) {
+                merge(&mut options, section.clone());
+            }
+            settings[RUST_ANALYZER] = options;
         }
         Self {
             initialization_options,
@@ -94,6 +106,28 @@ mod tests {
         assert_eq!(configuration["src"]["include"], json!(["**"]));
         let rust = ServerConfiguration::resolve(Language::Rust, root.path(), &config);
         assert!(rust.settings.get("ty").is_none());
+    }
+
+    #[test]
+    fn the_section_rust_analyzer_asks_for_keeps_what_it_was_started_with() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = LspRuntimeConfig::default();
+        let object = |value: Value| value.as_object().unwrap().clone();
+        config.servers.insert(
+            "rust".into(),
+            crate::models::config::ServerOverride {
+                initialization_options: Some(object(json!({"cargo": {"target": "wasm32"}}))),
+                settings: Some(object(
+                    json!({"rust-analyzer": {"procMacro": {"enable": false}}}),
+                )),
+                ..Default::default()
+            },
+        );
+        let section = &ServerConfiguration::resolve(Language::Rust, root.path(), &config).settings
+            [RUST_ANALYZER];
+        assert_eq!(section["cargo"]["target"], "wasm32");
+        assert_eq!(section["cargo"]["features"], "all");
+        assert_eq!(section["procMacro"]["enable"], false);
     }
 
     #[test]

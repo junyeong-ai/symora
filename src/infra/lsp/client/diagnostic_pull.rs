@@ -17,7 +17,7 @@ use crate::infra::lsp::protocol::{
 use crate::models::lsp::uri_to_path;
 
 pub(super) const DIAGNOSTIC_METHOD: &str = "textDocument/diagnostic";
-const PROJECT_METHOD: &str = "experimental/openCargoToml";
+pub(super) const PROJECT_METHOD: &str = "experimental/openCargoToml";
 
 /// What one pull said about a document's current content.
 #[derive(Debug)]

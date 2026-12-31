@@ -233,9 +233,9 @@ fn refuse_partial_rename(
              retrying may help when the language server subsequently confirms readiness."
         }
         IndexingDegradation::Partial => {
-            "More files that may use the name belong to no tsconfig.json or jsconfig.json, or \
-             each to its own, than the language server holds open at once. Include them in one \
-             and retry, or rename them by hand."
+            "More projects or files may use the name than the language server can be given at \
+             once. For TypeScript and JavaScript, include the files in a tsconfig.json or \
+             jsconfig.json and retry; otherwise rename them by hand."
         }
         IndexingDegradation::Unconfirmed if accept_unconfirmed => return None,
         IndexingDegradation::Unconfirmed => {

@@ -24,9 +24,9 @@ pub struct Position {
 pub enum IndexingDegradation {
     /// Workspace readiness was not confirmed throughout the query.
     Unconfirmed,
-    /// The server was not given every file that may hold an answer: more of
-    /// them lie in no project, or each in its own, than it holds open at once.
-    /// Results are a lower bound that no retry raises.
+    /// The server was not given every project or file that may hold an answer,
+    /// there being more than it is given at once. Results are a lower bound
+    /// that no retry raises.
     Partial,
     /// The workspace-indexing wait hit its budget; results are a lower
     /// bound. Retrying after the server warms up may return more.

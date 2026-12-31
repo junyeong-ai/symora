@@ -23,16 +23,18 @@ use crate::models::lsp::path_to_uri;
 use crate::models::symbol::Language;
 
 mod capabilities;
+mod cargo_projects;
 mod diagnostic_pull;
 mod indexing;
 mod process;
-mod projects;
+mod tsc_projects;
 
 use capabilities::{client_capabilities, offers_pull_diagnostics};
 use diagnostic_pull::{DIAGNOSTIC_METHOD, PullProviders};
 use indexing::{IndexingStatus, reads_the_workspace_to_answer};
 use process::ServerProcess;
 
+pub use cargo_projects::WorkspaceScope;
 pub use diagnostic_pull::DiagnosticPull;
 pub use indexing::{IndexingEvent, IndexingQuery, IndexingState};
 
@@ -404,10 +406,11 @@ pub struct LspClient {
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
-    projects: projects::HeldProjects,
+    held_projects: tsc_projects::HeldProjects,
+    linked_projects: cargo_projects::LinkedProjects,
     /// Kept only for a language whose server is offered pull diagnostics.
     pull_providers: std::sync::Mutex<PullProviders>,
-    /// The settings snapshot used for this session's configuration replies.
+    /// What the server is answered when it asks for its configuration.
     settings: RwLock<Option<serde_json::Value>>,
 }
 
@@ -460,7 +463,8 @@ impl LspClient {
             file_watching,
             watched_files: std::sync::Mutex::new(WatchRegistry::default()),
             watched_backlog: Arc::default(),
-            projects: projects::HeldProjects::default(),
+            held_projects: tsc_projects::HeldProjects::default(),
+            linked_projects: cargo_projects::LinkedProjects::default(),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
         })
@@ -1541,7 +1545,6 @@ impl LspClient {
         });
     }
 
-    /// Sections use the same settings snapshot throughout a server session.
     async fn handle_workspace_configuration(
         &self,
         params: &Option<Value>,
@@ -1666,7 +1669,8 @@ impl LspClient {
     /// They join its [`Backlog`], so the caller never waits on the server and
     /// no budget of anyone's cuts them off while it lives.
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
-        self.projects.note(changes);
+        self.held_projects.note(changes);
+        self.linked_projects.note(changes);
         let events = self
             .watched_files
             .lock()
@@ -1694,6 +1698,10 @@ impl LspClient {
         &self.config
     }
 
+    pub fn root(&self) -> &std::path::Path {
+        &self.root
+    }
+
     pub fn language(&self) -> Language {
         self.language
     }
@@ -1701,6 +1709,13 @@ impl LspClient {
     /// The position encoding negotiated at initialize (utf-16 until then).
     pub async fn position_encoding(&self) -> PositionEncoding {
         *self.position_encoding.read().await
+    }
+
+    /// The name the server gave itself, which tells one apart where what
+    /// matters of it is stated by no capability.
+    async fn server_name(&self) -> Option<String> {
+        let initialized = self.capabilities.read().await;
+        Some(initialized.as_ref()?.server_info.as_ref()?.name.clone())
     }
 
     /// Whether the server's advertised capabilities affirmatively offer

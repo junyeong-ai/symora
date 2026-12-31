@@ -1,0 +1,294 @@
+//! Linking the Cargo workspaces of a tree in rust-analyzer.
+//!
+//! rust-analyzer loads one manifest, the nearest at or above its root, or else
+//! those of the directories just below, and reports itself ready: a crate that
+//! workspace leaves out is not analyzed, and its uses of the others are
+//! missing from an answer that reads as whole. It takes a list of manifests in
+//! place of that one, also while it runs. So the workspaces a question is about
+//! are added to the list when it is asked, and no other: one that cannot be
+//! resolved, as a test fixture may not, leaves the server unhealthy and every
+//! answer of it unconfirmed.
+//!
+//! A list the user configures, or a `rust-project.json`, is left as it is.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::diagnostic_pull::PROJECT_METHOD;
+use super::{IndexingEvent, LspClient};
+use crate::error::LspError;
+use crate::infra::cargo_workspaces::{CargoWorkspace, CargoWorkspaces, MANIFEST, manifests};
+use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER, ServerConfiguration};
+use crate::infra::lsp::watch::{FileChange, PathKind};
+use crate::models::lsp::{IndexingDegradation, path_to_uri};
+
+/// The most workspaces added to the one rust-analyzer finds by itself. Each
+/// has its own dependencies, which the server analyzes apart.
+const MAX_LINKED_WORKSPACES: usize = 20;
+
+const LINKED_PROJECTS: &str = "linkedProjects";
+
+/// How long the server is given to load a linked workspace before it is asked
+/// again whether it has.
+const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The workspaces a question about a file reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceScope {
+    /// The file's own.
+    Own,
+    /// Every one that can use what the file declares.
+    Using,
+}
+
+#[derive(Default)]
+pub(super) struct LinkedProjects {
+    /// Counts the changes that can alter which workspaces the tree holds.
+    changes: AtomicU64,
+    links: tokio::sync::Mutex<Option<Links>>,
+}
+
+struct Links {
+    /// [`LinkedProjects::changes`] when the workspaces were read.
+    at: u64,
+    workspaces: Arc<CargoWorkspaces>,
+    /// The manifests rust-analyzer finds by itself.
+    found: Vec<PathBuf>,
+    linked: Vec<PathBuf>,
+    /// A source file of each linked workspace the server has not named the
+    /// project of yet.
+    loading: Vec<PathBuf>,
+}
+
+impl LinkedProjects {
+    pub(super) fn note(&self, changes: &[FileChange]) {
+        let concerns = |change: &FileChange| {
+            change.kind != PathKind::File
+                || change.path.file_name().is_some_and(|name| name == MANIFEST)
+        };
+        if changes.iter().any(concerns) {
+            self.changes.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Links {
+    fn has(&self, workspace: &CargoWorkspace) -> bool {
+        self.linked.contains(&workspace.manifest)
+            || self.found.iter().any(|manifest| workspace.holds(manifest))
+    }
+}
+
+/// The manifests rust-analyzer finds from `root` by itself, as its
+/// `ProjectManifest::discover` does.
+fn found_from(root: &Path) -> Vec<PathBuf> {
+    let above = root
+        .ancestors()
+        .map(|directory| directory.join(MANIFEST))
+        .find(|manifest| manifest.is_file());
+    if let Some(manifest) = above {
+        return vec![manifest];
+    }
+    std::fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path().join(MANIFEST))
+        .filter(|manifest| manifest.is_file())
+        .collect()
+}
+
+impl LspClient {
+    /// Have rust-analyzer load the workspaces of `scope` around `file`, and
+    /// wait for it. Returns the degradation of an answer that
+    /// does not have them all; `None` for any other server.
+    pub async fn link_projects(
+        &self,
+        file: &Path,
+        scope: WorkspaceScope,
+    ) -> Result<Option<IndexingDegradation>, LspError> {
+        let mut links = self.linked_projects.links.lock().await;
+        let Some(links) = self.read_links(&mut links).await? else {
+            return Ok(None);
+        };
+        let workspaces = Arc::clone(&links.workspaces);
+        let read = match scope {
+            WorkspaceScope::Own => workspaces.of(file).into_iter().collect(),
+            WorkspaceScope::Using => workspaces.using(file),
+        };
+        let mut left_out = false;
+        let mut added = false;
+        for workspace in read {
+            if links.has(workspace) {
+                continue;
+            }
+            if links.linked.len() == MAX_LINKED_WORKSPACES {
+                left_out = true;
+                continue;
+            }
+            links.linked.push(workspace.manifest.clone());
+            links.loading.push(workspace.source.clone());
+            added = true;
+        }
+        if added {
+            self.send_links(links).await?;
+        }
+        let loaded = self.await_linked(links).await?;
+        Ok(loaded.max(left_out.then_some(IndexingDegradation::Partial)))
+    }
+
+    /// The directories of the packages rust-analyzer does not load.
+    pub async fn unlinked_packages(&self) -> Result<Vec<PathBuf>, LspError> {
+        let mut links = self.linked_projects.links.lock().await;
+        let Some(links) = self.read_links(&mut links).await? else {
+            return Ok(Vec::new());
+        };
+        Ok(links
+            .workspaces
+            .iter()
+            .filter(|workspace| !links.has(workspace))
+            .flat_map(|workspace| &workspace.packages)
+            .map(|package| package.directory.clone())
+            .collect())
+    }
+
+    /// The tree's workspaces and what is linked of them, read again after a
+    /// change to a manifest; `None` where nothing is to be linked.
+    async fn read_links<'a>(
+        &self,
+        links: &'a mut Option<Links>,
+    ) -> Result<Option<&'a mut Links>, LspError> {
+        let is_rust_analyzer = self.server_name().await.as_deref() == Some(RUST_ANALYZER);
+        if !is_rust_analyzer || !self.chooses_projects() {
+            return Ok(None);
+        }
+        let changes = self.linked_projects.changes.load(Ordering::Acquire);
+        let is_current = links
+            .as_ref()
+            .is_some_and(|links| links.at == changes && self.file_watching);
+        if !is_current {
+            let found = found_from(&self.root);
+            let mut all = manifests(&self.root);
+            let workspaces = match all.iter().all(|manifest| found.contains(manifest)) {
+                true => CargoWorkspaces::default(),
+                false => {
+                    all.extend(found.iter().cloned());
+                    CargoWorkspaces::read(&self.root, all).await
+                }
+            };
+            let mut current = Links {
+                at: changes,
+                workspaces: Arc::new(workspaces),
+                found,
+                linked: Vec::new(),
+                loading: Vec::new(),
+            };
+            if let Some(before) = links.take() {
+                let stands = |manifest: &PathBuf| {
+                    current
+                        .workspaces
+                        .iter()
+                        .any(|workspace| workspace.manifest == *manifest)
+                };
+                let linked = before.linked.len();
+                current.linked = before.linked.into_iter().filter(stands).collect();
+                current.loading = before.loading;
+                current.loading.retain(|source| source.is_file());
+                if current.linked.len() < linked {
+                    self.send_links(&current).await?;
+                }
+            }
+            *links = Some(current);
+        }
+        Ok(links.as_mut())
+    }
+
+    /// Whether the projects are symora's to name.
+    fn chooses_projects(&self) -> bool {
+        let is_configured = self
+            .rust_analyzer_options()
+            .get(LINKED_PROJECTS)
+            .and_then(Value::as_array)
+            .is_some_and(|projects| !projects.is_empty());
+        let describes_itself = ["rust-project.json", ".rust-project.json"]
+            .iter()
+            .any(|name| {
+                self.root
+                    .ancestors()
+                    .any(|directory| directory.join(name).is_file())
+            });
+        !is_configured && !describes_itself
+    }
+
+    fn rust_analyzer_options(&self) -> Value {
+        ServerConfiguration::resolve(self.language, &self.root, &self.config)
+            .settings
+            .get(RUST_ANALYZER)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    async fn send_links(&self, links: &Links) -> Result<(), LspError> {
+        let mut options = self.rust_analyzer_options();
+        options[LINKED_PROJECTS] = links
+            .found
+            .iter()
+            .chain(&links.linked)
+            .map(|manifest| manifest.display().to_string())
+            .collect();
+        *self.settings.write().await = Some(serde_json::json!({ RUST_ANALYZER: options }));
+        self.apply_indexing_event(IndexingEvent::ServerBusy);
+        self.notify(
+            CONFIGURATION_METHOD,
+            Some(serde_json::json!({ "settings": null })),
+        )
+        .await
+    }
+
+    /// Wait until the server names a project for every linked workspace. Ready
+    /// is not enough: it can be of the load that ran when the list was sent.
+    async fn await_linked(
+        &self,
+        links: &mut Links,
+    ) -> Result<Option<IndexingDegradation>, LspError> {
+        let end = tokio::time::Instant::now() + self.config.indexing_wait(self.language);
+        while let Some(source) = links.loading.last() {
+            if let Some(degradation) = self.await_indexing_signal().await {
+                return Ok(Some(degradation));
+            }
+            let document = serde_json::json!({ "textDocument": { "uri": path_to_uri(source) } });
+            let project: Option<Value> = self.request(PROJECT_METHOD, Some(document)).await?;
+            if project.is_some() {
+                links.loading.pop();
+            } else if tokio::time::Instant::now() >= end {
+                return Ok(Some(IndexingDegradation::TimedOut));
+            } else {
+                tokio::time::sleep(LOAD_CHECK_INTERVAL).await;
+            }
+        }
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_manifest_at_or_above_the_root_hides_those_below() {
+        let dir = tempfile::tempdir().unwrap();
+        for package in ["near", "deep/er"] {
+            std::fs::create_dir_all(dir.path().join(package)).unwrap();
+            std::fs::write(dir.path().join(package).join(MANIFEST), "").unwrap();
+        }
+        assert_eq!(found_from(dir.path()), [dir.path().join("near/Cargo.toml")]);
+        let own = dir.path().join(MANIFEST);
+        std::fs::write(&own, "").unwrap();
+        assert_eq!(found_from(dir.path()), std::slice::from_ref(&own));
+        assert_eq!(found_from(&dir.path().join("deep")), [own]);
+    }
+}

@@ -65,6 +65,8 @@ pub fn init_options(language: Language, root_path: &Path) -> Option<Value> {
 pub fn settings(language: Language, root_path: &Path) -> Option<Value> {
     match language {
         Language::Python => Some(python::python_settings(root_path)),
+        // Asked for by section, which `ServerConfiguration::resolve` fills.
+        Language::Rust => None,
         _ => init_options(language, root_path),
     }
 }

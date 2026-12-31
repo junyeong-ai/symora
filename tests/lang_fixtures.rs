@@ -1278,6 +1278,65 @@ fn ty_uses_through_a_supertype_are_named_where_they_are_counted() {
     }
 }
 
+/// rust-analyzer loads the root's workspace alone and reports itself ready, so
+/// a use in a crate that workspace leaves out has to be loaded for the
+/// question, and a crate the question is not about leaves the answer confirmed.
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
+    if !rust_analyzer_on_path() {
+        return;
+    }
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+    };
+    let repo = repository(&[
+        (".gitignore", "target\n"),
+        (
+            "Cargo.toml",
+            &package("shape", "[workspace]\nexclude = [\"tools\"]\n"),
+        ),
+        (
+            "src/lib.rs",
+            "pub fn area(radius: u32) -> u32 {\n    3 * radius * radius\n}\n",
+        ),
+        (
+            "tools/gen/Cargo.toml",
+            &package("gen", "[dependencies]\nshape = { path = \"../..\" }\n"),
+        ),
+        (
+            "tools/gen/src/lib.rs",
+            "pub fn unit() -> u32 {\n    shape::area(1)\n}\n",
+        ),
+        // It cannot be resolved, which the server would report of them all.
+        (
+            "tools/broken/Cargo.toml",
+            &package(
+                "broken",
+                "[dependencies]\nabsent = { path = \"../absent\" }\n",
+            ),
+        ),
+        ("tools/broken/src/lib.rs", ""),
+    ]);
+    let session = Session::new(
+        "rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out",
+        repo.path(),
+    );
+    let settled = |args: &[&str]| {
+        session.settled(
+            args,
+            |page| page["indexing"] != "timed_out",
+            "rust-analyzer loads the crates",
+        )
+    };
+    let renamed = settled(&["rename", "src/lib.rs:1:8", "size", "--dry-run"]);
+    assert!(renamed.get("indexing").is_none(), "{renamed}");
+    assert_eq!(renamed["affected_files"], 2, "{renamed}");
+    let refs = settled(&["refs", "src/lib.rs:1"]);
+    assert!(refs.get("indexing").is_none(), "{refs}");
+    assert_eq!(refs["items"][0]["file"], "tools/gen/src/lib.rs", "{refs}");
+}
+
 /// rust-analyzer confirms its workspace, so the zero it gives an
 /// implementation used only through its trait carries no marker: the answer
 /// names the trait's declaration, and a delete asked to verify there are no

@@ -37,9 +37,9 @@ pub(super) async fn find_references(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let waited = ensure_indexed(&client, &file, manager.root()).await;
                 let loaded =
                     hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?;
+                let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
 
                 let params = serde_json::json!({
@@ -180,7 +180,7 @@ async fn goto_locations(
                 let content = read_file_validated(&file, max_file_size).await?;
                 let uri = path_to_uri(&file);
                 client.sync_document(&uri, &content).await?;
-                let waited = ensure_indexed(&client, &file, manager.root()).await;
+                let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited);
 
                 let params = TextDocumentPositionParams {
@@ -242,7 +242,6 @@ pub(super) async fn find_implementations(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let waited = ensure_indexed(&client, &file, manager.root()).await;
                 let loaded = hold_uses(
                     &client,
                     max_file_size,
@@ -253,6 +252,7 @@ pub(super) async fn find_implementations(
                     &[REFERENCES, IMPLEMENTATIONS],
                 )
                 .await?;
+                let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
 
                 let params = TextDocumentPositionParams {

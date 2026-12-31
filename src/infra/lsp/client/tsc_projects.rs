@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use futures::future::join_all;
 use serde::Deserialize;
 
-use super::{InitializeResult, LspClient};
+use super::LspClient;
 use crate::error::LspError;
 use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::infra::lsp::watch::{FileChange, PathKind};
@@ -37,16 +37,6 @@ const CONCURRENT_QUESTIONS: usize = 32;
 struct ProjectInfo {
     /// Empty for a file no configuration file includes.
     config_file_path: String,
-}
-
-/// Whether the server that announced itself with `result` is tsc, which calls
-/// itself `typescript-go` before 7.1. Known by name: no capability states what
-/// a server searches.
-fn is_tsc(result: &InitializeResult) -> bool {
-    result
-        .server_info
-        .as_ref()
-        .is_some_and(|server| matches!(server.name.as_str(), "typescript" | "typescript-go"))
 }
 
 #[derive(Default)]
@@ -108,7 +98,11 @@ fn is_configured(directory: &Path, known: &mut HashMap<PathBuf, bool>) -> bool {
 impl LspClient {
     /// Whether the server searches the projects it has loaded and no other.
     pub async fn searches_loaded_projects(&self) -> bool {
-        self.capabilities.read().await.as_ref().is_some_and(is_tsc)
+        // tsc calls itself `typescript-go` before 7.1.
+        matches!(
+            self.server_name().await.as_deref(),
+            Some("typescript" | "typescript-go")
+        )
     }
 
     /// The configuration file of the project the server reads `file` in, which
@@ -129,9 +123,9 @@ impl LspClient {
     /// The projects are looked up again only after a change that can move a
     /// file between them, or every time where no such change is reported.
     pub async fn hold_projects(&self) -> Result<Arc<Vec<PathBuf>>, LspError> {
-        let mut last = self.projects.last.lock().await;
+        let mut last = self.held_projects.last.lock().await;
         self.refresh_drifted_overlays().await;
-        let changes = self.projects.changes.load(Ordering::Acquire);
+        let changes = self.held_projects.changes.load(Ordering::Acquire);
         if let Some(held) = last.as_ref()
             && held.at == changes
             && self.file_watching

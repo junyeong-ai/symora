@@ -1,4 +1,5 @@
 pub mod ast;
+pub mod cargo_workspaces;
 pub mod deadline;
 #[cfg(unix)]
 pub mod fd_limit;

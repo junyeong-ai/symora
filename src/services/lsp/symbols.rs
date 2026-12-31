@@ -56,7 +56,7 @@ pub(super) async fn find_symbols(
                 // non-answer, not "no symbols". Give the workspace its
                 // bounded indexing wait and ask once more before judging.
                 if result.is_null() && client.indexing_state() != IndexingState::Ready {
-                    let _ = ensure_indexed(&client, &file_clone, manager.root()).await;
+                    let _ = ensure_indexed(&client, &file_clone, manager.root()).await?;
                     result = client
                         .request("textDocument/documentSymbol", Some(params))
                         .await

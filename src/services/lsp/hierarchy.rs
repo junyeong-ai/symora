@@ -63,7 +63,6 @@ async fn call_hierarchy(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let waited = ensure_indexed(&client, &file, manager.root()).await;
                 let loaded = match incoming {
                     true => {
                         hold_uses(&client, max_file_size, &file, position, &[REFERENCES]).await?
@@ -71,6 +70,7 @@ async fn call_hierarchy(
                     // The file's own project resolves what it calls.
                     false => None,
                 };
+                let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(loaded));
 
                 let prepare_params = serde_json::json!({

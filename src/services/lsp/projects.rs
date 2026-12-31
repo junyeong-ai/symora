@@ -1,14 +1,16 @@
-//! Giving a tsc server the files a question is about.
+//! Giving a server the files a question is about.
 //!
-//! tsc answers from the projects it has loaded, and [`hold_projects`] has it
-//! hold those of the workspace. This module is for the files beyond: of which
-//! only those that may use a symbol are opened. A file uses a symbol by a name
-//! it spells, and the server lists each use it finds, an export or import that
-//! renames the symbol among them. So the names are read off its answer, the
-//! files that spell a new one are opened, and it is asked again until neither
-//! adds anything. Where a use can be written with a name nothing lists, every
-//! file beyond is.
+//! rust-analyzer and tsc answer from the projects they have loaded and say
+//! nothing of the rest. rust-analyzer is linked the workspaces that can use a
+//! file ([`link_projects`]). tsc is made to hold the workspace's projects
+//! ([`hold_projects`]), and of the files beyond, those that may use a symbol
+//! are opened here. A file uses a symbol by a name it spells, and the server
+//! lists each use it finds, an export or import that renames the symbol among
+//! them. So the names are read off its answer, the files that spell a new one
+//! are opened, and it is asked again until neither adds anything. Where a use
+//! can be written with a name nothing lists, every file beyond is.
 //!
+//! [`link_projects`]: LspClient::link_projects
 //! [`hold_projects`]: LspClient::hold_projects
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,9 +18,10 @@ use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
 use crate::infra::ast::{LineStarts, exports_nameless};
-use crate::infra::lsp::LspClient;
+use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::client::MAX_OPEN_DOCUMENTS;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding};
+use crate::infra::lsp::{LspClient, WorkspaceScope};
 use crate::models::lsp::{IndexingDegradation, path_to_uri};
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::{is_identifier_char, scan, spells_identifier};
@@ -43,14 +46,14 @@ pub(super) async fn hold_uses(
     questions: &[&str],
 ) -> Result<Option<IndexingDegradation>, LspError> {
     if !client.searches_loaded_projects().await {
-        return Ok(None);
+        return client.link_projects(file, WorkspaceScope::Using).await;
     }
     let beyond = client.hold_projects().await?;
     if beyond.is_empty() {
         return Ok(None);
     }
     let encoding = client.position_encoding().await;
-    let mut loader = Loader::new(client, max_file_size, &beyond);
+    let mut loader = Loader::new(client, max_file_size);
     loader.load(vec![file.to_path_buf()]).await?;
     let mut known = BTreeSet::new();
     loop {
@@ -74,9 +77,8 @@ pub(super) async fn hold_uses(
             break;
         }
         known.extend(names);
-        let spelling = loader
-            .files_whose_text(move |text| unseen.iter().any(|name| spells_identifier(text, name)))
-            .await;
+        let spells = move |text: &str| unseen.iter().any(|name| spells_identifier(text, name));
+        let spelling = files_whose_text(&beyond, max_file_size, spells).await;
         if !loader.load(spelling).await? {
             break;
         }
@@ -85,29 +87,61 @@ pub(super) async fn hold_uses(
 }
 
 /// Have the server hold every file that may declare what a workspace-symbol
-/// `query` finds, as [`hold_uses`] does for a symbol's uses.
+/// `query` finds, as [`hold_uses`] does for a symbol's uses. A file of a Cargo
+/// workspace not linked is left out: what spells a word need not be a crate
+/// that can be loaded.
 pub(super) async fn hold_declarations(
     client: &LspClient,
     max_file_size: u64,
     query: &str,
 ) -> Result<Option<IndexingDegradation>, LspError> {
+    let words = NameWords::of(query);
+    let spells = move |text: &str| words.are_spelled_in(text);
     if !client.searches_loaded_projects().await {
-        return Ok(None);
+        let unlinked = client.unlinked_packages().await?;
+        if unlinked.is_empty() {
+            return Ok(None);
+        }
+        let sources = FileFilter::for_paths(client.root(), unlinked)
+            .discover_files(Language::Rust.extensions())
+            .files;
+        let spelling = files_whose_text(&sources, max_file_size, spells).await;
+        return Ok((!spelling.is_empty()).then_some(IndexingDegradation::Partial));
     }
     let beyond = client.hold_projects().await?;
-    let mut loader = Loader::new(client, max_file_size, &beyond);
-    let words = NameWords::of(query);
-    let spelling = loader
-        .files_whose_text(move |text| words.are_spelled_in(text))
-        .await;
+    let mut loader = Loader::new(client, max_file_size);
+    let spelling = files_whose_text(&beyond, max_file_size, spells).await;
     loader.load(spelling).await?;
     Ok(loader.shortfall().await)
+}
+
+/// Those of `files` whose text `matches`, and those over the size cap, whose
+/// text may.
+async fn files_whose_text(
+    files: &[PathBuf],
+    max_file_size: u64,
+    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+) -> Vec<PathBuf> {
+    let scan = scan(
+        files.to_vec(),
+        max_file_size,
+        crate::infra::deadline::current(),
+        move |matching: &mut Vec<PathBuf>, file, text| {
+            if matches(text) {
+                matching.push(file.to_path_buf());
+            }
+        },
+    )
+    .await;
+    let mut matching: Vec<PathBuf> = scan.gathered.into_iter().flatten().collect();
+    matching.extend(scan.oversized);
+    matching.sort();
+    matching
 }
 
 struct Loader<'a> {
     client: &'a LspClient,
     max_file_size: u64,
-    beyond: &'a [PathBuf],
     given: HashSet<PathBuf>,
     /// Documents opened to hold a project, or a file no project includes.
     open: Vec<String>,
@@ -117,39 +151,15 @@ struct Loader<'a> {
 }
 
 impl<'a> Loader<'a> {
-    fn new(client: &'a LspClient, max_file_size: u64, beyond: &'a [PathBuf]) -> Self {
+    fn new(client: &'a LspClient, max_file_size: u64) -> Self {
         Self {
             client,
             max_file_size,
-            beyond,
             given: HashSet::new(),
             open: Vec::new(),
             held: HashSet::new(),
             left_out: false,
         }
-    }
-
-    /// The files beyond whose text `matches`, and those over the size cap, whose
-    /// text may.
-    async fn files_whose_text(
-        &self,
-        matches: impl Fn(&str) -> bool + Send + Sync + 'static,
-    ) -> Vec<PathBuf> {
-        let scan = scan(
-            self.beyond.to_vec(),
-            self.max_file_size,
-            crate::infra::deadline::current(),
-            move |matching: &mut Vec<PathBuf>, file, text| {
-                if matches(text) {
-                    matching.push(file.to_path_buf());
-                }
-            },
-        )
-        .await;
-        let mut files: Vec<PathBuf> = scan.gathered.into_iter().flatten().collect();
-        files.extend(scan.oversized);
-        files.sort();
-        files
     }
 
     /// Have the server hold the project of each of `files`; whether that gave

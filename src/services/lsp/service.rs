@@ -8,7 +8,7 @@ use super::LspService;
 use super::cache::{SymbolCache, WorkspaceSymbolCache};
 use crate::error::LspError;
 use crate::infra::lsp::watch::FileWatch;
-use crate::infra::lsp::{HealthMonitor, LspClient, LspManager};
+use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, WorkspaceScope};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
     CallHierarchyItem, Definition, FindSymbolsOptions, HoverInfo, Indexed, IndexingDegradation,
@@ -258,17 +258,20 @@ impl Drop for DefaultLspService {
     }
 }
 
+/// Wait until the server can answer about `file`; the degradation of an answer
+/// it gives before that.
 pub(super) async fn ensure_indexed(
     client: &LspClient,
     file: &Path,
     root: &Path,
-) -> Option<IndexingDegradation> {
+) -> Result<Option<IndexingDegradation>, LspError> {
     use super::helpers::find_project_entry;
     use crate::infra::lsp::client::IndexingState;
 
+    let linked = client.link_projects(file, WorkspaceScope::Own).await?;
     let state = client.indexing_state();
     if state.is_usable() {
-        return state.degradation();
+        return Ok(state.degradation().max(linked));
     }
 
     // A server that has seen no document yet may never start indexing —
@@ -285,5 +288,5 @@ pub(super) async fn ensure_indexed(
         }
     }
 
-    client.await_indexing_signal().await
+    Ok(client.await_indexing_signal().await.max(linked))
 }

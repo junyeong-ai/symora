@@ -894,12 +894,12 @@ fn ensure_no_dangling_references(symbol_name: &str, check: &ReferenceCheck) -> R
                          language server confirms readiness. Otherwise check `{refs_command}` \
                          yourself and rerun without --expect-no-references."
                     ),
-                    IndexingDegradation::Partial => format!(
-                        "More files that may use it belong to no tsconfig.json or \
-                         jsconfig.json, or each to its own, than the language server holds \
-                         open at once. Include them in one and retry, or check \
-                         `{refs_command}` yourself and rerun without --expect-no-references."
-                    ),
+                    IndexingDegradation::Partial =>
+                        "More projects or files may use it than the language server can be \
+                         given at once. For TypeScript and JavaScript, include the files in a \
+                         tsconfig.json or jsconfig.json and retry; otherwise search the name \
+                         yourself and rerun without --expect-no-references."
+                            .to_string(),
                     IndexingDegradation::Unconfirmed => format!(
                         "The language server has not confirmed workspace readiness, and \
                          retrying alone does not establish completeness. Check \
