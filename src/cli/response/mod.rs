@@ -337,27 +337,60 @@ fn recount_bodies(value: &mut serde_json::Value) {
     }
 }
 
-/// The size-limit hint's advice for a response its query narrows.
-pub const NARROW_THE_QUERY: &str = "narrow the query";
+/// What a command says of its response for [`fit_to_char_budget`] to cut it by.
+#[derive(Debug, Clone, Copy)]
+pub struct Cutting<'a> {
+    /// JSON pointers to the lists cut before any other: what an answer leaves
+    /// out rather than what it answers, such as the files a `diff-impact` did
+    /// not measure, whose `count` and hints say as much once their names go.
+    pub first: &'a [&'a str],
+    /// How the reader asks for less.
+    pub narrowing: &'a str,
+    /// How the reader lists an item's cut list whole from the item's own
+    /// fields, said once for every such list rather than as a command beside
+    /// each that would repeat what the item states.
+    pub relist: Option<&'a str>,
+}
+
+impl Default for Cutting<'_> {
+    fn default() -> Self {
+        Self {
+            first: &[],
+            narrowing: "narrow the query",
+            relist: None,
+        }
+    }
+}
+
+impl Cutting<'_> {
+    /// The hint a cut response carries, with [`Self::relist`] once a list
+    /// inside an item is cut.
+    fn hint(&self, max_chars: usize, inside_items: bool) -> String {
+        let relist = self
+            .relist
+            .filter(|_| inside_items)
+            .map(|relist| format!("; {relist}"))
+            .unwrap_or_default();
+        format!(
+            "Response exceeded output.max_response_chars ({max_chars}), so the lists marked truncated were cut to fit: {} or raise the ceiling in .symora/config.toml{relist}",
+            self.narrowing
+        )
+    }
+}
 
 /// Reduce a serialized response toward `max_chars` by dropping whole trailing
-/// items from its `Section`-shaped lists: the lists inside another list's
-/// items first, the most deeply nested of them before the rest, and among
-/// lists nested alike the largest first. A list inside an item is that item's
-/// detail — `diff-impact`'s callers of a changed symbol — which a command
-/// asked about the item can list again, while an item dropped from its list
-/// takes its own identity and counts with it. Emptying the largest lists
-/// first cuts as few lists as the ceiling allows, so the fewest need asking
-/// again. `showing` shrinks with the items, `truncated` is set, and one
-/// disclosure hint lands on the largest list before measuring, so its own
-/// length is budgeted: it names `output.max_response_chars`; `narrowing`, how
-/// the reader asks for less ([`NARROW_THE_QUERY`] unless the command says
-/// otherwise); and last, where the command gives one, `relist`, how a reader
-/// lists an item's cut list whole from the item's own fields, once for every
-/// such list rather than a command beside each that would repeat what the
-/// item states. `count` and per-item shape are never touched, and the value
-/// is never sliced: when even zero items stays over the ceiling, the
-/// reduced-but-whole JSON is emitted as-is.
+/// items from its `Section`-shaped lists: those [`Cutting::first`] names, then
+/// the lists inside another list's items, the most deeply nested of them
+/// before the rest, and among lists nested alike the largest first. A list
+/// inside an item is that item's detail — `diff-impact`'s callers of a changed
+/// symbol — which a command asked about the item can list again, while an item
+/// dropped from its list takes its own identity and counts with it. Emptying
+/// the largest lists first cuts as few lists as the ceiling allows, so the
+/// fewest need asking again. `showing` shrinks with the items, `truncated` is
+/// set, and one disclosure hint ([`Cutting::hint`]) lands on the largest list
+/// before measuring, so its own length is budgeted. `count` and per-item shape
+/// are never touched, and the value is never sliced: when even zero items stays
+/// over the ceiling, the reduced-but-whole JSON is emitted as-is.
 ///
 /// `measure` must serialize exactly the string the caller will emit —
 /// the measurement counts emitted characters, not an estimate. Returns true
@@ -378,8 +411,7 @@ pub const NARROW_THE_QUERY: &str = "narrow the query";
 pub fn fit_to_char_budget(
     value: &mut serde_json::Value,
     max_chars: usize,
-    narrowing: &str,
-    relist: Option<&str>,
+    cutting: &Cutting,
     measure: &dyn Fn(&serde_json::Value) -> usize,
 ) -> bool {
     if measure(value) <= max_chars {
@@ -391,10 +423,11 @@ pub fn fit_to_char_budget(
     if candidates.is_empty() {
         return false;
     }
-    // Most deeply nested first, then largest items array; the stable sort
-    // keeps document order on ties, and collection order is document order.
+    // The stable sort keeps document order on ties, and collection order is
+    // document order.
     candidates.sort_by_key(|candidate| {
         (
+            !cutting.first.contains(&candidate.path.as_str()),
             std::cmp::Reverse(candidate.nesting),
             std::cmp::Reverse(candidate.items_len),
         )
@@ -406,27 +439,19 @@ pub fn fit_to_char_budget(
         .map(|(_, candidate)| candidate.path.clone())
         .expect("a candidate was collected");
 
-    if let Some(node) = value
-        .pointer_mut(&largest)
-        .and_then(serde_json::Value::as_object_mut)
-    {
-        let relist = relist
-            .map(|relist| format!("; {relist}"))
-            .unwrap_or_default();
-        let hint = format!(
-            "Response exceeded output.max_response_chars ({max_chars}), so the lists marked truncated were cut to fit: {narrowing} or raise the ceiling in .symora/config.toml{relist}"
-        );
-        if let Some(hints) = node
-            .entry("hints")
-            .or_insert_with(|| serde_json::Value::Array(Vec::new()))
-            .as_array_mut()
-        {
-            hints.push(serde_json::Value::String(hint));
-        }
+    let mut inside_items = false;
+    if let Some(hints) = hints_at(value, &largest) {
+        hints.push(cutting.hint(max_chars, inside_items).into());
     }
 
     let mut dropped = false;
     for candidate in &candidates {
+        if candidate.nesting > 0 && !inside_items {
+            inside_items = true;
+            if let Some(said) = hints_at(value, &largest).and_then(|hints| hints.last_mut()) {
+                *said = cutting.hint(max_chars, inside_items).into();
+            }
+        }
         let Some(node) = value
             .pointer_mut(&candidate.path)
             .and_then(serde_json::Value::as_object_mut)
@@ -497,6 +522,19 @@ pub fn fit_to_char_budget(
         // emptied list and continue with the next one.
     }
     dropped
+}
+
+/// The hints of the list at `path`, which it has once they are asked for.
+fn hints_at<'v>(
+    value: &'v mut serde_json::Value,
+    path: &str,
+) -> Option<&'v mut Vec<serde_json::Value>> {
+    value
+        .pointer_mut(path)?
+        .as_object_mut()?
+        .entry("hints")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()))
+        .as_array_mut()
 }
 
 struct SectionCandidate {
@@ -977,8 +1015,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             500,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
 
@@ -1019,7 +1056,7 @@ mod tests {
 
         for budget in 100..600 {
             let mut fitted = value.clone();
-            if !fit_to_char_budget(&mut fitted, budget, NARROW_THE_QUERY, None, &compact_chars) {
+            if !fit_to_char_budget(&mut fitted, budget, &Cutting::default(), &compact_chars) {
                 continue;
             }
             if compact_chars(&fitted) > budget {
@@ -1046,8 +1083,7 @@ mod tests {
         assert!(!fit_to_char_budget(
             &mut value,
             10_000,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert_eq!(value, before);
@@ -1064,8 +1100,7 @@ mod tests {
         assert!(!fit_to_char_budget(
             &mut coverage,
             10,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert_eq!(coverage, before);
@@ -1076,8 +1111,7 @@ mod tests {
         assert!(!fit_to_char_budget(
             &mut no_showing,
             10,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert_eq!(no_showing, before);
@@ -1105,8 +1139,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             550,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
 
@@ -1138,8 +1171,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             450,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
 
@@ -1180,8 +1212,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             budget,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
 
@@ -1236,8 +1267,10 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut named,
             900,
-            NARROW_THE_QUERY,
-            Some(relist),
+            &Cutting {
+                relist: Some(relist),
+                ..Cutting::default()
+            },
             &compact_chars
         ));
         assert!(compact_chars(&named) <= 900, "{named}");
@@ -1254,8 +1287,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut unnamed,
             900,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert!(
@@ -1264,6 +1296,48 @@ mod tests {
             ),
             "{unnamed}"
         );
+    }
+
+    /// What an answer leaves out is cut before what it answers: at whichever
+    /// ceiling, the callers asked for lose an item only once no unmeasured
+    /// file is named, and the hint says how to list callers only where some
+    /// were cut.
+    #[test]
+    fn a_list_named_first_is_cut_before_the_lists_inside_items() {
+        let callers = vec![serde_json::json!({ "name": "caller" }); 8];
+        let changed = serde_json::json!({ "name": "changed", "callers": Section::new(callers) });
+        let value = serde_json::json!({
+            "unmeasured_files": Section::new(vec!["src/unmeasured/file.rs"; 40]),
+            "changes": Section::new(vec![changed]),
+        });
+        let cutting = Cutting {
+            first: &["/unmeasured_files"],
+            relist: Some("list them with symora callers"),
+            ..Cutting::default()
+        };
+        let (mut files_alone, mut callers_too) = (0, 0);
+        for budget in 450..compact_chars(&value) {
+            let mut fitted = value.clone();
+            assert!(fit_to_char_budget(
+                &mut fitted,
+                budget,
+                &cutting,
+                &compact_chars
+            ));
+            let files = &fitted["unmeasured_files"];
+            assert_eq!(files["count"], 40, "{fitted}");
+            assert_eq!(files["truncated"], true, "{fitted}");
+            let relisted = fitted.to_string().contains("symora callers");
+            if fitted["changes"]["items"] == value["changes"]["items"] {
+                files_alone += 1;
+                assert!(!relisted, "{fitted}");
+            } else {
+                callers_too += 1;
+                assert_eq!(files["showing"], 0, "{fitted}");
+                assert!(relisted, "{fitted}");
+            }
+        }
+        assert!(files_alone > 0 && callers_too > 0);
     }
 
     /// A list the fitter cuts no longer carries its cap's remedy, which
@@ -1297,8 +1371,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut cut,
             600,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         let said = hints(&cut);
@@ -1338,8 +1411,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             800,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         let section = &value["callees"];
@@ -1353,8 +1425,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             50,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert!(value["callees"]["items"].as_array().unwrap().is_empty());
@@ -1366,8 +1437,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             800,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
         assert!(value["callees"]["showing"].as_u64().unwrap() < 4);
@@ -1385,8 +1455,7 @@ mod tests {
         assert!(fit_to_char_budget(
             &mut value,
             5,
-            NARROW_THE_QUERY,
-            None,
+            &Cutting::default(),
             &compact_chars
         ));
 

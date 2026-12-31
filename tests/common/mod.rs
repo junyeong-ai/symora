@@ -22,17 +22,10 @@ pub fn no_global_config() -> PathBuf {
 }
 
 /// An object's lists: an array, or a `Section`, whose `items` is one. Advice
-/// (`hints`, `next_commands`), `config_errors`, `coverage_gaps` and the paths
-/// an answer is short by qualify the lists, so they are none.
+/// (`hints`, `next_commands`), `config_errors` and `coverage_gaps` qualify the
+/// lists, so they are none.
 fn is_list(key: &str, value: &serde_json::Value) -> bool {
-    const QUALIFYING: &[&str] = &[
-        "config_errors",
-        "coverage_gaps",
-        "unread_paths",
-        "unmeasured_files",
-        "hints",
-        "next_commands",
-    ];
+    const QUALIFYING: &[&str] = &["config_errors", "coverage_gaps", "hints", "next_commands"];
     !QUALIFYING.contains(&key) && (value.is_array() || value.get("items").is_some())
 }
 

@@ -24,9 +24,9 @@ use symora::cli::commands::diff_impact::{
 use symora::cli::errors::{ErrorCode, OutputError};
 use symora::cli::response::disclosure::{Cap, with_cap};
 use symora::cli::response::{
-    AffectedFileOutput, CallHierarchyOutput, CoverageGap, DefinitionOutput, DiagnosticOutput,
-    EditOutput, FileChangeOutput, HoverOutput, ImpactOutput, LineRange, LocationOutput,
-    NARROW_THE_QUERY, PositionOutput, RefOutput, Section, ServerStatusOutput, SymbolOutput,
+    AffectedFileOutput, CallHierarchyOutput, CoverageGap, Cutting, DefinitionOutput,
+    DiagnosticOutput, EditOutput, FileChangeOutput, HoverOutput, ImpactOutput, LineRange,
+    LocationOutput, PositionOutput, RefOutput, Section, ServerStatusOutput, SymbolOutput,
     TargetOutput, TestOutput, TypeInfoOutput, fit_to_char_budget,
 };
 use symora::models::diagnostic::DiagnosticsStatus;
@@ -127,8 +127,7 @@ fn section_fitted_to_char_budget() {
     let fitted = fit_to_char_budget(
         &mut value,
         300,
-        NARROW_THE_QUERY,
-        None,
+        &Cutting::default(),
         &|v: &serde_json::Value| {
             serde_json::to_string(v)
                 .map(|s| s.chars().count())
@@ -159,8 +158,7 @@ fn fitter_preserves_config_errors_while_trimming_section_items() {
     let fitted = fit_to_char_budget(
         &mut value,
         200,
-        NARROW_THE_QUERY,
-        None,
+        &Cutting::default(),
         &|v: &serde_json::Value| {
             serde_json::to_string(v)
                 .map(|s| s.chars().count())
@@ -794,7 +792,6 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
         total_references: Some(4),
         refs_status_counts: BTreeMap::from([("indexing_degraded", 1)]),
         callers_status_counts: BTreeMap::from([("not_callable", 1), ("references_derived", 1)]),
-        unmeasured_files: vec!["README.md".to_string()],
         incomplete: false,
         hints: vec![
             "--path leaves out 1 of the 3 files the diff changes, which this answer does not \
@@ -804,6 +801,7 @@ fn diff_impact_output_with_status_counts_and_derived_callers() {
              their diff for what changed."
                 .to_string(),
         ],
+        unmeasured_files: Some(Section::new(vec!["README.md".to_string()])),
         test_files: Some(Section::new(vec!["tests/api.rs".to_string()])),
         changes: Section::new(vec![
             ChangedSymbolImpact {

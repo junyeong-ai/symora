@@ -14,8 +14,8 @@ use crate::cli::response::disclosure::{
     Cap, CoverageReason, DIFF_IN_PARTS, LowerBound, RowFailure, name_some, with_cap,
 };
 use crate::cli::response::{
-    CallHierarchyOutput, INDEXING_DEGRADED, LocationOutput, NOT_CALLABLE, REFERENCES_DERIVED,
-    ReferenceCount, Section, test_files,
+    CallHierarchyOutput, Cutting, INDEXING_DEGRADED, LocationOutput, NOT_CALLABLE,
+    REFERENCES_DERIVED, ReferenceCount, Section, test_files,
 };
 use crate::cli::supertypes::{Given, Supertypes, Uncounted};
 use crate::cli::utils::{members_at_deletion, members_at_line, shell_arg};
@@ -81,6 +81,15 @@ pub struct DiffImpactOutput {
     /// without `--path`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_files_count: Option<usize>,
+    /// `--max-symbols` stopped the analysis: the added and modified symbols,
+    /// or the deletions, past it are not listed, and once the counted
+    /// symbols reach it the files after the one it stopped in are not read,
+    /// so every count here is a lower bound. `unmeasured_files` holds the
+    /// files it left unfinished. Carried in the shared shape's words so a
+    /// reader treats it as it treats any other short answer. Omitted when the
+    /// whole diff was analysed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub incomplete: bool,
     /// The reference counts of the changed symbols whose counts were
     /// measured, summed. Omitted when none was: a failed lookup counted
     /// nothing, and a deleted symbol has no live references to count.
@@ -99,6 +108,8 @@ pub struct DiffImpactOutput {
     /// is the server's authoritative answer, and without `--callers`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub callers_status_counts: BTreeMap<&'static str, usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<String>,
     /// Files whose changes could not be measured in full: nothing could read
     /// the symbols of their changed lines (removed lines are read by the
     /// grammar compiled into symora alone), they hold documentation or
@@ -111,21 +122,10 @@ pub struct DiffImpactOutput {
     /// import, a module-level statement) and gave no row, or `--max-symbols`
     /// refused one of their rows or stopped before reading them. What was
     /// not measured is absent from `changes`, so the result is
-    /// a lower bound for these files. A hint names each file's cause.
-    /// Omitted when empty.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub unmeasured_files: Vec<String>,
-    /// `--max-symbols` stopped the analysis: the added and modified symbols,
-    /// or the deletions, past it are not listed, and once the counted
-    /// symbols reach it the files after the one it stopped in are not read,
-    /// so every count here is a lower bound. `unmeasured_files` names the
-    /// files it left unfinished. Carried in the shared shape's words so a
-    /// reader treats it as it treats any other short answer. Omitted when the
-    /// whole diff was analysed.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub incomplete: bool,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub hints: Vec<String>,
+    /// a lower bound for these files. A hint states each cause with the first
+    /// files it left. Omitted when every file was measured.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unmeasured_files: Option<Section<String>>,
     /// The files whose test code references an added or modified symbol
     /// ([`test_files`]). Omitted with `total_references`: where nothing was
     /// counted, no list says what tests the change.
@@ -319,28 +319,21 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         .collect();
     if !documents.is_empty() {
         hunks.retain(|hunk| !documents.contains(&hunk.file));
-        let named: Vec<String> = documents
-            .iter()
-            .map(|file| relative_display(file, root))
-            .collect();
         hints.push(format!(
             "Documentation and configuration files are not read as symbols: {}. Read their diff \
              for what changed.",
-            name_some(&named)
+            displayed(&documents, root)
         ));
         unmeasured.extend(documents);
     }
 
     if !args.staged {
-        let untracked: Vec<String> = untracked_files(root, paths)?
-            .iter()
-            .map(|file| relative_display(file, root))
-            .collect();
+        let untracked = untracked_files(root, paths)?;
         if !untracked.is_empty() {
             hints.push(format!(
                 "Untracked files are not in this diff: {}. `git add --intent-to-add -- <file>` \
                  puts one in it as a new file.",
-                name_some(&untracked)
+                displayed(&untracked, root)
             ));
         }
     }
@@ -433,19 +426,30 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
         revision: args.revision,
         changed_files_count,
         excluded_files_count,
+        incomplete: capped,
         total_references,
         refs_status_counts,
         callers_status_counts,
         test_files: counted.then(|| test_files(&test_refs, root)),
         changes: Section::new(changes).with_next_commands(rerun.into_iter().collect()),
-        unmeasured_files: unmeasured
-            .iter()
-            .map(|file| relative_display(file, root))
-            .collect(),
-        incomplete: capped,
+        unmeasured_files: (!unmeasured.is_empty()).then(|| {
+            Section::new(
+                unmeasured
+                    .iter()
+                    .map(|file| relative_display(file, root))
+                    .collect(),
+            )
+        }),
         hints,
     };
-    ctx.print_narrowable(output, "narrow the diff with --path", relist.as_deref());
+    ctx.print_cut(
+        output,
+        &Cutting {
+            first: &["/unmeasured_files"],
+            narrowing: "narrow the diff with --path",
+            relist: relist.as_deref(),
+        },
+    );
     Ok(())
 }
 
@@ -651,12 +655,13 @@ fn relative_display(file: &Path, root: &Path) -> String {
         .to_string()
 }
 
-fn displayed(files: &BTreeSet<PathBuf>, root: &Path) -> String {
-    files
-        .iter()
+/// The files a hint names: the first few, and how many more.
+fn displayed<'a>(files: impl IntoIterator<Item = &'a PathBuf>, root: &Path) -> String {
+    let files: Vec<String> = files
+        .into_iter()
         .map(|file| relative_display(file, root))
-        .collect::<Vec<_>>()
-        .join(", ")
+        .collect();
+    name_some(&files)
 }
 
 /// What a file's two versions say about the declarations its diff wrote:
