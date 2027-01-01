@@ -32,7 +32,9 @@ use crate::services::source_scan::{scan, spells_identifier};
 use crate::services::symbols::NameWords;
 
 use super::converters::convert_location;
-use super::helpers::{parse_location_response, read_file_validated, to_lsp_position};
+use super::helpers::{
+    parse_definitions, parse_location_response, read_file_validated, to_lsp_position,
+};
 use super::position::PositionConverter;
 
 pub(super) const REFERENCES: &str = "textDocument/references";
@@ -410,8 +412,9 @@ pub(super) async fn definitions(
         "textDocument": { "uri": path_to_uri(file) },
         "position": to_lsp_position(line, column, content, encoding),
     });
+    let mut converter = PositionConverter::new(encoding);
     let named = match client.request(DEFINITION, Some(params)).await {
-        Ok(answer) => parse_location_response(answer)?,
+        Ok(answer) => parse_definitions(answer, &mut converter)?,
         Err(LspError::ServerError { code, message }) => {
             tracing::debug!(
                 "No definition at {}:{line}: {message} ({code})",
@@ -421,7 +424,6 @@ pub(super) async fn definitions(
         }
         Err(error) => return Err(error),
     };
-    let mut converter = PositionConverter::new(encoding);
     let located = |location| convert_location(location, &mut converter);
     Ok(named.iter().map(located).collect())
 }

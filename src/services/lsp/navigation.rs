@@ -209,7 +209,7 @@ async fn goto_locations(
                 // Each target is decoded from the wire encoding here, where the
                 // client (and so the encoding) is in scope.
                 let mut conv = PositionConverter::new(client.position_encoding().await);
-                let named = parse_location_response(result)?
+                let named = parse_definitions(result, &mut conv)?
                     .into_iter()
                     .map(|loc| {
                         let decoded = convert_location(&loc, &mut conv);
