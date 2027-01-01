@@ -14,7 +14,7 @@ use futures::future::try_join_all;
 
 use crate::error::LspError;
 use crate::infra::ast::{
-    WrittenName, class_of_attribute, declares_attribute, pattern_keywords, supertypes_of_type,
+    WrittenName, attribute_of, class_of_attribute, pattern_keywords, supertypes_of_type,
 };
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Range};
@@ -93,7 +93,7 @@ async fn is_declared_by(
         let Ok(content) = tokio::fs::read_to_string(&class.file).await else {
             continue;
         };
-        if declares_attribute(&content, at, name) {
+        if attribute_of(&content, at, name).is_some() {
             return Ok(false);
         }
         let bases = supertypes_of_type(&content, Language::Python, at.0, at.1);

@@ -15,7 +15,7 @@ pub mod unread_names;
 
 pub use call_sites::{called_names, reads_calls};
 pub use class_patterns::{
-    class_of_attribute, declares_attribute, keywords_in_case_clauses, pattern_keywords,
+    attribute_of, class_of_attribute, keywords_in_case_clauses, pattern_keywords,
 };
 pub use grammar::grammar;
 pub use import_aliases::import_aliases;

@@ -172,3 +172,60 @@ pub async fn family_of(
         kept,
     })
 }
+
+/// Where the class whose name stands at `class`, or one above or below it,
+/// declares `name`. A member of the one is hidden by that of the other, whether
+/// a method, an attribute of the body or one set through `self`. None in Rust and
+/// Go, where no type takes its members from another.
+pub async fn declared_in_family(
+    lsp: &dyn LspService,
+    root: &Path,
+    class: &Location,
+    name: &str,
+) -> Result<Vec<Location>, LspError> {
+    let language = Language::from_path(&class.file);
+    if matches!(language, Language::Rust | Language::Go)
+        || runs_through_its_type(language, name)
+        || is_private_to_its_class(language, name)
+    {
+        return Ok(Vec::new());
+    }
+    let (mut classes, _) = Supertypes::new(lsp, root).types_above(class).await?;
+    let mut below = vec![class.clone()];
+    let mut asked = 0;
+    while let Some(at) = below.get(asked).cloned() {
+        asked += 1;
+        let options = FindSymbolsOptions::default().with_depth(10);
+        let symbols = lsp.find_symbols(&at.file, options).await?;
+        classes.extend(find_named_at_position(&symbols, at.line, at.column).cloned());
+        // ty and tsc give every one below at once, and clangd those one step down.
+        if asked > 1 && language != Language::Cpp {
+            continue;
+        }
+        let next = match lsp.find_implementations(&at.file, at.line, at.column).await {
+            Ok(next) => next.data,
+            Err(error) if error.is_unsupported() => Vec::new(),
+            Err(LspError::ServerError { .. }) => Vec::new(),
+            Err(error) => return Err(error),
+        };
+        for at in next {
+            if !below.iter().any(|known| known.is_at(&at)) {
+                below.push(at);
+            }
+        }
+    }
+    let mut declared = Vec::new();
+    for class in classes {
+        let at = &class.location;
+        let listed = class.children.iter().find(|child| child.name == name);
+        declared.extend(listed.map(|child| child.location.clone()));
+        if listed.is_none() && language == Language::Python {
+            let content = std::fs::read_to_string(&at.file)?;
+            let assigned = ast::attribute_of(&content, (at.line, at.column), name);
+            declared.extend(
+                assigned.map(|name| Location::point(at.file.clone(), name.line, name.column)),
+            );
+        }
+    }
+    Ok(declared)
+}

@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -11,17 +12,17 @@ use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::exports::exports_of;
 use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
-use crate::cli::overrides::{Family, family_of};
+use crate::cli::overrides::{Family, declared_in_family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::disclosure::name_some;
 use crate::cli::response::{Cutting, FileChangeOutput, LocationOutput, Section};
 use crate::cli::utils::{
-    SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
+    SymbolResolution, find_named_at_position, holder_of, line_addressed_symbol, shell_arg,
 };
 use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
-use crate::infra::ast::{PythonModule, WrittenName, can_hold_name};
+use crate::infra::ast::{PythonModule, WrittenName, can_hold_name, class_of_attribute};
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
@@ -90,12 +91,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     let old_name = get_symbol_name_at_position(app, &loc).await;
 
     let (answer, kept) = match rename(app, &loc, &args.new_name).await {
-        Ok((answer, mut kept)) => {
-            let taken = (answer.data.as_ref())
-                .and_then(|renamed| taken_hint(app.root(), renamed, &args.new_name));
-            kept.extend(taken);
-            (answer, kept)
-        }
+        Ok(renamed) => renamed,
         Err(e) => {
             ctx.print_error(refused_by_server(e, &ctx.relative_path(&loc.file), &loc));
             return Ok(());
@@ -323,9 +319,23 @@ async fn declared_on(app: &App, loc: ParsedLocation) -> Result<ParsedLocation> {
 }
 
 /// The edits that rename what is at `loc`, and hints of what they leave with
-/// the old name. ty's leave out what a Python member overrides or is overridden
-/// by ([`family_of`]) and the entries of `__all__` ([`exports_of`]).
+/// the old name or give a name taken already.
 async fn rename(
+    app: &App,
+    loc: &ParsedLocation,
+    new_name: &str,
+) -> Result<(Indexed<Option<RenameResult>>, Vec<String>), LspError> {
+    let (answer, mut hints) = whole_rename(app, loc, new_name).await?;
+    if let Some(renamed) = &answer.data {
+        hints.extend(taken_hint(app, loc, renamed, new_name).await?);
+    }
+    Ok((answer, hints))
+}
+
+/// The server's edits and those it leaves out: of what a Python member overrides
+/// or is overridden by ([`family_of`]), of the other declarations of a name
+/// ([`add_alternatives`]) and of the entries of `__all__` ([`exports_of`]).
+async fn whole_rename(
     app: &App,
     loc: &ParsedLocation,
     new_name: &str,
@@ -371,6 +381,11 @@ async fn rename(
             )));
         }
     }
+    if let Some(declared) = &declared {
+        let files = std::iter::once(&declared.location).chain(&family.members);
+        let files: BTreeSet<&Path> = files.map(|at| at.file.as_path()).collect();
+        add_alternatives(app, files, &declared.name, new_name, renamed).await?;
+    }
     let places = renamed.changes.iter().flat_map(|change| {
         let edits = (change.edits.iter()).filter(|edit| edit.new_text == new_name);
         edits.map(|edit| {
@@ -385,12 +400,110 @@ async fn rename(
     Ok((answer, family.kept))
 }
 
-/// A hint of where `new_name` already names something the renamed symbol would
-/// share a scope with: another declaration beside it, or for one no type holds,
-/// a declaration or a Python import at the top of a file that uses it. Python
-/// runs whichever comes last and says nothing of it. A local variable is not
-/// looked for.
-fn taken_hint(root: &Path, renamed: &RenameResult, new_name: &str) -> Option<String> {
+/// Add to `renamed` the edits of the other declarations of the name `old_name`
+/// in `files` that a use renamed by it may run: a Python scope can declare one
+/// under each side of a condition. ty (1.5.0) renames a use with whichever of
+/// them it is asked at, and leaves the rest.
+async fn add_alternatives(
+    app: &App,
+    files: BTreeSet<&Path>,
+    old_name: &str,
+    new_name: &str,
+    renamed: &mut RenameResult,
+) -> Result<(), LspError> {
+    fn add_named<'a>(symbols: &'a [Symbol], name: &str, found: &mut Vec<&'a Symbol>) {
+        for symbol in symbols {
+            found.extend((symbol.name == name).then_some(symbol));
+            add_named(&symbol.children, name, found);
+        }
+    }
+    for file in files {
+        let options = FindSymbolsOptions::default().with_depth(10);
+        let symbols = app.lsp.find_symbols(file, options).await?;
+        let mut declared = Vec::new();
+        add_named(&symbols, old_name, &mut declared);
+        loop {
+            let (known, others): (Vec<&Symbol>, Vec<&Symbol>) =
+                (declared.iter().copied()).partition(|symbol| renamed.edits(&symbol.location));
+            let beside = |other: &&Symbol| known.iter().any(|known| known.scope() == other.scope());
+            let mut is_whole = true;
+            for other in others.into_iter().filter(beside) {
+                let at = &other.location;
+                let more = app
+                    .lsp
+                    .rename(&at.file, at.line, at.column, new_name)
+                    .await?;
+                if let Some(more) = more.data.filter(|more| shares_an_edit(renamed, more)) {
+                    renamed.add(more);
+                    is_whole = false;
+                }
+            }
+            if is_whole {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn shares_an_edit(one: &RenameResult, other: &RenameResult) -> bool {
+    other.changes.iter().any(|change| {
+        let edits = change.edits.iter().map(|edit| &edit.range.start);
+        let mut at = edits.map(|at| (at.line + 1, at.character + 1));
+        at.any(|(line, column)| one.edits(&Location::point(change.file.clone(), line, column)))
+    })
+}
+
+/// A hint of where `new_name` already names something that the renamed symbol
+/// would hide or be hidden by: a declaration or a Python import in a scope it
+/// shares ([`taken_beside`]), or a member of a class above or below its own. What
+/// runs then is another, and nothing says so. A local variable is not looked
+/// for.
+async fn taken_hint(
+    app: &App,
+    loc: &ParsedLocation,
+    renamed: &RenameResult,
+    new_name: &str,
+) -> Result<Option<String>, LspError> {
+    let (mut taken, mut classes) = taken_beside(app.root(), renamed, new_name);
+    if Language::from_path(&loc.file) == Language::Python
+        && let Some(declared) = (app
+            .lsp
+            .goto_definition(&loc.file, loc.line, loc.column)
+            .await?)
+            .data
+    {
+        let at = declared.location;
+        let content = std::fs::read_to_string(&at.file)?;
+        let class = class_of_attribute(&content, at.line, at.column);
+        classes.extend(class.map(|class| Location::point(at.file, class.line, class.column)));
+    }
+    for class in &classes {
+        for at in declared_in_family(app.lsp.as_ref(), app.root(), class, new_name).await? {
+            let at = LocationOutput::from_location(&at, app.root());
+            let at = format!("{}:{}", at.file, at.line);
+            if !taken.contains(&at) {
+                taken.push(at);
+            }
+        }
+    }
+    Ok((!taken.is_empty()).then(|| {
+        format!(
+            "`{new_name}` already names something else where the renamed symbol is declared or \
+             used, or in a class above or below: {}. After the rename one hides the other there",
+            name_some(&taken)
+        )
+    }))
+}
+
+/// Where `new_name` names something else beside a renamed declaration, or for
+/// one no type holds at the top of a file that uses it; and the types that hold
+/// a renamed one.
+fn taken_beside(
+    root: &Path,
+    renamed: &RenameResult,
+    new_name: &str,
+) -> (Vec<String>, Vec<Location>) {
     let mut sources = Vec::new();
     for change in &renamed.changes {
         let Ok(content) = std::fs::read_to_string(&change.file) else {
@@ -430,13 +543,20 @@ fn taken_hint(root: &Path, renamed: &RenameResult, new_name: &str) -> Option<Str
             true => {}
         }
     }
-    (!taken.is_empty()).then(|| {
-        format!(
-            "`{new_name}` already names something else where the renamed symbol is declared or \
-             used: {}. After the rename one hides the other there",
-            name_some(&taken)
-        )
-    })
+    let mut holders: Vec<Location> = Vec::new();
+    for at in renamed.iter().map(|symbol| &symbol.location) {
+        let listed = sources.iter().find(|(file, ..)| **file == at.file);
+        let holder = listed.and_then(|(_, _, listed)| holder_of(listed, at.line, at.column));
+        let holder = holder.filter(|holder| holder.kind.holds_members());
+        let is_known = |at: &Location| holders.iter().any(|known| known.is_at(at));
+        if let Some(at) = holder
+            .map(|holder| &holder.location)
+            .filter(|at| !is_known(at))
+        {
+            holders.push(at.clone());
+        }
+    }
+    (taken, holders)
 }
 
 /// Add the edit that writes `new_name` over `name` in `file`, where the server
@@ -599,16 +719,8 @@ mod tests {
                 };
                 write_over(&mut renamed, dir.path().join(file), &name, new_name);
             }
-            let hint = taken_hint(dir.path(), &renamed, new_name);
-            hint.map(|hint| {
-                hint.split(": ")
-                    .nth(1)
-                    .unwrap()
-                    .split(". ")
-                    .next()
-                    .unwrap()
-                    .to_string()
-            })
+            let (taken, _) = taken_beside(dir.path(), &renamed, new_name);
+            (!taken.is_empty()).then(|| taken.join(", "))
         };
         let global = [("core.py", 1, 5), ("use.py", 1, 18)];
         assert_eq!(told("load", &global).unwrap(), "core.py:2, use.py");
