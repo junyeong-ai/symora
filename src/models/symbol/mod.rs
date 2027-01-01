@@ -151,6 +151,12 @@ impl Symbol {
         }
     }
 
+    /// The names of every declaration around this one; `None` at the top of its
+    /// file.
+    pub fn scope(&self) -> Option<&str> {
+        (self.enclosing.as_deref()).or(self.container.as_deref())
+    }
+
     /// Keep `enclosing` where the container its path holds is not all there is.
     pub(crate) fn enclose_in(&mut self, container: Option<&str>, enclosing: &str) {
         self.enclosing =
