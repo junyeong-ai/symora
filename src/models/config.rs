@@ -290,8 +290,9 @@ impl Default for DaemonConfig {
 pub struct OutputConfig {
     /// Char ceiling on each emitted JSON response, measured on the exact
     /// serialized string in the active format. When a response exceeds it,
-    /// Section items are dropped whole (never reshaped) until it fits; the
-    /// reduction is disclosed via truncated + a hint. 0 disables.
+    /// source it can do without is left out, then Section items are dropped
+    /// whole (never reshaped), until it fits; markers and a hint say so. 0
+    /// disables.
     #[serde(default = "defaults::max_response_chars")]
     pub max_response_chars: usize,
 }
