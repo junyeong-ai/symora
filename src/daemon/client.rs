@@ -15,6 +15,7 @@ use crate::daemon::protocol::{Request, Response, methods};
 use crate::daemon::proves_no_listener;
 use crate::daemon::server::DaemonRuntimeConfig;
 use crate::error::LspError;
+use crate::infra::environment::Environment;
 use crate::infra::file_lock::FileLock;
 
 /// The part of a caller's budget kept back from the daemon for its answer
@@ -506,6 +507,7 @@ impl DaemonClient {
     ) -> Result<Response, LspError> {
         let binds = methods::binds_to_instance(method);
         let idle = binds.then(idle_connection).flatten();
+        let is_first = idle.is_none();
         let mut connection = match idle {
             Some(connection) => connection,
             None => self.connect().await?,
@@ -516,6 +518,7 @@ impl DaemonClient {
         let mut request = Request::new(id, method, params);
         if binds {
             request.instance = bound_instance();
+            request.environment = is_first.then(Environment::current);
         }
         if spends_caller_budget(method) {
             request.timeout_ms = Some(

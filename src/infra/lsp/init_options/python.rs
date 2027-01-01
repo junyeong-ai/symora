@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 
 use super::discovery::{ty_environment, venv_python};
 use super::exclude::{lsp_exclude_globs, tracked_hidden_globs};
+use crate::infra::environment::Environment;
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::servers::Purpose;
 use crate::models::symbol::Language;
@@ -9,7 +10,11 @@ use crate::models::symbol::Language;
 /// What ty is told through `workspace/configuration`, under the `ty` section
 /// it asks for. Its `initializationOptions` take the same options without
 /// that section and warn about any other key, so none are sent.
-pub(super) fn python_settings(purpose: Purpose, filter: &FileFilter) -> Value {
+pub(super) fn python_settings(
+    purpose: Purpose,
+    filter: &FileFilter,
+    environment: &Environment,
+) -> Value {
     let root = filter.root();
     // A project narrows `src` to what it type-checks, often leaving its tests
     // out, and ty searches for references there alone, with nothing in the
@@ -27,23 +32,23 @@ pub(super) fn python_settings(purpose: Purpose, filter: &FileFilter) -> Value {
         "exclude": exclude,
         "respect-ignore-files": false,
     } });
-    let mut environment = serde_json::Map::new();
+    let mut options = serde_json::Map::new();
     // ty reads no member used in code it takes not to run, which is what another
     // operating system's is. Asked about symbols it assumes none. Its
     // diagnostics would then be of code the project's own check does not read.
     if purpose == Purpose::Symbols {
-        environment.insert("python-platform".into(), "all".into());
+        options.insert("python-platform".into(), "all".into());
     }
-    // Left to itself ty takes `$VIRTUAL_ENV` before the project's `.venv`, and
-    // a daemon's is whichever project started it. A value given here overrides
+    // Left to itself ty takes `$VIRTUAL_ENV` before the project's `.venv`, and a
+    // shell may hold another project's. A value given here overrides
     // the project's own ty configuration, so one that names an environment is
     // left to say so.
     if ty_environment(root).is_none()
-        && let Some(interpreter) = venv_python(root)
+        && let Some(interpreter) = venv_python(root, environment)
     {
-        environment.insert("python".into(), interpreter.to_string_lossy().into());
+        options.insert("python".into(), interpreter.to_string_lossy().into());
     }
-    configuration["environment"] = environment.into();
+    configuration["environment"] = options.into();
     json!({ "ty": { "configuration": configuration } })
 }
 
@@ -54,7 +59,11 @@ mod tests {
     use super::*;
 
     fn interpreter_given(root: &Path) -> Value {
-        let settings = python_settings(Purpose::Symbols, &FileFilter::new(root));
+        let settings = python_settings(
+            Purpose::Symbols,
+            &FileFilter::new(root),
+            &Environment::of_process(),
+        );
         settings["ty"]["configuration"]["environment"]["python"].clone()
     }
 

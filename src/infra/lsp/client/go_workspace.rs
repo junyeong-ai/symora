@@ -7,7 +7,7 @@
 //! asked about and those that use them, and no other: gopls loads every
 //! module it joins, and one that contradicts another leaves gopls without any.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,7 +17,7 @@ use serde_json::Value;
 use super::{GivenProjects, LspClient};
 use crate::error::LspError;
 use crate::infra::go_modules::{GoCommand, GoModule, GoModules, MANIFEST, workspace_of};
-use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, ServerConfiguration};
+use crate::infra::lsp::configuration::CONFIGURATION_METHOD;
 use crate::infra::lsp::watch::{FileChange, PathKind};
 
 /// The section gopls asks for, by the name it gives itself.
@@ -267,23 +267,17 @@ impl LspClient {
     }
 
     fn gopls_options(&self) -> Value {
-        ServerConfiguration::resolve(self.server(), &self.root, &self.config).settings
+        self.resolved_configuration().settings
     }
 
-    /// The `go` command gopls runs: its process has the environment the user
-    /// gives the server, and `go` that of its `env` option too.
+    /// The `go` command gopls runs: in the environment of its own process, and
+    /// with what its `env` option sets.
     fn go_command(&self) -> GoCommand {
-        let server = self.config.servers.get(self.language.lsp_id());
-        let mut environment = server
-            .and_then(|server| server.env.clone())
-            .unwrap_or_default();
         let options = self.gopls_options();
         let own = options.get("env").and_then(Value::as_object);
-        for (name, value) in own.into_iter().flatten() {
-            if let Some(value) = value.as_str() {
-                environment.insert(name.clone(), value.to_string());
-            }
-        }
-        GoCommand(environment)
+        let set: BTreeMap<String, String> = (own.into_iter().flatten())
+            .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_string())))
+            .collect();
+        GoCommand(self.environment().with(&set))
     }
 }

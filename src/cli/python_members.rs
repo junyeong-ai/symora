@@ -59,6 +59,7 @@ use crate::cli::response::CoverageGap;
 use crate::cli::response::disclosure::CoverageReason;
 use crate::cli::uv_workspace::{UvMember, uv_members};
 use crate::config::LspRuntimeConfig;
+use crate::infra::environment::Environment;
 use crate::infra::lsp::init_options::{
     Install, InstallKind, installs, interpreter_of, normalized_distribution_name, ty_environment,
     venv_python, virtual_env_python,
@@ -95,7 +96,7 @@ impl Interpreter {
         if let Some(interpreter) = ty_environment(root) {
             return Self::ProjectConfiguration(interpreter);
         }
-        match venv_python(root) {
+        match venv_python(root, &Environment::current()) {
             Some(interpreter) => Self::ProjectEnvironment(interpreter),
             None => Self::ServerDefault,
         }
@@ -207,7 +208,7 @@ pub struct PythonMembers {
 
 impl PythonMembers {
     pub fn read(root: &Path, config: &LspRuntimeConfig) -> Self {
-        Self::read_with(root, config, virtual_env_python)
+        Self::read_with(root, config, || virtual_env_python(&Environment::current()))
     }
 
     /// [`Self::read`] with `$VIRTUAL_ENV`'s interpreter given, read only where

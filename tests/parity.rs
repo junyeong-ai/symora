@@ -291,3 +291,58 @@ fn an_unconfirmed_rename_is_refused_in_process_and_through_a_daemon() {
         }
     }
 }
+
+/// A daemon outlives the shell it was started from. A server it starts for a
+/// command run in another is found and run in that command's environment, with
+/// nothing of the first one's.
+#[test]
+#[cfg(unix)]
+fn a_daemon_starts_a_server_in_the_environment_of_the_command_it_answers() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let server = tools.path().join("shell-ls");
+    let script = "#!/bin/sh\nprintf '%s,%s' \"$SHELL_NAME\" \"$OF_THE_FIRST\" > \"$0.ran\"\n\
+                  exec python3 \"$@\"\n";
+    std::fs::write(&server, script).unwrap();
+    std::fs::set_permissions(&server, PermissionsExt::from_mode(0o755)).unwrap();
+    std::fs::write(
+        root.path().join("app.py"),
+        "def run():\n    pass\n\n\nrun()\n",
+    )
+    .unwrap();
+    std::fs::create_dir(root.path().join(".symora")).unwrap();
+    let fixture =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/lsp/reference_server.py");
+    let config = json!({"lsp":{"servers":{"python":{
+        "command":"shell-ls", "args":[fixture, tools.path().join("log")]
+    }}}});
+    std::fs::write(
+        root.path().join(".symora/config.toml"),
+        toml::to_string(&config).unwrap(),
+    )
+    .unwrap();
+
+    let daemon = IsolatedDaemon::for_test("a_server_starts_in_the_environment");
+    let refs = |environment: &[(&str, &str)]| -> Value {
+        let mut command = daemon.command(root.path());
+        command.args(["refs", "app.py:1:5", "--format", "compact"]);
+        command.envs(environment.iter().copied());
+        common::parse_response(&command.output().unwrap().stdout).unwrap()
+    };
+    let refused = refs(&[("SHELL_NAME", "first"), ("OF_THE_FIRST", "set")]);
+    assert_eq!(
+        refused["error"]["code"], "server_not_installed",
+        "{refused}"
+    );
+    daemon.assert_serving();
+
+    let inherited = std::env::var("PATH").unwrap();
+    let path = format!("{}:{inherited}", tools.path().display());
+    let answered = refs(&[("SHELL_NAME", "second"), ("PATH", &path)]);
+    assert_eq!(answered["count"], 1, "{answered}");
+    let ran = std::fs::read_to_string(tools.path().join("shell-ls.ran")).unwrap();
+    assert_eq!(ran, "second,");
+    daemon.assert_serving();
+}

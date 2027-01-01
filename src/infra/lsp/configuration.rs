@@ -3,6 +3,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config::LspRuntimeConfig;
+use crate::infra::environment::Environment;
 use crate::infra::file_filter::{FileFilter, PolicySources};
 use crate::models::symbol::Language;
 
@@ -21,11 +22,17 @@ pub struct ServerConfiguration {
 }
 
 impl ServerConfiguration {
-    pub fn resolve(server: ServerId, root: &Path, config: &LspRuntimeConfig) -> Self {
+    pub fn resolve(
+        server: ServerId,
+        root: &Path,
+        config: &LspRuntimeConfig,
+        environment: &Environment,
+    ) -> Self {
         let language = server.language;
         let filter = FileFilter::new(root);
-        let mut initialization_options = init_options::init_options(language, &filter);
-        let mut settings = init_options::settings(server, &filter).unwrap_or_else(|| json!({}));
+        let mut initialization_options = init_options::init_options(language, &filter, environment);
+        let mut settings =
+            init_options::settings(server, &filter, environment).unwrap_or_else(|| json!({}));
         if let Some(overrides) = config.servers.get(language.lsp_id()) {
             if let Some(options) = &overrides.initialization_options {
                 merge(
@@ -103,8 +110,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let resolved =
-            ServerConfiguration::resolve(ServerId::symbols(Language::Python), root.path(), &config);
+        let resolved = ServerConfiguration::resolve(
+            ServerId::symbols(Language::Python),
+            root.path(),
+            &config,
+            &Environment::of_process(),
+        );
         assert_eq!(
             resolved.initialization_options,
             Some(json!({"logLevel": "trace"}))
@@ -116,8 +127,12 @@ mod tests {
         );
         assert_eq!(configuration["src"]["exclude"], json!([]));
         assert_eq!(configuration["src"]["include"], json!(["**"]));
-        let rust =
-            ServerConfiguration::resolve(ServerId::symbols(Language::Rust), root.path(), &config);
+        let rust = ServerConfiguration::resolve(
+            ServerId::symbols(Language::Rust),
+            root.path(),
+            &config,
+            &Environment::of_process(),
+        );
         assert!(rust.settings.get("ty").is_none());
     }
 
@@ -136,9 +151,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        let section =
-            &ServerConfiguration::resolve(ServerId::symbols(Language::Rust), root.path(), &config)
-                .settings[RUST_ANALYZER];
+        let section = &ServerConfiguration::resolve(
+            ServerId::symbols(Language::Rust),
+            root.path(),
+            &config,
+            &Environment::of_process(),
+        )
+        .settings[RUST_ANALYZER];
         assert_eq!(section["cargo"]["target"], "wasm32");
         assert_eq!(section["cargo"]["features"], "all");
         assert_eq!(section["procMacro"]["enable"], false);
@@ -149,9 +168,14 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut config = LspRuntimeConfig::default();
         assert!(
-            ServerConfiguration::resolve(ServerId::symbols(Language::Cpp), root.path(), &config)
-                .initialization_options
-                .is_none()
+            ServerConfiguration::resolve(
+                ServerId::symbols(Language::Cpp),
+                root.path(),
+                &config,
+                &Environment::of_process()
+            )
+            .initialization_options
+            .is_none()
         );
         config.servers.insert(
             "cpp".into(),
@@ -171,8 +195,12 @@ mod tests {
                 ..Default::default()
             },
         );
-        let resolved =
-            ServerConfiguration::resolve(ServerId::symbols(Language::Cpp), root.path(), &config);
+        let resolved = ServerConfiguration::resolve(
+            ServerId::symbols(Language::Cpp),
+            root.path(),
+            &config,
+            &Environment::of_process(),
+        );
         assert_eq!(
             resolved.initialization_options,
             Some(json!({"fallbackFlags": ["-std=c++20"]}))

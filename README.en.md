@@ -307,7 +307,7 @@ extra-paths = ["packages/core/src"]
 - The section name is the `language` value `symora doctor` prints.
 - `settings` and `initialization_options` are merged into the defaults; an array replaces the whole array.
 - A project section for a language replaces your own section for it.
-- A changed server setting applies from the next request. After creating a virtual environment, run `symora daemon restart --project`.
+- A changed server setting applies from the next request. A server runs with the environment variables of the command that started it: after changing one it reads, such as `GOOS` or `VIRTUAL_ENV`, run `symora daemon restart --project`.
 - A rejected setting is not applied, and the response reports it in `config_errors`.
 
 </details>

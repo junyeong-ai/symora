@@ -7,6 +7,7 @@ use tokio::sync::{Semaphore, watch};
 use serde::Serialize;
 
 use crate::daemon::protocol::{Request, RequestId, Response, RpcError, methods};
+use crate::infra::environment;
 
 use super::Instance;
 use super::config::DaemonRuntimeConfig;
@@ -46,6 +47,7 @@ pub(super) async fn handle_connection(
     // before it stops the servers it asks (`DaemonServer::drain`), unless the
     // drain's bound comes first (`abandon`): it is answered `DaemonStopping`.
     let mut shutdown_rx = shutdown.subscribe();
+    let mut environment = None;
     loop {
         let mut line_buf = Vec::with_capacity(4096);
         let mut bounded = (&mut reader).take(MAX_LINE_SIZE as u64 + 1);
@@ -86,7 +88,7 @@ pub(super) async fn handle_connection(
                 continue;
             }
         };
-        let request: Request = match serde_json::from_str(&line) {
+        let mut request: Request = match serde_json::from_str(&line) {
             Ok(r) => r,
             Err(_) => {
                 let response = Response::error(RequestId::Number(0), RpcError::parse_error());
@@ -100,6 +102,7 @@ pub(super) async fn handle_connection(
 
         let id = request.id.clone();
         let method = request.method.clone();
+        environment = request.environment.take().or(environment);
         let allowance = request.timeout_ms.map(|milliseconds| {
             std::time::Duration::from_millis(milliseconds).saturating_sub(received.elapsed())
         });
@@ -123,9 +126,11 @@ pub(super) async fn handle_connection(
                     "Caller time budget expired before dispatch".to_string(),
                 ));
             }
-            Ok(Some(
-                process_request(request, &projects, &config, &instance).await,
-            ))
+            let answer = process_request(request, &projects, &config, &instance);
+            Ok(Some(match &environment {
+                Some(given) => environment::scope(given.clone(), answer).await,
+                None => answer.await,
+            }))
         };
         let work = async {
             match allowance {

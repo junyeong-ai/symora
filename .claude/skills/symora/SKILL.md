@@ -56,5 +56,5 @@ A count holds the uses a server resolves, so zero does not mean unused and a sho
 
 ## Environment
 
-- A running server keeps the environment it started in. After creating or changing a virtual environment, run `symora daemon restart --project`; without `--project` it ends every other project's servers too, so ask the user first.
+- A running server keeps the environment variables of the command that started it. After changing one it reads, such as `GOOS` or `VIRTUAL_ENV`, run `symora daemon restart --project`; without `--project` it ends every other project's servers too, so ask the user first.
 - Put global flags after the subcommand (`symora refs src/auth.py:42 --format pretty`), where the allowed-tools patterns match.

@@ -239,6 +239,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::infra::environment::Environment;
     use crate::infra::lsp::servers::ServerLaunch;
     use crate::models::symbol::Language;
 
@@ -257,7 +258,7 @@ mod tests {
                 include_str!("../../../tests/fixtures/lsp/pull_server.py").into(),
                 mode.into(),
             ],
-            env: Default::default(),
+            environment: Environment::of_process(),
         };
         client.start(&launch, || {}).await.unwrap();
         client

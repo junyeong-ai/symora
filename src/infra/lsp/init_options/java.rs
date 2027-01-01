@@ -1,12 +1,13 @@
 use serde_json::{Value, json};
 
 use super::exclude::lsp_exclude_subtree_globs;
+use crate::infra::environment::Environment;
 use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::path_to_uri;
 
-pub(super) fn java_init_options(filter: &FileFilter) -> Value {
+pub(super) fn java_init_options(filter: &FileFilter, environment: &Environment) -> Value {
     let root_uri = path_to_uri(filter.root());
-    let java_home = detect_java_home();
+    let java_home = detect_java_home(environment);
     // Dependency/build dirs come from the project's ignore policy so jdtls
     // and symora's walk agree on which files exist (see init_options/exclude.rs).
     // The jdtls-specific dirs appended after — Eclipse `bin` output, Maven
@@ -29,11 +30,12 @@ pub(super) fn java_init_options(filter: &FileFilter) -> Value {
     );
     import_exclusions.sort();
     import_exclusions.dedup();
-    let gradle_home = std::env::var("GRADLE_HOME").ok();
-    let gradle_user_home = std::env::var("GRADLE_USER_HOME")
-        .ok()
+    let gradle_home = environment.get("GRADLE_HOME");
+    let gradle_user_home = environment
+        .get("GRADLE_USER_HOME")
+        .map(String::from)
         .or_else(|| dirs::home_dir().map(|h| h.join(".gradle").to_string_lossy().to_string()));
-    let maven_settings = detect_maven_settings();
+    let maven_settings = detect_maven_settings(environment);
     let maven_user_settings = dirs::home_dir()
         .map(|h| h.join(".m2").join("settings.xml"))
         .filter(|p| p.exists())
@@ -150,9 +152,9 @@ pub(super) fn java_init_options(filter: &FileFilter) -> Value {
     })
 }
 
-fn detect_java_home() -> Option<String> {
-    if let Ok(java_home) = std::env::var("JAVA_HOME") {
-        return Some(java_home);
+fn detect_java_home(environment: &Environment) -> Option<String> {
+    if let Some(java_home) = environment.get("JAVA_HOME") {
+        return Some(java_home.to_string());
     }
 
     #[cfg(target_os = "macos")]
@@ -171,16 +173,16 @@ fn detect_java_home() -> Option<String> {
     }
 }
 
-fn detect_maven_settings() -> Option<String> {
-    std::env::var("M2_HOME")
-        .ok()
+fn detect_maven_settings(environment: &Environment) -> Option<String> {
+    environment
+        .get("M2_HOME")
         .map(|h| {
             std::path::PathBuf::from(h)
                 .join("conf")
                 .join("settings.xml")
         })
         .or_else(|| {
-            std::env::var("MAVEN_HOME").ok().map(|h| {
+            environment.get("MAVEN_HOME").map(|h| {
                 std::path::PathBuf::from(h)
                     .join("conf")
                     .join("settings.xml")

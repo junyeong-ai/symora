@@ -1,6 +1,7 @@
 pub mod ast;
 pub mod cargo_workspaces;
 pub mod deadline;
+pub mod environment;
 #[cfg(unix)]
 pub mod fd_limit;
 pub mod file_filter;

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -20,6 +20,7 @@ use super::servers::{Purpose, ServerId};
 use super::transport::{Intake, Transport, write_notification, write_request, write_response};
 use super::watch::{Backlog, FileChange, WATCHED_FILES_METHOD, WatchRegistry};
 use crate::error::LspError;
+use crate::infra::environment::Environment;
 use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::path_to_uri;
 use crate::models::symbol::Language;
@@ -381,6 +382,8 @@ impl Drop for DocumentSyncGuard<'_> {
 pub struct LspClient {
     language: Language,
     purpose: Purpose,
+    /// What the server was started in.
+    environment: OnceLock<Environment>,
     /// Stopped when this client is dropped, so the server and what it started
     /// live exactly as long as this client. Nothing the client starts may
     /// hold it strongly — a task or handler that did would keep an abandoned
@@ -455,6 +458,7 @@ impl LspClient {
         Arc::new(Self {
             language: server.language,
             purpose: server.purpose,
+            environment: OnceLock::new(),
             process: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             intake: Intake::default(),
@@ -519,16 +523,17 @@ impl LspClient {
         );
 
         // Spawn server process
-        let mut child = ServerProcess::spawn(
-            Command::new(&launch.command)
-                .args(&launch.args)
-                .envs(&launch.env)
-                .current_dir(&self.root)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped()),
-        )
-        .map_err(|e| LspError::ServerStart(format!("{}: {}", launch.command.display(), e)))?;
+        let mut command = Command::new(&launch.command);
+        command
+            .args(&launch.args)
+            .current_dir(&self.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        launch.environment.give_to(command.as_std_mut());
+        let _ = self.environment.set(launch.environment.clone());
+        let mut child = ServerProcess::spawn(&mut command)
+            .map_err(|e| LspError::ServerStart(format!("{}: {}", launch.command.display(), e)))?;
 
         let (stdin, stdout, stderr) = child.take_stdio();
         let stdin =
@@ -608,8 +613,9 @@ impl LspClient {
             return true;
         }
         let (server, root, config) = (self.server(), self.root.clone(), self.config.clone());
+        let environment = self.environment();
         let now = tokio::task::spawn_blocking(move || {
-            ServerConfiguration::resolve(server, &root, &config)
+            ServerConfiguration::resolve(server, &root, &config, &environment)
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
@@ -663,7 +669,7 @@ impl LspClient {
 
     /// Initialize the language server
     async fn initialize(&self, admit: impl FnOnce()) -> Result<(), LspError> {
-        let configuration = ServerConfiguration::resolve(self.server(), &self.root, &self.config);
+        let configuration = self.resolved_configuration();
         *self.settings.write().await = Some(configuration.settings.clone());
 
         let params = InitializeParams {
@@ -1795,6 +1801,17 @@ impl LspClient {
         self.language
     }
 
+    /// The environment the server runs in, which is what it is configured by.
+    pub fn environment(&self) -> Environment {
+        (self.environment.get().cloned()).unwrap_or_else(Environment::current)
+    }
+
+    /// What the server is configured with as the project stands.
+    fn resolved_configuration(&self) -> ServerConfiguration {
+        let (root, config) = (&self.root, &self.config);
+        ServerConfiguration::resolve(self.server(), root, config, &self.environment())
+    }
+
     fn server(&self) -> ServerId {
         ServerId {
             language: self.language,
@@ -1925,7 +1942,7 @@ mod tests {
                 "-c".into(),
                 include_str!("../../../../tests/fixtures/lsp/configuration_server.py").into(),
             ],
-            env: Default::default(),
+            environment: Environment::of_process(),
         };
         client.start(&launch, || {}).await.unwrap();
         let observed: Value = client.request("test/configuration", None).await.unwrap();
@@ -2246,7 +2263,7 @@ mod tests {
                 "-c".to_string(),
                 include_str!("../../../../tests/fixtures/lsp/capability_server.py").to_string(),
             ],
-            env: Default::default(),
+            environment: Environment::of_process(),
         };
         client.start(&launch, || {}).await.unwrap();
         assert!(
@@ -2448,7 +2465,7 @@ mod tests {
                 "-c".into(),
                 include_str!("../../../../tests/fixtures/lsp/publish_server.py").into(),
             ],
-            env: Default::default(),
+            environment: Environment::of_process(),
         };
         client.start(&launch, || {}).await.unwrap();
         let (caller_path, target_path) =
