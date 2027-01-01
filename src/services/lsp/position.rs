@@ -10,7 +10,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::infra::lsp::protocol::PositionEncoding;
+use crate::infra::ast::is_identifier_char;
+use crate::infra::lsp::protocol::{Position, PositionEncoding, Range};
 
 /// Byte offset into `line` for a wire `character` offset in `encoding`.
 /// For utf-8 the wire offset already IS a byte offset (floored to a char
@@ -119,6 +120,32 @@ impl PositionConverter {
             .as_ref()
             .and_then(|lines| lines.get(line0 as usize))
             .map(String::as_str)
+    }
+
+    pub fn encoding(&self) -> PositionEncoding {
+        self.encoding
+    }
+
+    /// Where the name `range` of `file` ends with starts, in wire units: after
+    /// what it is an attribute of, if anything.
+    pub fn last_name(&mut self, file: &Path, range: &Range) -> Position {
+        let encoding = self.encoding;
+        let (start, end) = (range.start, &range.end);
+        let Some(line) = self.line(file, end.line) else {
+            return start;
+        };
+        let from = match start.line == end.line {
+            true => encoded_offset_to_byte(encoding, line, start.character),
+            false => 0,
+        };
+        let to = encoded_offset_to_byte(encoding, line, end.character);
+        let text = line.get(from..to).unwrap_or_default();
+        let object = text.trim_end_matches(is_identifier_char);
+        if object.len() == text.len() || !object.trim_end().ends_with('.') {
+            return start;
+        }
+        let name = line[..from + object.len()].chars().count() as u32;
+        Position::new(end.line, scalar_to_wire(encoding, line, name))
     }
 
     /// 0-indexed Unicode-scalar offset for an inbound wire `(line0, character)`

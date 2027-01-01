@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::LspError;
+use crate::infra::ast::name_given_to;
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding, error_codes};
 use crate::infra::lsp::{
@@ -11,7 +12,7 @@ use crate::infra::lsp::{
 use crate::models::lsp::{LeftOut, LeftOutCause, uri_to_path};
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 
-use super::position::scalar_to_wire;
+use super::position::{PositionConverter, scalar_to_wire};
 
 pub(super) async fn read_file_validated(
     file: &Path,
@@ -337,6 +338,49 @@ pub(super) fn parse_location_response(
             .or_insert_with(|| is_gone(&at.uri))
     });
     Ok(named)
+}
+
+/// [`parse_location_response`] of an answer that names definitions, each where
+/// its name is written. ty (1.5.0) gives all of `self.price` for an attribute
+/// that is only assigned so, and tsc (7.1.2) the function itself for a member
+/// that is assigned one.
+pub(super) fn parse_definitions(
+    answer: serde_json::Value,
+    converter: &mut PositionConverter,
+) -> Result<Vec<LspLocation>, LspError> {
+    let mut named = parse_location_response(answer)?;
+    for at in &mut named {
+        let file = uri_to_path(&at.uri);
+        at.range.start = match Language::from_path(&file) {
+            Language::Python => converter.last_name(&file, &at.range),
+            Language::TypeScript | Language::JavaScript => {
+                name_given_at(&file, &at.range.start, converter)
+            }
+            _ => continue,
+        };
+    }
+    Ok(named)
+}
+
+/// Where the name stands of what begins at `at` in a TypeScript or JavaScript
+/// `file`: there, unless it has none of its own ([`name_given_to`]).
+pub(super) fn name_given_at(
+    file: &Path,
+    at: &Position,
+    converter: &mut PositionConverter,
+) -> Position {
+    let column = converter.scalar_offset(file, at.line, at.character) + 1;
+    let given = std::fs::read_to_string(file).ok().and_then(|content| {
+        let language = Language::from_path(file);
+        let (line, column) = name_given_to(&content, language, (at.line + 1, column))?;
+        Some(to_lsp_position(
+            line,
+            column,
+            &content,
+            converter.encoding(),
+        ))
+    });
+    given.unwrap_or(*at)
 }
 
 /// Whether `uri` names a file that is not on disk. clangd goes on naming one

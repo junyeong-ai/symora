@@ -5,6 +5,7 @@
 
 use tree_sitter::{Node, Parser, Tree};
 
+use super::call_sites::scalar_start;
 use super::{LineStarts, grammar};
 use crate::models::symbol::Language;
 
@@ -48,6 +49,56 @@ pub fn module_export(
     found
 }
 
+/// Where the name stands of a function or class that begins at a position
+/// without one: what it is assigned to, as in `grow = () => 1`, or the `default`
+/// of an `export default`, which begins with the statement or with its value.
+pub fn name_given_to(
+    content: &str,
+    language: Language,
+    (line, column): (u32, u32),
+) -> Option<(u32, u32)> {
+    let at = LineStarts::new(content).byte(line, column)?;
+    let before = content[..at].trim_end();
+    let may_be_given = before.ends_with(['=', ':']) || before.ends_with("default");
+    if !may_be_given && !content[at..].starts_with("export") {
+        return None;
+    }
+    let tree = parse_module(content, language)?;
+    let first = tree.root_node().descendant_for_byte_range(at, at + 1)?;
+    let begun = std::iter::successors(Some(first), Node::parent)
+        .take_while(|node| node.start_byte() == at && node.kind() != "program");
+    for node in begun {
+        let parent = node.parent()?;
+        let field = match parent.kind() {
+            "variable_declarator" | "public_field_definition" => "name",
+            "field_definition" => "property",
+            "pair" => "key",
+            "assignment_expression" => "left",
+            _ => match default_keyword(node).or_else(|| default_keyword(parent)) {
+                Some(keyword) => return Some(scalar_start(content, keyword)),
+                None => continue,
+            },
+        };
+        let given = parent.child_by_field_name(field)?;
+        if given.start_byte() != at {
+            let given = given.child_by_field_name("property").unwrap_or(given);
+            return Some(scalar_start(content, given));
+        }
+    }
+    None
+}
+
+/// The `default` of an `export default` of something that has no name.
+fn default_keyword(export: Node) -> Option<Node> {
+    let declared = export.child_by_field_name("declaration");
+    let is_named = declared.is_some_and(|node| node.child_by_field_name("name").is_some());
+    let mut cursor = export.walk();
+    let keyword = export
+        .children(&mut cursor)
+        .find(|child| child.kind() == "default");
+    keyword.filter(|_| export.kind() == "export_statement" && !is_named)
+}
+
 pub(super) fn parse_module(content: &str, language: Language) -> Option<Tree> {
     let mut parser = Parser::new();
     parser.set_language(&grammar(language)?).ok()?;
@@ -86,6 +137,32 @@ fn is_exported_nameless(name: Node) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_function_without_a_name_has_the_one_it_is_given() {
+        for (content, begins, name) in [
+            ("class A { grow = (n) => n; }", "(n)", "grow"),
+            ("class A { static grow = async n => n; }", "async", "grow"),
+            ("const grow = function () {};", "function", "grow"),
+            ("const a = { grow: () => 1 };", "() =>", "grow"),
+            ("exports.grow = () => 1;", "() =>", "grow"),
+            ("export default () => 1;", "() =>", "default"),
+            ("export default () => 1;", "export", "default"),
+            ("export default function () {}", "export", "default"),
+            ("export default { a: 1 };", "export", "default"),
+            ("export default function grow() {}", "export", ""),
+            ("export const grow = 1;", "grow", ""),
+            ("class A { grow() {} }", "grow", ""),
+            ("use(() => 1);", "() =>", ""),
+        ] {
+            for language in [Language::TypeScript, Language::JavaScript] {
+                let column = |text| content.find(text).unwrap() as u32 + 1;
+                let expected = (!name.is_empty()).then(|| (1, column(name)));
+                let found = name_given_to(content, language, (1, column(begins)));
+                assert_eq!(found, expected, "{content}");
+            }
+        }
+    }
 
     #[test]
     fn an_export_is_told_from_what_stays_inside_and_from_one_without_a_name() {

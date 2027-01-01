@@ -2,11 +2,12 @@ use std::path::Path;
 
 use crate::error::LspError;
 use crate::infra::lsp::protocol::{
-    DocumentSymbol, HoverContents, LspLocation, LspSymbolKind, Range,
+    DocumentSymbol, HoverContents, LspLocation, LspSymbolKind, Position, Range,
 };
 use crate::models::lsp::{FileChangeWithEdits, FindSymbolsOptions, uri_to_path};
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
 
+use super::helpers::name_given_at;
 use super::position::PositionConverter;
 use crate::infra::lsp::protocol::PositionEncoding;
 
@@ -152,8 +153,17 @@ pub(super) fn convert_document_symbols(
                     conv,
                 );
             }
-            let sel = &doc_sym.selection_range;
-            let range = &doc_sym.range;
+            let (mut sel, mut range) = (doc_sym.selection_range.clone(), doc_sym.range.clone());
+            let language = Language::from_path(file);
+            if display_name == "default"
+                && matches!(language, Language::TypeScript | Language::JavaScript)
+            {
+                sel.start = name_given_at(file, &sel.start, conv);
+                let begins = |at: &Position| (at.line, at.character);
+                if begins(&sel.start) < begins(&range.start) {
+                    range.start = sel.start;
+                }
+            }
             let (name_col, name_degraded) =
                 conv.scalar_column_disclosed(file, sel.start.line, sel.start.character);
             // Only the name/selection position backs the emitted `column`, so
