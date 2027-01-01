@@ -3,7 +3,7 @@
 #define LIMIT 10 // ^LIMIT
 #define TWICE(x) (shop::total(x) * 2) // ^TWICE ~total
 namespace shop {
-int total(int items, int rate = 0); // !total
+int total(int items, int rate = 0); // !total -rate
 extern int counter; // !counter
 struct Item { // !Item
   int price = 0; // !price
@@ -29,5 +29,5 @@ template <typename T> struct Box { // !Box
 };
 using Money = int; // !Money
 inline int over(int a) { return a; } // !over
-inline int over(const std::string& a) { return 1; }
+inline int over(const std::string& a) { return 1; } // -over
 }
