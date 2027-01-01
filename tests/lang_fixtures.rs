@@ -1341,6 +1341,18 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
     assert_eq!(copied["indexing"], "partial", "{copied}");
     assert!(hints_of(&copied).contains("app/src/a.ts"), "{copied}");
 
+    let is_built =
+        |page: &Value| hints_of(page).contains("symora refs -- 'core/dist/index.d.ts:1:25'");
+    std::fs::create_dir_all(repo.path().join("core/dist")).unwrap();
+    std::fs::write(repo.path().join("core/dist/index.d.ts"), declared).unwrap();
+    std::fs::remove_file(&installed).unwrap();
+    std::os::unix::fs::symlink(repo.path().join("core"), &installed).unwrap();
+    session.settled(
+        &["refs", "core/src/index.ts:1"],
+        is_built,
+        "a link to this tree in the place of one to another is followed",
+    );
+
     std::fs::remove_file(&installed).unwrap();
     std::fs::create_dir_all(installed.join("dist")).unwrap();
     std::fs::write(installed.join("package.json"), manifest("0.9.0")).unwrap();
@@ -1352,12 +1364,10 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
     );
 
     std::fs::remove_dir_all(&installed).unwrap();
-    std::fs::create_dir_all(repo.path().join("core/dist")).unwrap();
-    std::fs::write(repo.path().join("core/dist/index.d.ts"), declared).unwrap();
     std::os::unix::fs::symlink(repo.path().join("core"), &installed).unwrap();
     let built = session.settled(
         &["refs", "core/src/index.ts:1"],
-        |page| hints_of(page).contains("symora refs -- 'core/dist/index.d.ts:1:25'"),
+        is_built,
         "an install is followed",
     );
     assert_eq!(built["indexing"], "partial", "{built}");

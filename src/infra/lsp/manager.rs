@@ -375,8 +375,14 @@ impl LspManager {
             Batch::Changes(changes) if changes.is_empty() => {}
             Batch::Changes(changes) => {
                 super::client::note_workspace_content_changed();
-                for (_, client) in self.pooled_clients() {
-                    client.did_change_watched_files(&changes);
+                for (language, client) in self.pooled_clients() {
+                    if client.is_outdated_by(&changes) {
+                        // It stops with the last request it is answering, and
+                        // the next one starts another.
+                        self.withdraw(language, &client);
+                    } else {
+                        client.did_change_watched_files(&changes);
+                    }
                 }
             }
             Batch::Rescan => {
@@ -711,6 +717,8 @@ pub(crate) mod tests {
     #[cfg(unix)]
     pub(crate) mod server_lifetime {
         use super::*;
+        use crate::infra::lsp::protocol::FileChangeType;
+        use crate::infra::lsp::watch::{FileChange, PathKind};
         use std::time::Duration;
 
         /// The start budget the fakes run under. Generous enough for a shell
@@ -1112,6 +1120,48 @@ exec sleep 600
                 fakes.each_ref().map(FakeServer::serving),
                 [true, false, true]
             );
+        }
+
+        #[tokio::test]
+        async fn a_server_a_package_link_outdates_is_kept_for_its_callers_alone() {
+            let fake = FakeServer::new();
+            let mut config = crate::models::config::SymoraConfig::default();
+            config.lsp.timeout_secs = START_BUDGET_SECS;
+            let typescript = fake.server("serve", 0);
+            config.lsp.servers.insert("typescript".into(), typescript);
+            let manager = Arc::new(LspManager::new(
+                fake.dir.path().to_path_buf(),
+                Arc::new(crate::config::LspRuntimeConfig::from(&config)),
+                daemon(),
+            ));
+            let linked = Batch::Changes(vec![FileChange {
+                path: fake.dir.path().join("node_modules/core"),
+                change: FileChangeType::Created,
+                kind: PathKind::File,
+            }]);
+            let asked = bounded(manager.get_client(Language::TypeScript))
+                .await
+                .unwrap();
+            manager.apply_file_changes(linked).await;
+            let next = bounded(manager.get_client(Language::TypeScript))
+                .await
+                .unwrap();
+            assert!(!Arc::ptr_eq(&asked, &next));
+            assert!(asked.is_running().await);
+            drop(asked);
+            bounded(async {
+                while fake
+                    .pids()
+                    .into_iter()
+                    .filter(|pid| FakeServer::alive(*pid))
+                    .count()
+                    > 1
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await;
+            assert!(next.is_running().await);
         }
 
         #[tokio::test]
