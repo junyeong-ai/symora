@@ -87,6 +87,40 @@ pub fn supertypes_of_type(
     })
 }
 
+/// The C++ class or struct that names the type at a position among its bases.
+pub fn subtype_at(content: &str, line: u32, column: u32) -> Option<WrittenName> {
+    let tree = parse(content, Language::Cpp)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let named = tree
+        .root_node()
+        .named_descendant_for_byte_range(at, at + 1)?;
+    let subtype = std::iter::successors(Some(named), Node::parent).find(|node| is_type(*node))?;
+    let mut bases = written_supertypes(subtype)
+        .into_iter()
+        .filter_map(last_name);
+    let name = subtype.child_by_field_name("name").and_then(last_name)?;
+    (bases.any(|base| base == named)).then(|| WrittenName::of(content, name))
+}
+
+/// Whether the name at a position of a C++ file is one a using-declaration brings
+/// in, as `Item` in `using shop::Item;`.
+pub fn is_brought_in_at(content: &str, line: u32, column: u32) -> bool {
+    let written = content.lines().nth(line as usize - 1).unwrap_or_default();
+    if !written.contains("using") {
+        return false;
+    }
+    let Some(tree) = parse(content, Language::Cpp) else {
+        return false;
+    };
+    let named = LineStarts::new(content)
+        .byte(line, column)
+        .and_then(|at| tree.root_node().named_descendant_for_byte_range(at, at + 1));
+    std::iter::successors(named, Node::parent)
+        .take_while(|node| node.kind() != "compound_statement")
+        .find(|node| node.kind() == "using_declaration")
+        .is_some_and(|using| !content[using.byte_range()].starts_with("using namespace"))
+}
+
 fn named_at<'t>(
     content: &str,
     language: Language,

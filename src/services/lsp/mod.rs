@@ -14,8 +14,10 @@ mod position;
 mod projects;
 mod rename;
 mod service;
+mod specializations;
 mod symbols;
 mod unreachable;
+mod using_declarations;
 
 use std::path::Path;
 
