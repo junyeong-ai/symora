@@ -1,11 +1,12 @@
 //! What a server's own answer about a symbol's uses leaves out.
 //!
 //! The uses it can be brought to name are added: those in another crate or
-//! build ([`elsewhere`]), by a name an import gives ([`uses_by_alias`]) or a C++
-//! using-declaration brings in ([`uses_by_using`]), through the specializations of a
-//! C++ template ([`uses_of_specializations`]), and in a Python class pattern
-//! ([`uses_in_patterns`]). Where it reads no use, the
-//! files that spell the name are told ([`LeftOutCause::Unread`]).
+//! build ([`elsewhere`]), by a name that an import gives ([`uses_by_alias`]), a C++
+//! using-declaration brings in ([`uses_by_using`]) or a C typedef repeats
+//! ([`uses_by_typedef`]), through the specializations of a C++ template
+//! ([`uses_of_specializations`]), and in a Python class pattern
+//! ([`uses_in_patterns`]). Where it reads no use, the files that spell the name are
+//! told ([`LeftOutCause::Unread`]).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ use super::position::PositionConverter;
 use super::projects::{definitions, files_matching};
 use super::specializations::{is_primary_template, uses_of_specializations};
 use super::unreachable::spelling_in_unreachable_code;
-use super::using_declarations::uses_by_using;
+use super::using_declarations::{uses_by_typedef, uses_by_using};
 
 /// A symbol as it is declared.
 pub(super) struct Declared {
@@ -101,6 +102,8 @@ pub(super) async fn beyond(
     if is_primary_template(declared).await {
         add_locations(&mut known, uses_of_specializations(client, declared).await?);
     }
+    let by_typedef = uses_by_typedef(client, declared, &known).await?;
+    add_locations(&mut known, by_typedef);
     let by_using = uses_by_using(client, declared, &known).await?;
     add_locations(&mut known, by_using.uses);
     Ok(Beyond {

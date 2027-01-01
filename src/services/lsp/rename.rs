@@ -19,7 +19,7 @@ use super::position::encoded_offset_to_byte;
 use super::projects::{UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
 use super::specializations::uses_of_specializations;
-use super::using_declarations::uses_by_using;
+use super::using_declarations::{uses_by_typedef, uses_by_using};
 
 pub(super) async fn prepare_rename(
     service: &DefaultLspService,
@@ -174,6 +174,8 @@ pub(super) async fn rename(
                     let mut beside = uses_in_patterns(&client, &declared).await?;
                     let by_using = uses_by_using(&client, &declared, &answered).await?;
                     add_locations(&mut beside, by_using.uses);
+                    let by_typedef = uses_by_typedef(&client, &declared, &answered).await?;
+                    add_locations(&mut beside, by_typedef);
                     let specialized = uses_of_specializations(&client, &declared).await?;
                     add_locations(&mut beside, specialized);
                     renamed.add(rename_as_written(&client, &beside, &new_name).await?);

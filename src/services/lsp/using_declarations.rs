@@ -1,18 +1,21 @@
-//! The uses of a C++ type by the name a using-declaration brings in.
+//! The uses of a C or C++ type that clangd has be of what names the type again.
 //!
-//! After `using shop::Item;` clangd (21.0.0) has every `Item` be of that line. Asked
-//! about the type it names the line and none of them, asked at one of them too; a
-//! rename leaves them as they are, and a class derived from `Item` is no subtype.
-//! What such a name leads to still ends in the type, so each place that spells it
-//! is asked where it leads.
+//! After `using shop::Item;` clangd (21.0.0) has every `Item` be of that line, and
+//! after `typedef struct node node;` every `node` without `struct`. Asked about the
+//! type it names the line and none of them, a rename leaves them as they are, and a
+//! class derived from `Item` is no subtype. A typedef's are its references. Those of
+//! a using-declaration are in no answer, but what such a name leads to still ends in
+//! the type, so each place that spells it is asked where it leads.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::{WrittenName, is_brought_in_at, names_in, subtype_at, unread_names};
+use crate::infra::ast::{
+    WrittenName, is_brought_in_at, names_in, subtype_at, tags_with_typedef, unread_names,
+};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
@@ -156,6 +159,43 @@ async fn is_compiled(
     let said: Option<serde_json::Value> =
         client.request("textDocument/hover", Some(params)).await?;
     Ok(said.is_some())
+}
+
+/// The uses of a C type by the name a typedef gives it, where that is its own:
+/// `node` is the type that `struct node` is after `typedef struct node node;`, and a
+/// server has each be a symbol by itself. Asked about either, both are answered.
+pub(super) async fn uses_by_typedef(
+    client: &LspClient,
+    declared: &Declared,
+    known: &[LspLocation],
+) -> Result<Vec<LspLocation>, LspError> {
+    if declared.language() != Language::Cpp {
+        return Ok(Vec::new());
+    }
+    let encoding = client.position_encoding().await;
+    let mut converter = PositionConverter::new(encoding);
+    let mut named: BTreeMap<PathBuf, HashSet<(u32, u32)>> = BTreeMap::new();
+    let places = known.iter().map(|at| convert_location(at, &mut converter));
+    for at in places.chain([declared.at.clone()]) {
+        let in_file = named.entry(at.file).or_default();
+        in_file.insert((at.line, at.column));
+    }
+    for (file, named) in named {
+        let Ok(content) = tokio::fs::read_to_string(&file).await else {
+            continue;
+        };
+        let pairs = tags_with_typedef(&content, &declared.name).into_iter();
+        let other = pairs.flat_map(|[tag, alias]| {
+            let other = |one, other| named.contains(&one).then_some(other);
+            other(tag, alias).or(other(alias, tag))
+        });
+        if let Some((line, column)) = other.into_iter().next() {
+            client.sync_document(&path_to_uri(&file), &content).await?;
+            let other = to_lsp_position(line, column, &content, encoding);
+            return references(client, &file, other, true).await;
+        }
+    }
+    Ok(Vec::new())
 }
 
 /// The types derived from the one declared at a position of `file` by a name that

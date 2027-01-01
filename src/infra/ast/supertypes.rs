@@ -102,6 +102,33 @@ pub fn subtype_at(content: &str, line: u32, column: u32) -> Option<WrittenName> 
     (bases.any(|base| base == named)).then(|| WrittenName::of(content, name))
 }
 
+/// The tag `name` and the same name given to what it tags by a typedef, as the two
+/// of `typedef struct node node;` are, wherever a C or C++ file writes them.
+pub fn tags_with_typedef(content: &str, name: &str) -> Vec<[(u32, u32); 2]> {
+    if !content.contains("typedef") {
+        return Vec::new();
+    }
+    let Some(tree) = parse(content, Language::Cpp) else {
+        return Vec::new();
+    };
+    let is_name = |node: &Node| &content[node.byte_range()] == name;
+    let mut found = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        if node.kind() == "type_definition"
+            && let Some(tagged) = node.child_by_field_name("type")
+            && let Some(tag) = tagged.child_by_field_name("name").filter(is_name)
+            && let Some(alias) =
+                (node.children_by_field_name("declarator", &mut cursor)).find(is_name)
+        {
+            found.push([tag, alias].map(|name| scalar_start(content, name)));
+        }
+        pending.extend(node.named_children(&mut cursor));
+    }
+    found
+}
+
 /// Whether the name at a position of a C++ file is one a using-declaration brings
 /// in, as `Item` in `using shop::Item;`.
 pub fn is_brought_in_at(content: &str, line: u32, column: u32) -> bool {
@@ -345,6 +372,22 @@ fn last_name(written: Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typedef_gives_a_c_type_its_own_name_again() {
+        let content = "typedef struct node node;\n\
+                       typedef struct { int w; } box;\n\
+                       typedef enum kind { A, kind_b } *ptr, kind;\n\
+                       typedef struct leaf { node *up; } leaf_t;\n";
+        for (name, pairs) in [
+            ("node", &[[(1, 16), (1, 21)]][..]),
+            ("box", &[]),
+            ("kind", &[[(3, 14), (3, 39)]]),
+            ("leaf", &[]),
+        ] {
+            assert_eq!(tags_with_typedef(content, name), pairs, "{name}");
+        }
+    }
 
     #[test]
     fn a_typescript_type_names_what_it_extends_and_implements() {

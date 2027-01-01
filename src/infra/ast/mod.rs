@@ -28,7 +28,7 @@ pub use python_exports::PythonModule;
 pub use qualified_names::{Holder, holder_of, qualified_names};
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, SuperUse, WrittenName, is_brought_in_at, python_protocols,
-    subtype_at, super_uses, supertypes_of_member, supertypes_of_type,
+    subtype_at, super_uses, supertypes_of_member, supertypes_of_type, tags_with_typedef,
 };
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};
