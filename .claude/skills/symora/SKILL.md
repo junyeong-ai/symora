@@ -16,7 +16,7 @@ An answer states its own limits first: read its `hints`, `next_commands` and the
 symora symbols src/auth.py --symbol AuthService/login --body   # one declaration's source
 symora search symbols AuthService --body                       # the same, file unknown
 symora symbols src/auth.py --depth 1 --refs                    # a file's declarations and their reference counts
-symora refs src/auth.py:42
+symora refs src/auth.py --symbol AuthService/login             # every use; or by position, src/auth.py:42
 symora context src/auth.py:42 --all                            # callers, callees, types and tests of one declaration
 symora callees src/api.py:12 --to src/db.py:80                 # the calls that lead from one function to another
 symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches, and the tests that reference it
@@ -24,8 +24,8 @@ symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch r
 
 - `search symbols` finds declarations by name in the files as they are now, so a zero with neither `incomplete` nor `coverage_gaps` means none has that name. Use `rg` for any other text.
 - A new file in a hidden or an ignored directory (`.github/scripts/x.py`) is not read until git tracks it: `git add` it before you trace or rename what it uses.
-- `refs`, `callers`, `callees`, `implementations`, `context` and `impact` read `file:line` as the declaration on that line or around it. `def`, `hover` and `typedef` need the column the name starts at, and `rename` does unless the line declares one symbol.
-- Only `symbols` and `edit` take `--symbol`: a name, `Class/method`, `*/method` or a returned `name_path`. A trailing `[kind]` chooses among same-named declarations: `Svc[class]` rather than its constructors, `Circle[impl]` for a Rust `impl` block.
+- `refs`, `callers`, `callees`, `implementations`, `context` and `impact` read `file:line` as the declaration on that line or around it. Given a line, `def`, `hover` and `typedef` need the column the name starts at too, and `rename` does unless the line declares one symbol.
+- Wherever a location is asked for, `<file> --symbol <path>` does instead, so a declaration you can name needs no listing first. A path is a name, `Class/method`, `Outer/Class/method`, `*/method` or a returned `name_path`. A trailing `[kind]` chooses among same-named declarations: `Svc[class]` rather than its constructors, `Circle[impl]` for a Rust `impl` block.
 - `test_files` leaves out a test that reaches the change through another function: run the changed module's own tests too.
 - A grammar and a server can name a kind differently, so a zero under `--kind` proves nothing.
 
