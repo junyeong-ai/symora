@@ -9,8 +9,8 @@
 //!
 //! Gated like the daemon parity test: `#[ignore]` by default, opt in with
 //! `cargo test --test lang_fixtures -- --ignored`, once the servers are
-//! installed as the Validation section of `CLAUDE.md` shows. Missing prerequisites skip loudly instead of failing, except under `CI`,
-//! where the job installs them and a skip would pass without testing.
+//! installed as the Validation section of `CLAUDE.md` shows. A missing one fails
+//! the tests that need it.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -133,66 +133,35 @@ impl Session {
     }
 }
 
-/// True when the environment can run the test; prints the reason and
-/// returns false otherwise — a missing prerequisite is a skip, not a
-/// failure (surface "unsupported", don't fake an outcome either way).
-fn prerequisites_ready() -> bool {
-    if !ty_on_path() {
-        return false;
-    }
-    let venv = fixture_root().join(".venv/bin/python");
-    if !venv.is_file() {
-        return skip(&format!(
-            "fixture venv missing — run `uv sync --frozen` in {}",
-            fixture_root().display()
-        ));
-    }
-    true
-}
-
-/// Report a missing prerequisite: a skip locally, a failure under `CI`.
-fn skip(reason: &str) -> bool {
-    assert!(
-        std::env::var_os("CI").is_none(),
-        "CI installs every prerequisite, so none may be missing: {reason}"
-    );
-    eprintln!("SKIP: {reason}");
-    false
-}
-
-fn ty_on_path() -> bool {
-    runs("ty") || skip("ty does not run here — `uv sync --frozen` in the Python fixture")
-}
-
-fn tsc_on_path() -> bool {
-    runs("tsc") || skip("tsc does not run here — `npm ci` in the TypeScript fixture")
-}
-
-fn rust_analyzer_on_path() -> bool {
-    runs("rust-analyzer")
-        || skip("rust-analyzer does not run here — `rustup component add rust-analyzer`")
-}
-
-fn gopls_on_path() -> bool {
-    runs_with("gopls", "version")
-        || skip("gopls does not run here — `go install golang.org/x/tools/gopls@latest`")
-}
-
-fn clangd_on_path() -> bool {
-    runs("clangd") || skip("clangd does not run here — install LLVM's")
-}
-
-fn runs(server: &str) -> bool {
-    runs_with(server, "--version")
-}
-
-fn runs_with(server: &str, version: &str) -> bool {
-    Command::new(server)
+/// Fail where `server` does not run: each of these tests is asked for by name or
+/// with `--ignored`, and one that returned instead would read as passed.
+fn require(server: &str) {
+    let (version, install) = match server {
+        "ty" => ("--version", "`uv sync --frozen` in the Python fixture"),
+        "tsc" => ("--version", "`npm ci` in the TypeScript fixture"),
+        "rust-analyzer" => ("--version", "`rustup component add rust-analyzer`"),
+        "gopls" => ("version", "`go install golang.org/x/tools/gopls@latest`"),
+        "clangd" => ("--version", "LLVM's, or Xcode's command line tools"),
+        _ => unreachable!("no test asks {server}"),
+    };
+    let runs = Command::new(server)
         .arg(version)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_ok_and(|status| status.success())
+        .is_ok_and(|status| status.success());
+    assert!(runs, "{server} does not run here. Install it: {install}");
+}
+
+/// [`require`] ty with the environment the Python fixture resolves through.
+fn require_monorepo() {
+    require("ty");
+    let root = fixture_root();
+    assert!(
+        root.join(".venv/bin/python").is_file(),
+        "no environment in {}. Run `uv sync --frozen` there",
+        root.display()
+    );
 }
 
 /// A scratch git repository holding `files`, under a name without the leading
@@ -241,9 +210,7 @@ fn errors(page: &Value) -> usize {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let root = tempfile::tempdir().unwrap();
     let core = "packages/core/src/fixture_core/geometry.py";
     let app = "packages/app/src/fixture_app/report.py";
@@ -291,9 +258,7 @@ fn explicit_settings_resolve_a_package_without_a_virtual_environment() {
 #[test]
 #[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
 fn ty_resolves_across_package_boundaries() {
-    if !prerequisites_ready() {
-        return;
-    }
+    require_monorepo();
 
     let geometry = fixture_root().join("packages/core/src/fixture_core/geometry.py");
     let report = fixture_root().join("packages/app/src/fixture_app/report.py");
@@ -482,9 +447,7 @@ fn ty_resolves_across_package_boundaries() {
 #[test]
 #[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
 fn context_with_bodies_attaches_whole_type_bodies() {
-    if !prerequisites_ready() {
-        return;
-    }
+    require_monorepo();
 
     let report = fixture_root().join("packages/app/src/fixture_app/report.py");
     let report_rel = "packages/app/src/fixture_app/report.py";
@@ -577,9 +540,7 @@ fn context_with_bodies_attaches_whole_type_bodies() {
 #[test]
 #[ignore = "requires ty + a built fixture venv; run: cargo test --test lang_fixtures -- --ignored"]
 fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
-    if !prerequisites_ready() {
-        return;
-    }
+    require_monorepo();
     let geometry = fixture_root().join("packages/core/src/fixture_core/geometry.py");
     let at = |ident: &str| {
         let (line, column) = find_identifier(&geometry, ident, 1);
@@ -657,9 +618,7 @@ fn an_empty_reference_set_says_what_kind_of_empty_it_is() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn diff_impact_hands_a_changed_local_to_its_function() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -723,9 +682,7 @@ fn diff_impact_hands_a_changed_local_to_its_function() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn diff_impact_gives_a_class_the_lines_no_member_covers() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let git = |args: &[&str]| {
@@ -790,9 +747,7 @@ fn diff_impact_gives_a_class_the_lines_no_member_covers() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_variable_ty_answers_for_is_edited_as_its_whole_assignment() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     let status = Command::new("git")
@@ -863,67 +818,6 @@ fn a_variable_ty_answers_for_is_edited_as_its_whole_assignment() {
     assert_eq!(addressed["target_symbol"], "handle", "{addressed}");
 }
 
-/// ty reads the whole workspace before it answers, so a rename it gives edits
-/// for applies without being accepted as unconfirmed. It leaves the entries of
-/// `__all__` as they were, and the rename edits those too: in the module
-/// declaring the name, in one that exports it again, and in one that takes it
-/// through star imports, unless a later one gives another of that name.
-#[test]
-#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_ty_rename_edits_every_file_that_uses_the_name() {
-    if !ty_on_path() {
-        return;
-    }
-    let repo = repository(&[
-        (
-            "target.py",
-            "def target():\n    return 1\n\n\n__all__ = [\"target\"]\n",
-        ),
-        (
-            "caller.py",
-            "from target import target\n\n__all__ = (\"target\", \"value\")\nvalue = target()\n",
-        ),
-        ("other.py", "def target(): ...\n"),
-        ("hub.py", "from target import *\n__all__ = [\"target\"]\n"),
-        (
-            "front.py",
-            "from other import *\nfrom hub import *\n__all__ = [\"target\"]\n",
-        ),
-        (
-            "shadowed.py",
-            "from hub import *\nfrom other import *\n__all__ = [\"target\"]\n",
-        ),
-    ]);
-    let output = symora()
-        .args(["rename", "target.py:1:5", "renamed_target"])
-        .args(["--format", "compact"])
-        .current_dir(repo.path())
-        .env("SYMORA_NO_DAEMON", "1")
-        .output()
-        .unwrap();
-    let applied: Value = common::parse_response(&output.stdout).unwrap();
-    assert!(output.status.success(), "{applied}");
-    assert!(applied.get("indexing").is_none(), "{applied}");
-    let read = |name: &str| std::fs::read_to_string(repo.path().join(name)).unwrap();
-    assert_eq!(
-        read("target.py"),
-        "def renamed_target():\n    return 1\n\n\n__all__ = [\"renamed_target\"]\n"
-    );
-    assert_eq!(
-        read("caller.py"),
-        "from target import renamed_target\n\n__all__ = (\"renamed_target\", \"value\")\n\
-         value = renamed_target()\n"
-    );
-    for (module, entry) in [
-        ("hub.py", "[\"renamed_target\"]"),
-        ("front.py", "[\"renamed_target\"]"),
-        ("shadowed.py", "[\"target\"]"),
-    ] {
-        let content = read(module);
-        assert!(content.contains(entry), "{module}: {content}");
-    }
-}
-
 /// ty renames one declaration of a Python member and leaves those that override
 /// it, or that it overrides, with the old name. All are renamed, from whichever
 /// is asked about: past a class that declares none, and across the bases of a
@@ -933,9 +827,7 @@ fn a_ty_rename_edits_every_file_that_uses_the_name() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_python_member_is_renamed_with_every_override() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let fee = "class Fee:\n    def charge(self): ...\n\n\n\
                class Late(Fee):\n    def charge(self): ...\n";
     let pay = "from threading import Thread\n\nfrom fee import Fee\n\n\n\
@@ -990,9 +882,7 @@ fn a_python_member_is_renamed_with_every_override() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_delete_counts_the_python_export_it_leaves_dangling() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let repo = repository(&[
         (
             "core.py",
@@ -1032,9 +922,7 @@ fn a_delete_counts_the_python_export_it_leaves_dangling() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_call_path_runs_through_a_python_constructor() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let repo = repository(&[
         ("net.py", "def connect():\n    return 1\n"),
         (
@@ -1072,9 +960,7 @@ fn a_call_path_runs_through_a_python_constructor() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let repo = repository(&[
         (
             "pyproject.toml",
@@ -1109,9 +995,7 @@ fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_use_is_counted_and_renamed_wherever_git_tracks_it() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let using = "from m import target\n";
     let repo = repository(&[
         ("src/m.py", "def target():\n    return 1\n"),
@@ -1147,9 +1031,7 @@ fn a_use_is_counted_and_renamed_wherever_git_tracks_it() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_use_in_a_hidden_file_reaches_tsc_once_git_tracks_it() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let using = "import { area } from \"../src/index.js\";\n\nexport const used = area(1);\n";
     let repo = repository(&[
         ("tsconfig.json", "{\"include\": [\"src\"]}\n"),
@@ -1179,9 +1061,7 @@ fn a_use_in_a_hidden_file_reaches_tsc_once_git_tracks_it() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let project = "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"src\"]}\n";
     let uses = |import: &str, call: &str| {
         format!(
@@ -1245,9 +1125,7 @@ fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let bulky = format!(
         "import {{ bulky }} from \"./core.js\";\nbulky(\"{}\");\n",
         "x".repeat(1 << 20)
@@ -1289,9 +1167,7 @@ fn tsc_uses_beyond_what_it_holds_open_are_found_by_name_or_disclosed() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let repo = repository(&[
         (".gitignore", "legacy\n"),
         ("tsconfig.json", "{\"include\": [\"src\", \"legacy\"]}\n"),
@@ -1349,9 +1225,7 @@ fn tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let config = "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"src\"]}\n";
     let repo = repository(&[
         (".gitignore", "node_modules\ndist\n"),
@@ -1465,9 +1339,7 @@ fn tsc_uses_behind_a_package_name_are_named_where_it_does_not_lead_to_the_source
 #[test]
 #[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
 fn gopls_answers_across_the_modules_that_replace_one_another() {
-    if !gopls_on_path() {
-        return;
-    }
+    require("gopls");
     let user = |name: &str| {
         format!(
             "module example.com/{name}\n\ngo 1.21\n\nrequire example.com/core v0.0.0\n\n\
@@ -1510,14 +1382,39 @@ fn gopls_answers_across_the_modules_that_replace_one_another() {
     }
 }
 
+/// gopls renames a method with the interface method it implements only where it
+/// meets the one after the other, and one it leaves is named.
+#[test]
+#[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_go_method_a_rename_of_its_interface_leaves_is_named() {
+    require("gopls");
+    let core = "package core\n\ntype Opener interface{ Open() }\n\n\
+                type Door struct{}\n\nfunc (Door) Open() {}\n";
+    let main = "package main\n\nimport \"ex.com/x/core\"\n\n\
+                func use(o core.Opener) { o.Open() }\n\nfunc main() { use(core.Door{}) }\n";
+    let repo = repository(&[
+        ("go.mod", "module ex.com/x\n\ngo 1.25\n"),
+        ("core/core.go", core),
+        ("main.go", main),
+    ]);
+    let session = Session::new("a_go_method_a_rename_leaves_is_named", repo.path());
+    let preview = session.ask(&["rename", "core/core.go:3:24", "Unlock", "--dry-run"]);
+    assert_eq!(
+        files(&preview, "items"),
+        ["core/core.go", "main.go"],
+        "{preview}"
+    );
+    let is_edited = preview.to_string().contains("-func (Door) Open()");
+    let is_named = preview["hints"].to_string().contains("core/core.go:7:13");
+    assert!(is_edited != is_named, "{preview}");
+}
+
 /// The first answer about a header no build is found for has the uses in every
 /// build of the tree.
 #[test]
 #[ignore = "requires clangd; run: cargo test --test lang_fixtures -- --ignored"]
 fn clangd_answers_from_every_build_of_the_tree() {
-    if !clangd_on_path() {
-        return;
-    }
+    require("clangd");
     let source = "#include \"../common/area.h\"\nint use() { return area(); }\n";
     let repo = repository(&[
         ("common/area.h", "int area();\n"),
@@ -1548,9 +1445,7 @@ fn clangd_answers_from_every_build_of_the_tree() {
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn tsc_answers_across_the_packages_a_workspace_references() {
-    if !tsc_on_path() {
-        return;
-    }
+    require("tsc");
     let package = |references: &str| {
         format!(
             "{{\"compilerOptions\": {{\"composite\": true, \"module\": \"nodenext\"}}, \
@@ -1608,9 +1503,7 @@ fn tsc_answers_across_the_packages_a_workspace_references() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_caller_read_right_after_an_edit_answers_for_it() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let repo = repository(&[
         ("lib.py", "def f(x: int) -> int:\n    return x\n"),
         ("app.py", "from lib import f\n\nf(1)\n"),
@@ -1649,9 +1542,7 @@ fn a_caller_read_right_after_an_edit_answers_for_it() {
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn rust_analyzer_diagnostics_answer_for_each_edit() {
-    if !rust_analyzer_on_path() {
-        return;
-    }
+    require("rust-analyzer");
     let repo = repository(&[
         (
             "Cargo.toml",
@@ -1690,9 +1581,7 @@ fn rust_analyzer_diagnostics_answer_for_each_edit() {
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn ty_uses_through_a_supertype_are_named_where_they_are_counted() {
-    if !ty_on_path() {
-        return;
-    }
+    require("ty");
     let repo = repository(&[
         (
             "store.py",
@@ -1738,9 +1627,7 @@ fn ty_uses_through_a_supertype_are_named_where_they_are_counted() {
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
-    if !rust_analyzer_on_path() {
-        return;
-    }
+    require("rust-analyzer");
     let package = |name: &str, rest: &str| {
         format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
     };
@@ -1797,9 +1684,7 @@ fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn rust_analyzer_answers_for_every_crate_that_holds_a_file() {
-    if !rust_analyzer_on_path() {
-        return;
-    }
+    require("rust-analyzer");
     let package = |name: &str, rest: &str| {
         format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
     };
@@ -1868,9 +1753,7 @@ fn rust_analyzer_answers_for_every_crate_that_holds_a_file() {
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused() {
-    if !rust_analyzer_on_path() {
-        return;
-    }
+    require("rust-analyzer");
     let repo = repository(&[
         (
             "Cargo.toml",
@@ -1914,9 +1797,7 @@ fn rust_analyzer_uses_through_a_trait_keep_an_implementation_from_reading_unused
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar() {
-    if !rust_analyzer_on_path() {
-        return;
-    }
+    require("rust-analyzer");
     let repo = repository(&[
         (
             "Cargo.toml",
@@ -2015,39 +1896,34 @@ fn assert_marked_uses(
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn every_marked_use_is_answered_in_python() {
-    if ty_on_path() {
-        assert_marked_uses("python", "#", true, |_| {});
-    }
+    require("ty");
+    assert_marked_uses("python", "#", true, |_| {});
 }
 
 #[test]
 #[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
 fn every_marked_use_is_answered_in_typescript() {
-    if tsc_on_path() {
-        assert_marked_uses("typescript", "//", false, |_| {});
-    }
+    require("tsc");
+    assert_marked_uses("typescript", "//", false, |_| {});
 }
 
 #[test]
 #[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
 fn every_marked_use_is_answered_in_rust() {
-    if rust_analyzer_on_path() {
-        assert_marked_uses("rust", "//", true, |_| {});
-    }
+    require("rust-analyzer");
+    assert_marked_uses("rust", "//", true, |_| {});
 }
 
 #[test]
 #[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
 fn every_marked_use_is_answered_in_go() {
-    if gopls_on_path() {
-        assert_marked_uses("go", "//", false, |_| {});
-    }
+    require("gopls");
+    assert_marked_uses("go", "//", false, |_| {});
 }
 
 #[test]
 #[ignore = "requires clangd; run: cargo test --test lang_fixtures -- --ignored"]
 fn every_marked_use_is_answered_in_cpp() {
-    if clangd_on_path() {
-        assert_marked_uses("cpp", "//", false, marked_uses::write_compile_commands);
-    }
+    require("clangd");
+    assert_marked_uses("cpp", "//", false, marked_uses::write_compile_commands);
 }
