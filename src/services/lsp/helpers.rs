@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::LspError;
-use crate::infra::ast::name_given_to;
+use crate::infra::ast::{is_brought_in_at, name_given_to};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding, error_codes};
 use crate::infra::lsp::{
@@ -343,12 +343,21 @@ pub(super) fn parse_location_response(
 /// [`parse_location_response`] of an answer that names definitions, each where
 /// its name is written. ty (1.5.0) gives all of `self.price` for an attribute
 /// that is only assigned so, and tsc (7.1.2) the function itself for a member
-/// that is assigned one.
+/// that is assigned one. clangd (21.0.0) names the using-declaration that brings a
+/// name in before what the name is of, which alone is declared.
 pub(super) fn parse_definitions(
     answer: serde_json::Value,
     converter: &mut PositionConverter,
 ) -> Result<Vec<LspLocation>, LspError> {
     let mut named = parse_location_response(answer)?;
+    if named.len() > 1 {
+        let (brought_in, declared): (Vec<_>, Vec<_>) =
+            (named.into_iter()).partition(|at| is_brought_in(at, converter));
+        named = match declared.is_empty() {
+            true => brought_in,
+            false => declared,
+        };
+    }
     for at in &mut named {
         let file = uri_to_path(&at.uri);
         at.range.start = match Language::from_path(&file) {
@@ -360,6 +369,17 @@ pub(super) fn parse_definitions(
         };
     }
     Ok(named)
+}
+
+fn is_brought_in(at: &LspLocation, converter: &mut PositionConverter) -> bool {
+    let file = uri_to_path(&at.uri);
+    if Language::from_path(&file) != Language::Cpp {
+        return false;
+    }
+    let start = &at.range.start;
+    let column = converter.scalar_offset(&file, start.line, start.character) + 1;
+    std::fs::read_to_string(&file)
+        .is_ok_and(|content| is_brought_in_at(&content, start.line + 1, column))
 }
 
 /// Where the name stands of what begins at `at` in a TypeScript or JavaScript

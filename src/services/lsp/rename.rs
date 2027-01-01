@@ -10,7 +10,7 @@ use crate::models::lsp::{
 };
 use crate::models::symbol::{Language, Location};
 
-use super::beyond::{Declared, unread};
+use super::beyond::{Declared, add_locations, unread};
 use super::converters::*;
 use super::elsewhere::{Elsewhere, elsewhere};
 use super::helpers::*;
@@ -18,6 +18,8 @@ use super::patterns::uses_in_patterns;
 use super::position::encoded_offset_to_byte;
 use super::projects::{UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
+use super::specializations::uses_of_specializations;
+use super::using_declarations::uses_by_using;
 
 pub(super) async fn prepare_rename(
     service: &DefaultLspService,
@@ -169,9 +171,15 @@ pub(super) async fn rename(
                         let more = rename_elsewhere(&client, &other, &declared.at, &new_name);
                         renamed.add(more.await?);
                     }
-                    let keywords = uses_in_patterns(&client, &declared).await?;
-                    renamed.add(rename_as_written(&client, &keywords, &new_name).await?);
-                    (given.left_out).extend(unread(&client, &declared, &answered).await?);
+                    let mut beside = uses_in_patterns(&client, &declared).await?;
+                    let by_using = uses_by_using(&client, &declared, &answered).await?;
+                    add_locations(&mut beside, by_using.uses);
+                    let specialized = uses_of_specializations(&client, &declared).await?;
+                    add_locations(&mut beside, specialized);
+                    renamed.add(rename_as_written(&client, &beside, &new_name).await?);
+                    let known = [answered, beside].concat();
+                    let unasked = by_using.unasked;
+                    (given.left_out).extend(unread(&client, &declared, &known, unasked).await?);
                 }
                 Ok(indexing.finish(Some(renamed)).leaving_out(given.left_out))
             }
@@ -180,7 +188,7 @@ pub(super) async fn rename(
 }
 
 /// The server's own edit, without those of a file that is gone ([`is_gone`]).
-async fn request_rename(
+pub(super) async fn request_rename(
     client: &LspClient,
     file: &Path,
     position: Position,
@@ -203,7 +211,7 @@ async fn request_rename(
     Ok(edit)
 }
 
-fn changes_of(
+pub(super) fn changes_of(
     result: &serde_json::Value,
     encoding: PositionEncoding,
     snapshots: &HashMap<PathBuf, String>,

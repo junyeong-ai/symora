@@ -10,6 +10,7 @@ pub mod pattern;
 pub mod python_exports;
 pub mod qualified_names;
 pub mod supertypes;
+mod templates;
 pub mod test_regions;
 pub mod unread_names;
 
@@ -26,9 +27,10 @@ pub use names::can_hold_name;
 pub use python_exports::PythonModule;
 pub use qualified_names::{Holder, holder_of, qualified_names};
 pub use supertypes::{
-    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, python_protocols, super_uses,
-    supertypes_of_member, supertypes_of_type,
+    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, is_brought_in_at, python_protocols,
+    subtype_at, super_uses, supertypes_of_member, supertypes_of_type,
 };
+pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};
 pub use unread_names::{may_leave_names_unread, unread_names};
 

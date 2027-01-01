@@ -16,6 +16,7 @@ use super::helpers::*;
 use super::position::PositionConverter;
 use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
+use super::using_declarations::derived_by_using;
 
 pub(super) async fn find_references(
     service: &DefaultLspService,
@@ -289,6 +290,8 @@ pub(super) async fn find_implementations(
                         .await?;
                     add_locations(&mut locs, parse_location_response(answer)?);
                 }
+                let derived = derived_by_using(&client, &file, &content, (line, column)).await?;
+                add_locations(&mut locs, derived);
                 // Post-flight null-gap: an empty implementation result from a
                 // server that doesn't advertise the provider is unsupported, not
                 // "no implementations".

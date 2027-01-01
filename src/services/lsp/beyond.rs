@@ -1,8 +1,10 @@
 //! What a server's own answer about a symbol's uses leaves out.
 //!
 //! The uses it can be brought to name are added: those in another crate or
-//! build ([`elsewhere`]), by a name an import gives ([`uses_by_alias`]) and in
-//! a Python class pattern ([`uses_in_patterns`]). Where it reads no use, the
+//! build ([`elsewhere`]), by a name an import gives ([`uses_by_alias`]) or a C++
+//! using-declaration brings in ([`uses_by_using`]), through the specializations of a
+//! C++ template ([`uses_of_specializations`]), and in a Python class pattern
+//! ([`uses_in_patterns`]). Where it reads no use, the
 //! files that spell the name are told ([`LeftOutCause::Unread`]).
 
 use std::collections::{BTreeSet, HashSet};
@@ -23,7 +25,9 @@ use super::elsewhere::elsewhere;
 use super::patterns::uses_in_patterns;
 use super::position::PositionConverter;
 use super::projects::{definitions, files_matching};
+use super::specializations::{is_primary_template, uses_of_specializations};
 use super::unreachable::spelling_in_unreachable_code;
+use super::using_declarations::uses_by_using;
 
 /// A symbol as it is declared.
 pub(super) struct Declared {
@@ -94,8 +98,13 @@ pub(super) async fn beyond(
     let by_alias = uses_by_alias(client, declared, &known).await?;
     add_locations(&mut known, by_alias);
     add_locations(&mut known, uses_in_patterns(client, declared).await?);
+    if is_primary_template(declared).await {
+        add_locations(&mut known, uses_of_specializations(client, declared).await?);
+    }
+    let by_using = uses_by_using(client, declared, &known).await?;
+    add_locations(&mut known, by_using.uses);
     Ok(Beyond {
-        left_out: unread(client, declared, &known).await?,
+        left_out: unread(client, declared, &known, by_using.unasked).await?,
         uses: known.split_off(answered.len()),
     })
 }
@@ -113,24 +122,26 @@ pub(super) fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocat
 }
 
 /// The files that spell the name where the server reads no use, beside the
-/// `known` ones.
+/// `known` ones, with the `unasked` among them.
 pub(super) async fn unread(
     client: &LspClient,
     declared: &Declared,
     known: &[LspLocation],
+    unasked: Vec<PathBuf>,
 ) -> Result<Option<LeftOut>, LspError> {
-    let files = match declared.language() {
+    let mut files = match declared.language() {
         Language::Python => spelling_in_unreachable_code(client, declared, known).await?,
         Language::Rust => {
             let mut files = spelling_unbuilt(client, declared, known).await?;
             files.extend(spelling_in_no_crate(client, declared, known).await?);
-            files.sort();
-            files.dedup();
             files
         }
         Language::Go | Language::Cpp => spelling_unbuilt(client, declared, known).await?,
         _ => Vec::new(),
     };
+    files.extend(unasked);
+    files.sort();
+    files.dedup();
     Ok((!files.is_empty()).then_some(LeftOut {
         files,
         cause: LeftOutCause::Unread,
@@ -194,7 +205,6 @@ async fn spelling_unbuilt(
             files.push(file);
         }
     }
-    files.sort();
     Ok(files)
 }
 
