@@ -1,5 +1,6 @@
 from __future__ import annotations
 import enum
+import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Iterator, NamedTuple, Protocol, TypedDict, overload
@@ -38,7 +39,7 @@ class Item:  # !Item
 
 
 class Sale(Item):  # =Item
-    rate = 1
+    rate = 1  # -rate
 
 
 class Color(enum.Enum):  # !Color
@@ -87,6 +88,26 @@ def pick(a: int) -> int: ...  # !pick
 def pick(a: str) -> str: ...  # !pick
 def pick(a):  # !pick
     return a
+
+
+class Meter:
+    def __init__(self):
+        self.level = 0  # !level
+
+    def rise(self) -> int:
+        self.level += 1  # =level
+        return self.level  # =level
+
+
+if sys.platform == "win32":
+
+    def slot() -> int:  # !slot
+        return 1
+
+else:
+
+    def slot() -> int:  # !slot
+        return 2
 
 
 counter = 0  # !counter

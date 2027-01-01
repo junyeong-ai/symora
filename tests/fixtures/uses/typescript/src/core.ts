@@ -49,6 +49,6 @@ export const api = { start() { return 1; }, // !api !start
 export function deco(c: any, k?: any): any { return k ? undefined : c; } // !deco
 function hidden() { return 1; } // !hidden
 export { hidden as shown }; // =hidden
-export default function main() { // !main
+export default function main() { // !main -default
   return hidden(); // =hidden
 }

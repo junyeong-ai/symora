@@ -1,4 +1,4 @@
-import main, { total, Item, LIMIT as MAX, Color, Base, pick, counter, Geo, api, shown } from "./core.ts"; // =main =total =Item =LIMIT =Color =Base =pick =counter =Geo =api @hidden
+import main, { total, Item, LIMIT as MAX, Color, Base, pick, counter, Geo, api, shown } from "./core.ts"; // =main =total =Item =LIMIT =Color =Base =pick =counter =Geo =api @hidden >pick
 import * as core from "./core.ts";
 import type { Saver, Money, Kind } from "./core.ts"; // =Saver =Money =Kind
 import boot, { total as viaIndex, grandTotal, engine, boot as again } from "./index.ts"; // =total @main
@@ -15,7 +15,7 @@ aliased([1]); // @total
 main(); // =main
 boot(); // @main
 again(); // @main
-core.default(); // @main
+core.default(); // @main -default
 shown(); // @hidden
 core.shown(); // @hidden
 const table = { total, other: total }; // =total

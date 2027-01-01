@@ -12,9 +12,9 @@ pub fn all(s: &dyn Saver, g: &impl Saver) -> i32 { // =Saver >total
     let m: Money = MAX; // =Money @LIMIT
     println!("{}", spread(&[1])); // @total
     println!("{}", engine::total(&[1])); // =total
-    println!("{price} {p} {m} {NAME}"); // =NAME
+    println!("{price} {p} {m} {NAME}"); // =NAME -price
     let v = vec![crate::total(&[1]), grand_total(&[1])]; // =total
-    let _ = v.iter().map(|_| crate::prelude::total(&[1])).sum::<i32>(); // =total
+    let _ = v.iter().map(|_| crate::prelude::total(&[1])).sum::<i32>(); // =total -sum
     let c = Color::Red; // =Color =Red
     match c {
         Red => 1, // =Red

@@ -9,17 +9,21 @@
 //! - `+name` is renamed with it and no reference to it: a use of what it
 //!   overrides or is overridden by, or its entry in `__all__`.
 //! - `^name` declares it, and its server refuses to rename it: the answer is an
-//!   `unsupported` error.
+//!   error that says so.
 //! - `~name` is a use the server does not read: no answer counts it, and a hint
 //!   names its file.
 //! - `?name` is a use nothing tells of, which a text search alone finds.
-//! - `>name` declares a function that calls it, by whatever name, and `<name`
+//! - `-name` spells it and is no use of it.
+//! - `>name` declares a function that calls it, by whatever name, or begins a
+//!   module that does outside any, and `<name`
 //!   what implements or overrides it. Callers and implementations are asked for
 //!   where a name has such a line.
 //!
-//! `Type.member` tells apart declarations that share a name. A form found
-//! missing from an answer is added here with its mark, so that it is held for
-//! each language that has it and after every change to the files.
+//! `Type.member` tells apart declarations that share a name. Each line that
+//! spells a marked name marks it, and a name is asked about at its uses as well
+//! as where it is declared, so that neither rests on what its author thought of.
+//! A form found missing from an answer is added here with its mark, so that it is
+//! held for each language that has it and after every change to the files.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -108,7 +112,7 @@ impl Sample {
                 let kind = word
                     .chars()
                     .next()
-                    .filter(|kind| "!^=@+~?><".contains(*kind))?;
+                    .filter(|kind| "!^=@+~?-><".contains(*kind))?;
                 Some((kind, &word[1..])).filter(|(_, name)| !name.is_empty())
             })
             .collect()
@@ -125,9 +129,7 @@ impl Sample {
                         '!' | '^' => {
                             entry.is_refused |= kind == '^';
                             if entry.at.is_empty() {
-                                let word = name.rsplit('.').next().unwrap();
-                                let column = super::word_column(line, word);
-                                entry.at = format!("{file}:{}:{column}", at.1);
+                                entry.at = self.place(&at, name);
                             }
                             entry.declared.insert(at);
                         }
@@ -145,7 +147,31 @@ impl Sample {
         for (name, entry) in &marked {
             assert!(!entry.at.is_empty(), "nothing declares `{name}`");
         }
+        let words: BTreeSet<&str> = marked.keys().map(|name| word_of(name)).collect();
+        for (file, content) in &self.files {
+            for (index, line) in content.lines().enumerate() {
+                let marks = self.marks(line);
+                let code = match marks.is_empty() {
+                    true => line,
+                    false => line.rsplit_once(self.comment).unwrap().0,
+                };
+                for word in code.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                    let is_marked = marks.iter().any(|(_, name)| word_of(name) == word);
+                    assert!(
+                        is_marked || !words.contains(word),
+                        "{file}:{} spells `{word}` and does not mark it",
+                        index + 1
+                    );
+                }
+            }
+        }
         marked
+    }
+
+    /// Where a line of `marked` spells `name`, as `file:line:column`.
+    fn place(&self, (file, line): &(String, u32), name: &str) -> String {
+        let text = self.files[file].lines().nth(*line as usize - 1).unwrap();
+        format!("{file}:{line}:{}", super::word_column(text, word_of(name)))
     }
 
     /// How the lines an answer gives differ from the marked ones.
@@ -192,6 +218,7 @@ pub fn assert_every_use_is_answered(session: &Session, sample: &Sample, prepare:
     first.write(root, None);
     prepare(root);
     let mut wrong = compare(session, "at first", &first, |_| true);
+    wrong.extend(compare_at_uses(session, &first));
 
     let added = whole.marked();
     let late = |name: &str| {
@@ -214,6 +241,41 @@ pub fn assert_every_use_is_answered(session: &Session, sample: &Sample, prepare:
         before = now;
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+}
+
+/// The part of `Type.member` a line spells.
+fn word_of(name: &str) -> &str {
+    name.rsplit('.').next().unwrap()
+}
+
+/// How the references asked for at each use differ from the marked ones. What a
+/// use is of may be declared beside it too, as an object's own member is, and
+/// then the answer is that one's. It is of the name there all the same.
+fn compare_at_uses(session: &Session, sample: &Sample) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, marked) in sample.marked() {
+        let uses = marked.named.union(&marked.by_alias).cloned().collect();
+        for used in &marked.named {
+            let at = sample.place(used, &name);
+            let refs = session.ask(&["refs", &at, "--limit", "99"]);
+            let target = &refs["target"];
+            let (file, line) = (target["file"].as_str(), target["line"].as_u64());
+            let declared = file
+                .zip(line)
+                .map(|(file, line)| (file.into(), line as u32));
+            if declared.is_some_and(|declared| marked.declared.contains(&declared)) {
+                let mut answered = lines_of(&refs);
+                answered.retain(|line| !marked.declared.contains(line));
+                let differences = sample.differences(&answered, &uses).into_iter();
+                wrong.extend(differences.map(|how| format!("refs at {at} of `{name}` {how}")));
+            } else if target["anchor_status"] != "not_a_symbol"
+                && !target["name"].as_str().unwrap().ends_with(word_of(&name))
+            {
+                wrong.push(format!("refs at {at} of `{name}` are of {target}"));
+            }
+        }
+    }
+    wrong
 }
 
 fn compare(
@@ -249,11 +311,16 @@ fn compare(
             }
         }
 
-        let word = name.rsplit('.').next().unwrap();
-        let other = format!("{word}Renamed");
+        let other = format!("{}Renamed", word_of(name));
         let preview = session.ask(&["rename", &marked.at, &other, "--dry-run"]);
         let rename = match marked.is_refused {
-            true if preview["error"]["code"] == "unsupported" => Vec::new(),
+            true if matches!(
+                preview["error"]["code"].as_str(),
+                Some("unsupported" | "invalid_argument")
+            ) =>
+            {
+                Vec::new()
+            }
             true => vec![format!("is not refused: {preview}")],
             false => {
                 let edited = [&marked.declared, &marked.named, &marked.renamed_with];

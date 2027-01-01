@@ -4,7 +4,7 @@ namespace eng = shop;
 using Thing = shop::Item; // =Item
 static int hidden() { return 1; } // !hidden
 int use(const shop::Saver& s) { return s.save(); } // =Saver =save =Disk.save
-int main() {
+int main() { // >TWICE
   total(1); // =total
   shop::total(1, 2); // =total
   eng::total(1); // =total
@@ -35,7 +35,7 @@ int main() {
   b.held = b.get(); // =held =get
   shop::Money mo = m; // =Money
   shop::over(1); // =over
-  shop::over("a");
+  shop::over("a"); // -over
   shop::counter++; // =counter
   hidden(); // =hidden
 #ifdef NEVER
