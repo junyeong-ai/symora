@@ -90,7 +90,7 @@ pub async fn family_of(
             let (line, column) = (class.location.line, class.location.column);
             let subclasses = lsp.find_implementations(&at.file, line, column).await?;
             for subclass in subclasses.data {
-                if !source.holds(&subclass.file) || subclass.covers(&at.file, line, column) {
+                if !source.holds(&subclass.file) {
                     continue;
                 }
                 let inheriting = heirs.entry(subclass.file.clone()).or_default();

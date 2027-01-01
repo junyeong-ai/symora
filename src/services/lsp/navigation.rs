@@ -306,10 +306,15 @@ pub(super) async fn find_implementations(
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
-                let found: Vec<Location> = locs
-                    .iter()
-                    .map(|l| convert_location(l, &mut conv))
-                    .collect();
+                // ty and tsc list a declaration among its own implementations,
+                // and rust-analyzer one it derives as often as it is derived.
+                let mut found: Vec<Location> = Vec::with_capacity(locs.len());
+                for at in locs.iter().map(|l| convert_location(l, &mut conv)) {
+                    let is_itself = at.covers(&file, line, column);
+                    if !is_itself && !found.iter().any(|known| at.is_at(known)) {
+                        found.push(at);
+                    }
+                }
                 Ok(indexing.finish(found).leaving_out(given.left_out))
             }
         })
