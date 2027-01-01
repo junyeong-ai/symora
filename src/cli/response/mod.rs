@@ -234,25 +234,25 @@ pub enum BodyOmission {
     ResponseSize,
 }
 
-/// How to read source [`fit_source_bodies`] left out.
-const OMITTED_SOURCE_HINT: &str = "Source marked body_omitted: response_size had no room in output.max_response_chars: read it in its file, or a type's members one by one with symora symbols --symbol=\"<symbol>/*\" --body -- <file>";
+/// How to read a source body [`fit_sources`] left out.
+const OMITTED_BODY_HINT: &str = "Source marked body_omitted: response_size had no room in output.max_response_chars: read it in its file, or a type's members one by one with symora symbols --symbol=\"<symbol>/*\" --body -- <file>";
 
-/// Omit the fewest source bodies, largest first, that bring the response
-/// within `max_chars`, each leaving `body_omitted: response_size`, and one hint
-/// for all of them how to read one; where none do, omit them all and leave the
-/// rest to list fitting.
+/// Omit the fewest of [`Cutting::sources`], largest first, that bring the
+/// response within `max_chars`, each leaving `<field>_omitted: response_size`,
+/// and one hint for all of them how to read one; where none do, omit them all
+/// and leave the rest to list fitting.
 ///
-/// Omitting a body shrinks the response for as long as the body costs no less
-/// than the marker it leaves, so in that order the size falls with each one,
-/// and the fewest that fit are found by bisection: measuring after every
-/// omission would cost the whole response once per body.
-pub fn fit_source_bodies(
+/// Omitting a source shrinks the response for as long as it costs no less than
+/// the marker it leaves, so in that order the size falls with each one, and the
+/// fewest that fit are found by bisection: measuring after every omission would
+/// cost the whole response once per source.
+pub fn fit_sources(
     value: &mut serde_json::Value,
-    paths: &[String],
     max_chars: usize,
+    cutting: &Cutting,
     measure: &dyn Fn(&serde_json::Value) -> usize,
 ) {
-    if paths.is_empty() || measure(value) <= max_chars {
+    if cutting.sources.is_empty() || measure(value) <= max_chars {
         return;
     }
     let chars = |value: serde_json::Value| {
@@ -261,26 +261,28 @@ pub fn fit_source_bodies(
             .chars()
             .count() as isize
     };
-    let marker = chars(serde_json::json!({ "body_omitted": BodyOmission::ResponseSize }));
-    let mut bodies: Vec<(&str, isize)> = paths
+    let omitted = |field: &str| format!("{field}_omitted");
+    let mut sources: Vec<(&str, &str, isize)> = cutting
+        .sources
         .iter()
         .filter_map(|path| {
-            let parent = path.strip_suffix("/body")?;
-            let body = value.pointer(path)?.as_str()?;
-            Some((parent, chars(serde_json::json!({ "body": body })) - marker))
+            let (item, field) = path.rsplit_once('/')?;
+            let source = chars(serde_json::json!({ field: value.pointer(path)?.as_str()? }));
+            let marker = chars(serde_json::json!({ omitted(field): BodyOmission::ResponseSize }));
+            Some((item, field, source - marker))
         })
         .collect();
-    bodies.sort_by_key(|(_, saved)| std::cmp::Reverse(*saved));
+    sources.sort_by_key(|(_, _, saved)| std::cmp::Reverse(*saved));
     let omitting = |count: usize| {
         let mut fitted = value.clone();
-        for (parent, _) in &bodies[..count] {
+        for (item, field, _) in &sources[..count] {
             if let Some(item) = fitted
-                .pointer_mut(parent)
+                .pointer_mut(item)
                 .and_then(serde_json::Value::as_object_mut)
             {
-                item.shift_remove("body");
+                item.shift_remove(*field);
                 item.insert(
-                    "body_omitted".to_string(),
+                    omitted(field),
                     serde_json::to_value(BodyOmission::ResponseSize)
                         .expect("body omission serializes"),
                 );
@@ -293,12 +295,14 @@ pub fn fit_source_bodies(
                 .or_insert_with(|| serde_json::Value::Array(Vec::new()))
                 .as_array_mut()
         }) {
-            hints.push(OMITTED_SOURCE_HINT.into());
+            hints.push(cutting.reread.into());
         }
         fitted
     };
-    let shrinking = bodies.iter().take_while(|(_, saved)| *saved >= 0).count();
-    let (mut low, mut high, mut fewest) = (1, shrinking, bodies.len());
+    let shrinking = (sources.iter())
+        .take_while(|(_, _, saved)| *saved >= 0)
+        .count();
+    let (mut low, mut high, mut fewest) = (1, shrinking, sources.len());
     while low <= high {
         let middle = low + (high - low) / 2;
         if measure(&omitting(middle)) <= max_chars {
@@ -337,9 +341,15 @@ fn recount_bodies(value: &mut serde_json::Value) {
     }
 }
 
-/// What a command says of its response for [`fit_to_char_budget`] to cut it by.
+/// What a command says of its response for [`fit_sources`] and
+/// [`fit_to_char_budget`] to cut it by.
 #[derive(Debug, Clone, Copy)]
 pub struct Cutting<'a> {
+    /// JSON pointers to the source text it carries, each a field of an item,
+    /// left out before any list is cut.
+    pub sources: &'a [String],
+    /// How the reader reads source that was left out.
+    pub reread: &'a str,
     /// JSON pointers to the lists cut before any other: what an answer leaves
     /// out rather than what it answers, such as the files a `diff-impact` did
     /// not measure, whose `count` and hints say as much once their names go.
@@ -355,6 +365,8 @@ pub struct Cutting<'a> {
 impl Default for Cutting<'_> {
     fn default() -> Self {
         Self {
+            sources: &[],
+            reread: OMITTED_BODY_HINT,
             first: &[],
             narrowing: "narrow the query",
             relist: None,
@@ -773,17 +785,28 @@ mod tests {
         let mut value = serde_json::json!({
             "target": {"name": "work", "file": "a.rs", "line": 1, "signature": "fn work()", "body": "x".repeat(4000)},
             "data": {"body": "literal payload"},
+            "changes": [{"file": "b.rs", "preview": "z".repeat(1000)}],
             "callees": {"count": 1, "showing": 1, "items": [{"name": "other", "body": "y".repeat(2000)}], "bodies_included": 1}
         });
         let measure =
             |value: &serde_json::Value| serde_json::to_string(value).unwrap().chars().count();
-        fit_source_bodies(
-            &mut value,
-            &["/target/body".into(), "/callees/items/0/body".into()],
-            600,
-            &measure,
-        );
+        let paths = [
+            "/target/body".into(),
+            "/callees/items/0/body".into(),
+            "/changes/0/preview".into(),
+        ];
+        let cutting = Cutting {
+            sources: &paths,
+            reread: "read it in its file",
+            ..Cutting::default()
+        };
+        fit_sources(&mut value, 600, &cutting, &measure);
         assert!(measure(&value) <= 600);
+        assert_eq!(
+            value["changes"][0],
+            serde_json::json!({"file": "b.rs", "preview_omitted": "response_size"})
+        );
+        assert_eq!(value["hints"], serde_json::json!(["read it in its file"]));
         assert_eq!(value["target"]["name"], "work");
         assert_eq!(value["target"]["body_omitted"], "response_size");
         assert_eq!(value["data"]["body"], "literal payload");
@@ -793,12 +816,7 @@ mod tests {
             "target": {"body": "한".repeat(1000)},
             "callees": {"count": 1, "showing": 1, "items": [{"body": "a".repeat(2000)}]}
         });
-        fit_source_bodies(
-            &mut unicode,
-            &["/target/body".into(), "/callees/items/0/body".into()],
-            1600,
-            &measure,
-        );
+        fit_sources(&mut unicode, 1600, &cutting, &measure);
         assert!(unicode["target"].get("body").is_some());
         assert_eq!(
             unicode["callees"]["items"][0]["body_omitted"],
@@ -820,6 +838,10 @@ mod tests {
         let paths: Vec<String> = (0..items.len())
             .map(|index| format!("/symbols/items/{index}/body"))
             .collect();
+        let bodies = Cutting {
+            sources: &paths,
+            ..Cutting::default()
+        };
         let response = serde_json::json!({
             "symbols": {"count": 105, "showing": 105, "items": items, "bodies_included": 105}
         });
@@ -831,12 +853,12 @@ mod tests {
                 item.insert("body_omitted".into(), "response_size".into());
             }
             value["symbols"]["bodies_included"] = (105 - count).into();
-            value["hints"] = serde_json::json!([OMITTED_SOURCE_HINT]);
+            value["hints"] = serde_json::json!([OMITTED_BODY_HINT]);
             measure(&value)
         };
         let omitted = |budget: usize| {
             let mut value = response.clone();
-            fit_source_bodies(&mut value, &paths, budget, &measure);
+            fit_sources(&mut value, budget, &bodies, &measure);
             let omitted: Vec<usize> = (0..105)
                 .filter(|index| value["symbols"]["items"][*index].get("body").is_none())
                 .collect();

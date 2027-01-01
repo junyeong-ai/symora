@@ -6586,9 +6586,15 @@ fn unconfirmed_rename_previews_the_edit_set_without_applying_it() {
         let root = fixture.root.path();
 
         let preview = json_ok(root, &["rename", "main.go:3:17", "Renamed", "--dry-run"]);
-        assert_eq!(preview["affected_files"], 1, "{preview}");
+        assert_eq!(preview["count"], 1, "{preview}");
         assert_eq!(preview["indexing"], "unconfirmed", "{preview}");
         assert_eq!(preview["dry_run"], true, "{preview}");
+        assert_eq!(
+            preview["items"][0]["preview"],
+            "@@ -2,1 +2,1 @@\n-func abc() {}\n+func Renamed() {}\n\
+             @@ -3,1 +3,1 @@\n-func caller() { abc() }\n+func caller() { Renamed() }\n",
+            "{preview}"
+        );
         assert!(preview.get("config_errors").is_none(), "{preview}");
         assert!(
             preview["message"]
@@ -6626,7 +6632,7 @@ fn an_accepted_unconfirmed_rename_applies_and_keeps_its_marker() {
         &["rename", "main.go:3:17", "Renamed", "--accept-unconfirmed"],
     );
     assert_eq!(applied["dry_run"], false, "{applied}");
-    assert_eq!(applied["affected_files"], 1, "{applied}");
+    assert_eq!(applied["count"], 1, "{applied}");
     assert_eq!(applied["indexing"], "unconfirmed", "{applied}");
     assert_eq!(
         std::fs::read_to_string(fixture.source()).unwrap(),
@@ -6677,7 +6683,7 @@ fn unrelated_hover_text_cannot_suppress_a_rename() {
     let payload: serde_json::Value = common::parse_response(&output.stdout).unwrap();
     assert!(output.status.success(), "{payload}");
     assert!(payload.get("error").is_none(), "{payload}");
-    assert_eq!(payload["affected_files"], 1, "{payload}");
+    assert_eq!(payload["count"], 1, "{payload}");
     assert_eq!(payload["dry_run"], false, "{payload}");
     assert!(payload["old_name"].is_null(), "{payload}");
     assert_eq!(

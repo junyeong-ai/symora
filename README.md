@@ -231,7 +231,7 @@ flowchart LR
 <details>
 <summary><b>출력 크기</b></summary>
 
-응답은 `output.max_response_chars`(기본 20,000자)에 맞춥니다. 넘치면 소스 본문을 먼저 빼고(`body_omitted`), 그래도 넘치면 목록을 줄입니다(`truncated`). `count`는 그대로 두고, 줄인 목록을 다시 보는 명령을 `hints`에 적습니다.
+응답은 `output.max_response_chars`(기본 20,000자)에 맞춥니다. 넘치면 소스 본문(`body_omitted`)이나 이름 변경의 diff(`preview_omitted`)를 먼저 빼고, 그래도 넘치면 목록을 줄입니다(`truncated`). `count`는 그대로 두고, 줄인 목록을 다시 보는 명령을 `hints`에 적습니다.
 
 </details>
 

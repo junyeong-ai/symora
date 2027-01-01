@@ -231,7 +231,7 @@ A failure exits non-zero and prints this to stdout. `hint` is there only when yo
 <details>
 <summary><b>Output size</b></summary>
 
-Responses aim for `output.max_response_chars` (20,000 characters by default). Source bodies are dropped first (`body_omitted`), then lists are cut (`truncated`). `count` stays as it was, and `hints` gives the command that lists what was cut.
+Responses aim for `output.max_response_chars` (20,000 characters by default). Source bodies (`body_omitted`) or a rename's diffs (`preview_omitted`) are dropped first, then lists are cut (`truncated`). `count` stays as it was, and `hints` gives the command that lists what was cut.
 
 </details>
 

@@ -13,7 +13,7 @@ use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
 use crate::cli::overrides::{Family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
-use crate::cli::response::{CoverageGap, FileChangeOutput};
+use crate::cli::response::{Cutting, FileChangeOutput, Section};
 use crate::cli::utils::{SymbolResolution, find_named_at_position, line_addressed_symbol};
 use crate::cli::{OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
@@ -52,20 +52,17 @@ struct RenameOutput {
     dry_run: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     preview_id: Option<String>,
-    affected_files: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    indexing: Option<IndexingDegradation>,
-    /// A previewed edit set whose files' workspace member the Python server
-    /// resolves elsewhere (`member_shadowed`) or is not known to resolve here
-    /// (`member_unresolved`): it is short, and applying it is refused.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    coverage_gaps: Vec<CoverageGap>,
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    hints: Vec<String>,
-    changes: Vec<FileChangeOutput>,
+    /// The files edited. A preview whose files' workspace member the Python
+    /// server resolves elsewhere (`member_shadowed`) or is not known to resolve
+    /// here (`member_unresolved`) is short, and applying it is refused.
+    #[serde(flatten)]
+    files: Section<FileChangeOutput>,
 }
+
+/// How to see a preview the response had no room for.
+const OMITTED_PREVIEW_HINT: &str = "Previews marked preview_omitted: response_size had no room in output.max_response_chars: search the old name in those files, or raise the ceiling in .symora/config.toml";
 
 pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     if let Err(error) = args.preview.validate() {
@@ -140,12 +137,16 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                         app.lsp.note_files_edited(&changed_files).await;
                     }
 
-                    let changes: Vec<FileChangeOutput> = applied_changes
-                        .iter()
+                    let files: Vec<FileChangeOutput> = applied_changes
+                        .into_iter()
                         .map(|fc| FileChangeOutput {
                             file: ctx.relative_path(&fc.file),
                             edit_count: fc.edit_count,
+                            preview: fc.preview,
                         })
+                        .collect();
+                    let previews: Vec<String> = (0..files.len())
+                        .map(|index| format!("/items/{index}/preview"))
                         .collect();
 
                     let response = RenameOutput {
@@ -153,8 +154,6 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                         new_name: args.new_name,
                         dry_run: args.preview.dry_run,
                         preview_id: applied.preview_id,
-                        affected_files: changes.len(),
-                        changes,
                         message: match &member {
                             Some(_) => Some(
                                 "Preview only, and short: the edit set leaves out references \
@@ -166,16 +165,29 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
                             None => rename_message(args.preview.dry_run, answer.indexing)
                                 .map(str::to_string),
                         },
-                        indexing: answer.indexing,
-                        coverage_gaps: member.iter().map(Qualifier::coverage_gap).collect(),
-                        hints: member
-                            .into_iter()
-                            .map(|q| q.hint)
-                            .chain(left_out)
-                            .chain(kept)
-                            .collect(),
+                        files: Section::new(files)
+                            .with_indexing(answer.indexing)
+                            .with_coverage_gaps(
+                                member.iter().map(Qualifier::coverage_gap).collect(),
+                            )
+                            .with_hints(
+                                member
+                                    .into_iter()
+                                    .map(|q| q.hint)
+                                    .chain(left_out)
+                                    .chain(kept)
+                                    .collect(),
+                            ),
                     };
-                    ctx.print_success(response);
+                    ctx.print_cut(
+                        response,
+                        &Cutting {
+                            sources: &previews,
+                            reread: OMITTED_PREVIEW_HINT,
+                            narrowing: "see the rest with git diff once applied",
+                            ..Cutting::default()
+                        },
+                    );
                 }
                 Err(e) => ctx.print_error(e),
             }
