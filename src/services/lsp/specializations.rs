@@ -15,7 +15,7 @@ use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Position};
 use crate::models::lsp::{RenameResult, path_to_uri};
-use crate::models::symbol::Language;
+use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::spells_identifier;
 
 use super::beyond::{Declared, add_locations};
@@ -34,7 +34,7 @@ pub(super) async fn is_primary_template(declared: &Declared) -> bool {
 }
 
 /// The uses of every other declaration of the template that `declared` is one of,
-/// with those declarations.
+/// with those declarations; none where it is of no template.
 pub(super) async fn uses_of_specializations(
     client: &LspClient,
     declared: &Declared,
@@ -55,13 +55,18 @@ pub(super) async fn uses_of_specializations(
             declaring.push((file, content, declarations));
         }
     }
-    let templates = declaring.iter().flat_map(|(_, _, found)| found);
-    let templates = templates.filter(|found| !found.is_specialization);
-    let is_only_one = templates.count() < 2;
+    let is_template = declaring.iter().any(|(file, _, declarations)| {
+        (declarations.iter())
+            .map(|found| Location::point(file.clone(), found.at.0, found.at.1))
+            .any(|at| declared.is_at(&at))
+    });
+    if !is_template {
+        return Ok(uses);
+    }
     // clangd reads each file by itself, and some again since it keeps few.
     for asked in declaring.chunks(CONCURRENT_QUESTIONS) {
         let found = (asked.iter()).map(|(file, content, declarations)| {
-            uses_of_each(client, file, content, declarations, declared, is_only_one)
+            uses_of_each(client, file, content, declarations, declared)
         });
         for more in try_join_all(found).await? {
             add_locations(&mut uses, more);
@@ -77,7 +82,6 @@ async fn uses_of_each(
     content: &str,
     declarations: &[TemplateDeclaration],
     declared: &Declared,
-    is_only_one: bool,
 ) -> Result<Vec<LspLocation>, LspError> {
     let mut uses = Vec::new();
     if declarations.is_empty() {
@@ -90,7 +94,7 @@ async fn uses_of_each(
             continue;
         }
         let position = to_lsp_position(at.0, at.1, content, encoding);
-        if is_only_one || is_of_one_template(client, file, position, declared).await? {
+        if is_of_one_template(client, file, position, declared).await? {
             uses.extend(references(client, file, position, true).await?);
         }
     }
@@ -98,7 +102,8 @@ async fn uses_of_each(
 }
 
 /// Whether what is declared at a place is the template `declared` is, or a
-/// specialization of it: clangd renames either with the other.
+/// specialization of it: clangd renames either with the other. One of the same name
+/// may be of another template, as `std::hash<Key>` is beside one's own `hash`.
 async fn is_of_one_template(
     client: &LspClient,
     file: &Path,
@@ -115,5 +120,5 @@ async fn is_of_one_template(
     let renamed = RenameResult {
         changes: changes_of(&edit, encoding, &snapshots)?,
     };
-    Ok(renamed.edits(&declared.at))
+    Ok(declared.places().any(|at| renamed.edits(at)))
 }
