@@ -15,6 +15,7 @@ use crate::infra::lsp::protocol::{
     Registration, ServerCapabilities, error_codes,
 };
 use crate::models::lsp::uri_to_path;
+use crate::models::symbol::Language;
 
 pub(super) const DIAGNOSTIC_METHOD: &str = "textDocument/diagnostic";
 pub(super) const PROJECT_METHOD: &str = "experimental/openCargoToml";
@@ -34,6 +35,9 @@ pub enum DiagnosticPull {
     /// The server answers for the document without analyzing it: it lies
     /// outside every project the server analyzes.
     Unanalyzed,
+    /// The server refuses to answer for the document, and publishes why: gopls
+    /// for a file in no build, which it first publishes nothing of.
+    Refused,
 }
 
 /// The pull providers of one server: the one it declared at initialize and
@@ -258,6 +262,9 @@ impl LspClient {
                 Err(LspError::Timeout(_)) => return Ok(DiagnosticPull::Pending),
                 Err(error) if error.error_code() == error_codes::SERVER_CANCELLED => {
                     return Ok(DiagnosticPull::Pending);
+                }
+                Err(LspError::ServerError { .. }) if self.language == Language::Go => {
+                    return Ok(DiagnosticPull::Refused);
                 }
                 Err(error) => return Err(error),
             }

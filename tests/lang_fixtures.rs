@@ -905,6 +905,33 @@ fn a_python_file_is_diagnosed_for_its_own_platform_alone() {
     assert_eq!(errors(), [14]);
 }
 
+/// gopls publishes what does not compile first and what its analyses find a while
+/// later, and of a file in no build nothing at first. The first answer that is one holds all.
+#[test]
+#[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_go_file_is_diagnosed_whole_from_the_first() {
+    require("gopls");
+    let repo = repository(&[
+        ("go.mod", "module example.com/x\n\ngo 1.24\n"),
+        (
+            "main.go",
+            "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Printf(\"%d\", \"a\") }\n",
+        ),
+        ("tagged.go", "//go:build release\n\npackage main\n"),
+    ]);
+    let session = Session::new("a_go_file_is_diagnosed_whole", repo.path());
+    for (file, said) in [("main.go", "wrong type"), ("tagged.go", "build tags")] {
+        let page = session.settled(
+            &["diagnostics", file],
+            |page| page["status"] != "unconfirmed",
+            "gopls says what it finds",
+        );
+        assert_eq!(page["count"], 1, "{page}");
+        let message = page["items"][0]["message"].as_str().unwrap();
+        assert!(message.contains(said), "{message}");
+    }
+}
+
 /// A member given a name that a class above or below its own declares hides it
 /// or is hidden by it, and no check of the program says so.
 #[test]
@@ -973,13 +1000,15 @@ fn a_gopls_that_loaded_no_workspace_says_why_and_is_replaced() {
     let tools = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(gopls.trim(), tools.path().join("gopls")).unwrap();
     let session = Session::new("a_gopls_that_loaded_no_workspace", repo.path());
-    let mut without_go = session.daemon.command(repo.path());
-    without_go.args(["refs", "main.go:3:6", "--format", "compact"]);
-    let refused = without_go.env("PATH", tools.path()).output().unwrap();
-    let refused = common::parse_response(&refused.stdout).unwrap();
-    assert_eq!(refused["error"]["code"], "lsp_unavailable", "{refused}");
-    let message = refused["error"]["message"].as_str().unwrap();
-    assert!(message.contains("go command required"), "{message}");
+    for asked in [["refs", "main.go:3:6"], ["diagnostics", "main.go"]] {
+        let mut without_go = session.daemon.command(repo.path());
+        without_go.args(asked).args(["--format", "compact"]);
+        let refused = without_go.env("PATH", tools.path()).output().unwrap();
+        let refused = common::parse_response(&refused.stdout).unwrap();
+        assert_eq!(refused["error"]["code"], "lsp_unavailable", "{refused}");
+        let message = refused["error"]["message"].as_str().unwrap();
+        assert!(message.contains("go command required"), "{message}");
+    }
 
     let answered = session.ask(&["refs", "main.go:3:6"]);
     assert_eq!(answered["count"], 1, "{answered}");

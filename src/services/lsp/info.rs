@@ -209,18 +209,26 @@ pub(super) async fn read_fresh_diagnostics(
     const POLL_INTERVAL: Duration = Duration::from_millis(20);
 
     let deadline = Instant::now() + budget;
+    let mut refused = false;
     loop {
-        match client.pull_diagnostics(uri).await? {
+        // Asked again, gopls loads the file again and publishes the later.
+        let pulled = match refused {
+            true => DiagnosticPull::Refused,
+            false => client.pull_diagnostics(uri).await?,
+        };
+        refused = matches!(pulled, DiagnosticPull::Refused);
+        match pulled {
             DiagnosticPull::Answered(items) => return Ok(Some(items)),
             DiagnosticPull::Unanalyzed => return Ok(None),
             DiagnosticPull::Pending => {}
-            DiagnosticPull::NotServed => {
+            DiagnosticPull::NotServed | DiagnosticPull::Refused => {
                 if let Some(published) = client.published_diagnostics(uri).await {
                     let fresh = match published.doc_version {
                         Some(v) => v >= synced_version,
                         None => published.seq > seq_before,
                     };
-                    if fresh {
+                    let gives_no_reason = refused && published.items.is_empty();
+                    if fresh && !gives_no_reason {
                         return Ok(Some(published.items));
                     }
                 }
@@ -243,9 +251,9 @@ mod tests {
     use crate::infra::lsp::servers::ServerLaunch;
     use crate::models::symbol::Language;
 
-    async fn pull_server(root: &Path, mode: &str) -> Arc<LspClient> {
+    async fn pull_server(root: &Path, language: Language, mode: &str) -> Arc<LspClient> {
         let client = LspClient::new(
-            ServerId::symbols(Language::Python),
+            ServerId::symbols(language),
             root.to_path_buf(),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             false,
@@ -288,7 +296,7 @@ mod tests {
     #[tokio::test]
     async fn a_registered_pull_answers_for_the_current_content() {
         let root = tempfile::tempdir().unwrap();
-        let client = pull_server(root.path(), "registered").await;
+        let client = pull_server(root.path(), Language::Python, "registered").await;
         let file = root.path().join("a.py");
         let budget = Duration::from_secs(10);
         assert_eq!(
@@ -308,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_answered_past_the_window_counts() {
         let root = tempfile::tempdir().unwrap();
-        let client = pull_server(root.path(), "registered").await;
+        let client = pull_server(root.path(), Language::Python, "registered").await;
         let file = root.path().join("a.py");
         let short = Duration::from_millis(100);
         assert_eq!(
@@ -319,9 +327,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_refused_pull_is_answered_by_the_reason_published_for_it() {
+        let root = tempfile::tempdir().unwrap();
+        let client = pull_server(root.path(), Language::Go, "registered").await;
+        let file = root.path().join("a.go");
+        let budget = Duration::from_secs(10);
+        assert_eq!(
+            read(&client, &file, "ok\nexcluded\n", budget).await,
+            Some(vec![1])
+        );
+        client.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn a_pull_counts_only_while_the_workspace_is_reported_ready() {
         let root = tempfile::tempdir().unwrap();
-        let client = pull_server(root.path(), "workspace").await;
+        let client = pull_server(root.path(), Language::Python, "workspace").await;
         let file = root.path().join("a.rs");
         let short = Duration::from_millis(300);
         let budget = Duration::from_secs(10);
@@ -338,7 +359,7 @@ mod tests {
     #[tokio::test]
     async fn a_pull_answered_across_a_reload_or_cancelled_is_asked_again() {
         let root = tempfile::tempdir().unwrap();
-        let client = pull_server(root.path(), "workspace").await;
+        let client = pull_server(root.path(), Language::Python, "workspace").await;
         let file = root.path().join("a.rs");
         let budget = Duration::from_secs(10);
         for content in ["error\nready\nreload\n", "error\nready\ncancel\n"] {
@@ -350,7 +371,7 @@ mod tests {
     #[tokio::test]
     async fn an_empty_pull_counts_only_for_a_document_in_a_project() {
         let root = tempfile::tempdir().unwrap();
-        let client = pull_server(root.path(), "workspace").await;
+        let client = pull_server(root.path(), Language::Python, "workspace").await;
         let file = root.path().join("a.rs");
         let budget = Duration::from_secs(10);
         let started = std::time::Instant::now();

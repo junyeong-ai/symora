@@ -15,14 +15,20 @@ use crate::infra::lsp::protocol::{
 /// current content. ty and tsc analyze the content they hold when they are
 /// pulled, and rust-analyzer answers for it once its workspace status reports
 /// the workspace loaded, for a file in a project it names
-/// (`LspClient::pull_diagnostics`). sourcekit-lsp answers with an empty
-/// report until its build settings load. A server offered pulls may stop
-/// publishing, so every other server stays on publishes, which it sends
-/// once it has analyzed the document.
+/// (`LspClient::pull_diagnostics`). gopls answers once it has loaded, both with
+/// what does not compile and with what its analyses find, where it publishes the
+/// second a while after the first. sourcekit-lsp answers with an empty report
+/// until its build settings load. A server offered pulls may stop publishing, so
+/// every other server stays on publishes, which it sends once it has analyzed
+/// the document.
 pub(super) fn offers_pull_diagnostics(language: Language) -> bool {
     matches!(
         language,
-        Language::Python | Language::Rust | Language::TypeScript | Language::JavaScript
+        Language::Python
+            | Language::Rust
+            | Language::Go
+            | Language::TypeScript
+            | Language::JavaScript
     )
 }
 
