@@ -67,8 +67,8 @@ impl ServerLimit {
             .iter()
             .enumerate()
             .flat_map(|(at, pool)| {
-                pool.iter().filter_map(move |(language, state)| {
-                    Some((state.client()?.unused_since()?, at, *language))
+                pool.iter().filter_map(move |(server, state)| {
+                    Some((state.client()?.unused_since()?, at, *server))
                 })
             })
             .collect();
@@ -76,7 +76,7 @@ impl ServerLimit {
         unused
             .into_iter()
             .take(count.saturating_sub(self.max))
-            .filter_map(|(_, at, language)| pools[at].remove(&language)?.client())
+            .filter_map(|(_, at, server)| pools[at].remove(&server)?.client())
             .collect()
     }
 

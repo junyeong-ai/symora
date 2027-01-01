@@ -10,7 +10,7 @@ use tokio::sync::{OnceCell, mpsc, watch};
 
 use super::client::LspClient;
 use super::limit::{Command, ServerLimit};
-use super::servers::{self, ServerConfig, ServerLaunch};
+use super::servers::{self, ServerConfig, ServerId, ServerLaunch};
 use super::watch::{Batch, Markers, RawEvent, WorkspaceWatcher};
 use crate::error::{LspError, UnreadInput};
 use crate::models::symbol::Language;
@@ -37,7 +37,7 @@ pub enum PoolOwner {
 
 /// Every section under this lock is synchronous, so a `StartSlot` can release
 /// its entry from `Drop`.
-pub(super) type Pool = Mutex<HashMap<Language, ClientState>>;
+pub(super) type Pool = Mutex<HashMap<ServerId, ClientState>>;
 
 pub(super) enum ClientState {
     /// A start is in flight. Its `StartSlot` holds the sending half; the
@@ -75,7 +75,7 @@ impl ClientState {
 /// channel closes and every waiter re-reads the pool.
 struct StartSlot {
     manager: Arc<LspManager>,
-    language: Language,
+    server: ServerId,
     done: watch::Sender<()>,
     command: Option<Arc<Command>>,
 }
@@ -88,7 +88,7 @@ impl StartSlot {
         let mut admitted = None;
         let started = self
             .manager
-            .spawn_server(self.language, &launch, |client| {
+            .spawn_server(self.server, &launch, |client| {
                 self.fill(client);
                 admitted = Some(Arc::clone(client));
             })
@@ -98,7 +98,7 @@ impl StartSlot {
         if started.is_err()
             && let Some(client) = admitted
         {
-            self.manager.withdraw(self.language, &client);
+            self.manager.withdraw(self.server, &client);
         }
         started
     }
@@ -113,13 +113,13 @@ impl StartSlot {
             if let Some(command) = &self.command {
                 command.hold(client);
             }
-            clients.insert(self.language, ClientState::live(Arc::clone(client)));
+            clients.insert(self.server, ClientState::live(Arc::clone(client)));
         }
     }
 
-    fn holds(&self, clients: &HashMap<Language, ClientState>) -> bool {
+    fn holds(&self, clients: &HashMap<ServerId, ClientState>) -> bool {
         matches!(
-            clients.get(&self.language),
+            clients.get(&self.server),
             Some(ClientState::Initializing(done)) if done.same_channel(&self.done.subscribe())
         )
     }
@@ -129,7 +129,7 @@ impl Drop for StartSlot {
     fn drop(&mut self) {
         let mut clients = self.manager.pool();
         if self.holds(&clients) {
-            clients.remove(&self.language);
+            clients.remove(&self.server);
         }
     }
 }
@@ -170,30 +170,35 @@ impl LspManager {
         }
     }
 
-    fn pool(&self) -> MutexGuard<'_, HashMap<Language, ClientState>> {
+    fn pool(&self) -> MutexGuard<'_, HashMap<ServerId, ClientState>> {
         self.clients.lock().expect("client pool lock poisoned")
     }
 
-    /// The pooled client for a language, starting one when there is none.
+    /// The client to ask about `language`'s symbols ([`Self::client_of`]).
+    pub async fn get_client(
+        self: &Arc<Self>,
+        language: Language,
+    ) -> Result<Arc<LspClient>, LspError> {
+        self.client_of(ServerId::symbols(language)).await
+    }
+
+    /// The pooled client of a server, starting one when there is none.
     ///
     /// A client whose process has exited, or whose server was started under
     /// other ignore rules, is replaced. Concurrent callers share
     /// one start; the caller that triggered it receives its error, and a caller
     /// that only waited on a failed start makes its own attempt.
-    pub async fn get_client(
-        self: &Arc<Self>,
-        language: Language,
-    ) -> Result<Arc<LspClient>, LspError> {
+    async fn client_of(self: &Arc<Self>, server: ServerId) -> Result<Arc<LspClient>, LspError> {
         crate::infra::deadline::run(
             self.runtime_config.request_timeout(),
-            self.get_client_inner(language),
+            self.client_of_inner(server),
         )
         .await
     }
 
-    async fn get_client_inner(
+    async fn client_of_inner(
         self: &Arc<Self>,
-        language: Language,
+        server: ServerId,
     ) -> Result<Arc<LspClient>, LspError> {
         let command = match &self.owner {
             PoolOwner::Daemon { limit, .. } => Some(limit.running_command()),
@@ -204,7 +209,7 @@ impl LspManager {
             command.caught_up.get_or_try_init(caught_up).await?;
         }
         loop {
-            let pooled = self.pool().get(&language).map(|state| match state {
+            let pooled = self.pool().get(&server).map(|state| match state {
                 ClientState::Live { client } => {
                     if let Some(command) = &command {
                         command.hold(client);
@@ -217,9 +222,9 @@ impl LspManager {
             match pooled {
                 Some(Ok(client)) => {
                     if !client.is_running().await {
-                        self.retire(language, &client);
+                        self.retire(server, &client);
                     } else if !client.follows_ignore_rules().await {
-                        self.withdraw(language, &client);
+                        self.withdraw(server, &client);
                     } else {
                         client.hear_of_changes().await;
                         return Ok(client);
@@ -238,10 +243,10 @@ impl LspManager {
             // comes before the claim, so a server that is not installed takes
             // no other's place.
             let launch = self
-                .config(language)
-                .ok_or_else(|| LspError::UnsupportedLanguage(format!("{:?}", language)))?
+                .config(server.language)
+                .ok_or_else(|| LspError::UnsupportedLanguage(format!("{:?}", server.language)))?
                 .launch(&self.root)?;
-            let Some(slot) = self.claim(language, command.clone()) else {
+            let Some(slot) = self.claim(server, command.clone()) else {
                 continue;
             };
             let limit = self.runtime_config.request_timeout();
@@ -256,17 +261,17 @@ impl LspManager {
     /// Claim the entry for a new start, unless another caller holds it.
     fn claim(
         self: &Arc<Self>,
-        language: Language,
+        server: ServerId,
         command: Option<Arc<Command>>,
     ) -> Option<StartSlot> {
         let (done, starting) = watch::channel(());
-        match self.pool().entry(language) {
+        match self.pool().entry(server) {
             Entry::Occupied(_) => return None,
             Entry::Vacant(entry) => entry.insert(ClientState::Initializing(starting)),
         };
         Some(StartSlot {
             manager: Arc::clone(self),
-            language,
+            server,
             done,
             command,
         })
@@ -274,31 +279,31 @@ impl LspManager {
 
     /// Drop a pooled client whose server exited, unless it was already
     /// replaced.
-    fn retire(&self, language: Language, dead: &Arc<LspClient>) {
-        if self.withdraw(language, dead) {
-            tracing::warn!("{:?} language server exited; starting a new one", language);
+    fn retire(&self, server: ServerId, dead: &Arc<LspClient>) {
+        if self.withdraw(server, dead) {
+            tracing::warn!("{server} exited; starting a new one");
         }
     }
 
     /// Take `client` out of the pool if it is still the one pooled for
-    /// `language`.
-    fn withdraw(&self, language: Language, client: &Arc<LspClient>) -> bool {
+    /// `server`.
+    fn withdraw(&self, server: ServerId, client: &Arc<LspClient>) -> bool {
         let mut clients = self.pool();
         let pooled = matches!(
-            clients.get(&language),
+            clients.get(&server),
             Some(ClientState::Live { client: pooled }) if Arc::ptr_eq(pooled, client)
         );
         if pooled {
-            clients.remove(&language);
+            clients.remove(&server);
         }
         pooled
     }
 
-    /// Start `language`'s server, handing its client to `admit` before the
-    /// server is told `initialized` (`LspClient::start`).
+    /// Start `server`, handing its client to `admit` before the server is told
+    /// `initialized` (`LspClient::start`).
     async fn spawn_server(
         self: &Arc<Self>,
-        language: Language,
+        server: ServerId,
         launch: &ServerLaunch,
         admit: impl FnOnce(&Arc<LspClient>),
     ) -> Result<Arc<LspClient>, LspError> {
@@ -307,7 +312,7 @@ impl LspManager {
             PoolOwner::Daemon { runtime_dir, .. } => self.watch_workspace(runtime_dir).await,
         };
         let client = LspClient::new(
-            language,
+            server,
             self.root.clone(),
             Arc::clone(&self.runtime_config),
             offers_file_watching,
@@ -318,7 +323,7 @@ impl LspManager {
         )
         .await?;
 
-        tracing::info!("{:?} language server started", language);
+        tracing::info!("{server} started");
         Ok(client)
     }
 
@@ -408,11 +413,11 @@ impl LspManager {
             Batch::Changes(changes) if changes.is_empty() => {}
             Batch::Changes(changes) => {
                 super::client::note_workspace_content_changed();
-                for (language, client) in self.pooled_clients() {
+                for (server, client) in self.pooled_clients() {
                     if client.is_outdated_by(&changes) {
                         // It stops with the last request it is answering, and
                         // the next one starts another.
-                        self.withdraw(language, &client);
+                        self.withdraw(server, &client);
                     } else {
                         client.did_change_watched_files(&changes);
                     }
@@ -432,15 +437,12 @@ impl LspManager {
         }
     }
 
-    pub async fn shutdown_client(&self, language: Language) -> Result<(), LspError> {
-        let client = self
-            .pool()
-            .remove(&language)
-            .and_then(|state| state.client());
+    async fn shutdown_client(&self, server: ServerId) -> Result<(), LspError> {
+        let client = self.pool().remove(&server).and_then(|state| state.client());
 
         if let Some(client) = client {
             client.shutdown().await?;
-            tracing::info!("{:?} language server stopped", language);
+            tracing::info!("{server} stopped");
         }
 
         Ok(())
@@ -448,13 +450,13 @@ impl LspManager {
 
     pub async fn restart_client(
         self: &Arc<Self>,
-        language: Language,
+        server: ServerId,
     ) -> Result<Arc<LspClient>, LspError> {
-        if let Err(e) = self.shutdown_client(language).await {
-            tracing::warn!("Error shutting down {:?} before restart: {}", language, e);
+        if let Err(e) = self.shutdown_client(server).await {
+            tracing::warn!("Error shutting down the {server} before restart: {e}");
         }
-        tracing::info!("{:?} language server restarting", language);
-        self.get_client(language).await
+        tracing::info!("{server} restarting");
+        self.client_of(server).await
     }
 
     pub async fn shutdown_all(&self) {
@@ -490,44 +492,50 @@ impl LspManager {
         .await
     }
 
-    /// Read-only peek at a pooled client — never starts one. Status
-    /// queries must not have the side effect of booting a server.
-    pub fn peek_client(&self, language: Language) -> Option<Arc<LspClient>> {
-        self.pool().get(&language).and_then(|state| state.client())
+    /// The client of a server that is running; never starts one.
+    pub fn peek_client(&self, server: ServerId) -> Option<Arc<LspClient>> {
+        self.pool().get(&server).and_then(|state| state.client())
+    }
+
+    /// The clients of those of `language`'s servers that are running.
+    pub fn peek_clients(&self, language: Language) -> Vec<Arc<LspClient>> {
+        let pooled = self.pooled_clients().into_iter();
+        let of_language = pooled.filter(|(server, _)| server.language == language);
+        of_language.map(|(_, client)| client).collect()
     }
 
     pub fn supported_languages(&self) -> Vec<Language> {
         self.configs.keys().copied().collect()
     }
 
-    pub async fn running_languages(&self) -> Vec<Language> {
+    pub async fn running_servers(&self) -> Vec<ServerId> {
         let candidates = self.pooled_clients();
 
         let mut running = Vec::new();
-        for (lang, client) in candidates {
+        for (server, client) in candidates {
             if client.is_running().await {
-                running.push(lang);
+                running.push(server);
             }
         }
         running
     }
 
-    pub async fn unhealthy_servers(&self) -> Vec<Language> {
+    pub async fn unhealthy_servers(&self) -> Vec<ServerId> {
         let candidates = self.pooled_clients();
 
         let mut unhealthy = Vec::new();
-        for (lang, client) in candidates {
+        for (server, client) in candidates {
             if !client.health_check().await {
-                unhealthy.push(lang);
+                unhealthy.push(server);
             }
         }
         unhealthy
     }
 
-    fn pooled_clients(&self) -> Vec<(Language, Arc<LspClient>)> {
+    fn pooled_clients(&self) -> Vec<(ServerId, Arc<LspClient>)> {
         self.pool()
             .iter()
-            .filter_map(|(lang, state)| state.client().map(|c| (*lang, c)))
+            .filter_map(|(server, state)| state.client().map(|c| (*server, c)))
             .collect()
     }
 
@@ -545,7 +553,7 @@ impl LspManager {
 
     pub async fn execute_with_retry<F, T, Fut>(
         self: &Arc<Self>,
-        language: Language,
+        server: ServerId,
         op: F,
     ) -> Result<T, LspError>
     where
@@ -558,11 +566,11 @@ impl LspManager {
         let outcome = crate::infra::deadline::run(
             self.runtime_config.request_timeout(),
             with_retry(&RetryConfig::default(), || async {
-                let client = self.get_client(language).await?;
+                let client = self.client_of(server).await?;
                 match op(Arc::clone(&client)).await {
                     Ok(result) => Ok(result),
                     Err(e) if e.needs_restart() && self.runtime_config.auto_restart => {
-                        tracing::warn!("{:?} server error, restarting: {}", language, e);
+                        tracing::warn!("{server} error, restarting: {e}");
                         Err(e)
                     }
                     Err(e) => Err(e),
@@ -572,25 +580,25 @@ impl LspManager {
         .await;
         match outcome {
             Err(LspError::Timeout(mut timed_out)) => {
-                timed_out.unread = self.unread_input(language, began);
+                timed_out.unread = self.unread_input(server, began);
                 Err(LspError::Timeout(timed_out))
             }
             outcome => outcome,
         }
     }
 
-    /// The input `language`'s server has left unread since `began`, where
+    /// The input `server` has left unread since `began`, where
     /// this pool keeps its servers until stopped. A server that will not
     /// read is then kept, and every request meets it until the project is
     /// restarted; a pool that answers one command and exits takes it down
     /// with it, and the next command starts another.
-    fn unread_input(&self, language: Language, began: std::time::Instant) -> Option<UnreadInput> {
+    fn unread_input(&self, server: ServerId, began: std::time::Instant) -> Option<UnreadInput> {
         if matches!(self.owner, PoolOwner::OneCommand) {
             return None;
         }
-        let untaken = self.peek_client(language)?.input_untaken_since(began)?;
+        let untaken = self.peek_client(server)?.input_untaken_since(began)?;
         Some(UnreadInput {
-            language,
+            language: server.language,
             secs: untaken.as_secs(),
         })
     }
@@ -729,12 +737,13 @@ pub(crate) mod tests {
             PoolOwner::OneCommand,
         );
         let (starting, done) = watch::channel(());
-        manager
-            .pool()
-            .insert(Language::Go, ClientState::Initializing(done));
+        manager.pool().insert(
+            ServerId::symbols(Language::Go),
+            ClientState::Initializing(done),
+        );
         assert_eq!(manager.cleanup_idle(Duration::ZERO).await, 0);
         assert!(matches!(
-            manager.pool().get(&Language::Go),
+            manager.pool().get(&ServerId::symbols(Language::Go)),
             Some(ClientState::Initializing(_))
         ));
         drop(starting);
@@ -1128,7 +1137,9 @@ exec sleep 600
             // Idle from the command's end, not from its request.
             assert_eq!(manager.cleanup_idle(IDLE_LIMIT).await, 0);
             client.age_use(2 * IDLE_LIMIT);
-            manager.peek_client(Language::Go).unwrap();
+            manager
+                .peek_client(ServerId::symbols(Language::Go))
+                .unwrap();
             assert_eq!(bounded(manager.cleanup_idle(IDLE_LIMIT)).await, 1);
             fake.assert_all_gone().await;
         }
@@ -1407,17 +1418,20 @@ exec sleep 600
             let mut told_before_admitted = None;
             let go = manager.config(Language::Go).unwrap();
             let launch = go.launch(manager.root()).unwrap();
-            let client = bounded(manager.spawn_server(Language::Go, &launch, |_| {
-                // Long enough for the server to record anything sent to it.
-                std::thread::sleep(Duration::from_millis(300));
-                told_before_admitted = Some(
-                    std::fs::read_to_string(&received)
-                        .unwrap_or_default()
-                        .contains("\"method\":\"initialized\""),
-                );
-            }))
-            .await
-            .unwrap();
+            let client =
+                bounded(
+                    manager.spawn_server(ServerId::symbols(Language::Go), &launch, |_| {
+                        // Long enough for the server to record anything sent to it.
+                        std::thread::sleep(Duration::from_millis(300));
+                        told_before_admitted = Some(
+                            std::fs::read_to_string(&received)
+                                .unwrap_or_default()
+                                .contains("\"method\":\"initialized\""),
+                        );
+                    }),
+                )
+                .await
+                .unwrap();
 
             assert_eq!(told_before_admitted, Some(false));
             bounded(fake.until_received("\"method\":\"initialized\"")).await;
@@ -1432,7 +1446,9 @@ exec sleep 600
             let manager = fake.manager("deaf", 0);
             assert!(bounded(manager.get_client(Language::Go)).await.is_err());
             assert!(
-                manager.peek_client(Language::Go).is_none(),
+                manager
+                    .peek_client(ServerId::symbols(Language::Go))
+                    .is_none(),
                 "the failed start left its client in the pool"
             );
 
@@ -1450,9 +1466,13 @@ exec sleep 600
             let mut while_admitted = None;
             let go = manager.config(Language::Go).unwrap();
             let launch = go.launch(manager.root()).unwrap();
-            let client = bounded(manager.spawn_server(Language::Go, &launch, |client| {
-                while_admitted = Some(ClientState::live(Arc::clone(client)).follows_the_disk());
-            }))
+            let client = bounded(manager.spawn_server(
+                ServerId::symbols(Language::Go),
+                &launch,
+                |client| {
+                    while_admitted = Some(ClientState::live(Arc::clone(client)).follows_the_disk());
+                },
+            ))
             .await
             .unwrap();
 
@@ -1542,11 +1562,12 @@ exec sleep 600
         /// under the full start budget; only the hover is held to the short
         /// one it is waited out under.
         async fn hover_hint(manager: &Arc<LspManager>) -> String {
-            let hover = manager.execute_with_retry(Language::Go, |client| async move {
-                client
-                    .request::<serde_json::Value>("textDocument/hover", None)
-                    .await
-            });
+            let hover =
+                manager.execute_with_retry(ServerId::symbols(Language::Go), |client| async move {
+                    client
+                        .request::<serde_json::Value>("textDocument/hover", None)
+                        .await
+                });
             let error = bounded(crate::infra::deadline::scope(
                 Duration::from_secs(WAITED_OUT_SECS),
                 hover,

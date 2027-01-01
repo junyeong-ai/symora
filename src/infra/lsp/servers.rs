@@ -28,6 +28,49 @@ impl Platform {
     }
 }
 
+/// What a server is started to answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Purpose {
+    Symbols,
+    Diagnostics,
+}
+
+/// One of the servers a project can have running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ServerId {
+    pub language: Language,
+    pub purpose: Purpose,
+}
+
+impl ServerId {
+    pub fn symbols(language: Language) -> Self {
+        Self {
+            language,
+            purpose: Purpose::Symbols,
+        }
+    }
+
+    /// The one asked about symbols too, except for Python: that one is told to
+    /// assume less than the project's configuration does (`python_settings`),
+    /// so its diagnostics are not those of the project's own check.
+    pub fn diagnostics(language: Language) -> Self {
+        let purpose = match language {
+            Language::Python => Purpose::Diagnostics,
+            _ => Purpose::Symbols,
+        };
+        Self { language, purpose }
+    }
+}
+
+impl std::fmt::Display for ServerId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.purpose {
+            Purpose::Symbols => write!(f, "{} language server", self.language),
+            Purpose::Diagnostics => write!(f, "{} diagnostics server", self.language),
+        }
+    }
+}
+
 // Server Configuration
 
 #[derive(Debug, Clone, Copy)]

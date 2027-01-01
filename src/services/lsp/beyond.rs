@@ -22,6 +22,7 @@ use super::elsewhere::elsewhere;
 use super::patterns::uses_in_patterns;
 use super::position::PositionConverter;
 use super::projects::definitions;
+use super::unreachable::spelling_in_unreachable_code;
 
 /// A symbol as it is declared.
 pub(super) struct Declared {
@@ -106,17 +107,32 @@ pub(super) fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocat
 }
 
 /// The files that spell the name where the server reads no use, beside the
-/// `known` ones. What it names there is asked of it: a build may take the code
-/// in, and clangd finds a name's declaration by its spelling where none does.
+/// `known` ones.
 pub(super) async fn unread(
     client: &LspClient,
     declared: &Declared,
     known: &[LspLocation],
 ) -> Result<Option<LeftOut>, LspError> {
+    let files = match declared.language() {
+        Language::Python => spelling_in_unreachable_code(client, declared, known).await?,
+        Language::Rust | Language::Cpp => spelling_unbuilt(client, declared, known).await?,
+        _ => Vec::new(),
+    };
+    Ok((!files.is_empty()).then_some(LeftOut {
+        files,
+        cause: LeftOutCause::Unread,
+    }))
+}
+
+/// Those that spell it in a macro's body, or in code a build may leave out. What
+/// the server names there is asked of it: a build may take the code in, and
+/// clangd finds a name's declaration by its spelling where none does.
+async fn spelling_unbuilt(
+    client: &LspClient,
+    declared: &Declared,
+    known: &[LspLocation],
+) -> Result<Vec<PathBuf>, LspError> {
     let language = declared.language();
-    if !matches!(language, Language::Rust | Language::Cpp) {
-        return Ok(None);
-    }
     let name = declared.name.clone();
     let scan = scan(
         client.blind_spots(&name).await,
@@ -162,8 +178,5 @@ pub(super) async fn unread(
         }
     }
     files.sort();
-    Ok((!files.is_empty()).then_some(LeftOut {
-        files,
-        cause: LeftOutCause::Unread,
-    }))
+    Ok(files)
 }

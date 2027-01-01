@@ -16,6 +16,7 @@ use super::protocol::{
     Message, Notification, PositionEncoding, RegistrationParams, Request, RequestId, Response,
     ResponseError, UnregistrationParams, error_codes,
 };
+use super::servers::{Purpose, ServerId};
 use super::transport::{Intake, Transport, write_notification, write_request, write_response};
 use super::watch::{Backlog, FileChange, WATCHED_FILES_METHOD, WatchRegistry};
 use crate::error::LspError;
@@ -379,6 +380,7 @@ impl Drop for DocumentSyncGuard<'_> {
 
 pub struct LspClient {
     language: Language,
+    purpose: Purpose,
     /// Stopped when this client is dropped, so the server and what it started
     /// live exactly as long as this client. Nothing the client starts may
     /// hold it strongly — a task or handler that did would keep an abandoned
@@ -444,14 +446,15 @@ fn lookup_section(settings: &Value, section: &str) -> Option<Value> {
 
 impl LspClient {
     pub fn new(
-        language: Language,
+        server: ServerId,
         root: PathBuf,
         config: Arc<crate::config::LspRuntimeConfig>,
         file_watching: bool,
     ) -> Arc<Self> {
         bump_content_generation();
         Arc::new(Self {
-            language,
+            language: server.language,
+            purpose: server.purpose,
             process: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             intake: Intake::default(),
@@ -604,9 +607,9 @@ impl LspClient {
         if started.ignore_sources.judge_as(now) {
             return true;
         }
-        let (language, root, config) = (self.language, self.root.clone(), self.config.clone());
+        let (server, root, config) = (self.server(), self.root.clone(), self.config.clone());
         let now = tokio::task::spawn_blocking(move || {
-            ServerConfiguration::resolve(language, &root, &config)
+            ServerConfiguration::resolve(server, &root, &config)
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
@@ -660,7 +663,7 @@ impl LspClient {
 
     /// Initialize the language server
     async fn initialize(&self, admit: impl FnOnce()) -> Result<(), LspError> {
-        let configuration = ServerConfiguration::resolve(self.language, &self.root, &self.config);
+        let configuration = ServerConfiguration::resolve(self.server(), &self.root, &self.config);
         *self.settings.write().await = Some(configuration.settings.clone());
 
         let params = InitializeParams {
@@ -1792,6 +1795,13 @@ impl LspClient {
         self.language
     }
 
+    fn server(&self) -> ServerId {
+        ServerId {
+            language: self.language,
+            purpose: self.purpose,
+        }
+    }
+
     /// The position encoding negotiated at initialize (utf-16 until then).
     pub async fn position_encoding(&self) -> PositionEncoding {
         *self.position_encoding.read().await
@@ -1836,7 +1846,7 @@ mod test_support {
 
     pub(super) fn test_client() -> Arc<LspClient> {
         LspClient::new(
-            Language::Rust,
+            ServerId::symbols(Language::Rust),
             PathBuf::from("/tmp"),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             false,
@@ -1903,7 +1913,7 @@ mod tests {
             },
         );
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             root.path().to_path_buf(),
             Arc::new(config),
             false,
@@ -1926,8 +1936,8 @@ mod tests {
         assert_eq!(observed["notification"], observed["pull"][0]);
         let configured = &observed["pull"][0]["ty"]["configuration"];
         assert_eq!(
-            configured["environment"],
-            settings["ty"]["configuration"]["environment"]
+            configured["environment"]["extra-paths"],
+            settings["ty"]["configuration"]["environment"]["extra-paths"]
         );
         assert_eq!(configured["src"]["include"], serde_json::json!(["**"]));
         assert_eq!(&observed["pull"][1], configured);
@@ -2122,7 +2132,7 @@ mod tests {
         use super::super::watch::PathKind;
 
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             PathBuf::from("/w"),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             true,
@@ -2224,7 +2234,7 @@ mod tests {
         // request is answered, so a passing run never waits it out.
         config.lsp.timeout_secs = 10;
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             root.path().to_path_buf(),
             Arc::new(crate::config::LspRuntimeConfig::from(&config)),
             false,
@@ -2426,7 +2436,7 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             root.path().to_path_buf(),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             false,

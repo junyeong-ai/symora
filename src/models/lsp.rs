@@ -79,8 +79,8 @@ pub enum LeftOutCause {
     Built {
         declaration: crate::models::symbol::Location,
     },
-    /// They spell the name in a macro's body, or in code its build leaves out,
-    /// where the server reads no use.
+    /// They spell the name where the server reads no use: in a macro's body, in
+    /// code its build leaves out, or in code it takes not to run.
     Unread,
     /// The server names uses in them, and they are not the project's source:
     /// its ignore rules leave them out, or they lie outside its root.

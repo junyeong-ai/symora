@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::error::LspError;
 use crate::infra::lsp::protocol::{DocumentSymbol, SymbolInformation};
+use crate::infra::lsp::servers::ServerId;
 use crate::infra::lsp::{IndexingState, LspFeature};
 use crate::models::lsp::{FindSymbolsOptions, Indexed, path_to_uri};
 use crate::models::symbol::{Language, Symbol};
@@ -167,7 +168,7 @@ pub(super) async fn workspace_symbols(
     // The cache decision must see post-drift state: sweep a live client's
     // overlays first so an external edit bumps the content generation
     // before it is read. Peek only — a cache hit must not boot a server.
-    if let Some(client) = manager.peek_client(language) {
+    if let Some(client) = manager.peek_client(ServerId::symbols(language)) {
         client.refresh_drifted_overlays().await;
     }
     let generation = crate::infra::lsp::content_generation();

@@ -8,6 +8,7 @@ pub mod module_imports;
 pub mod names;
 pub mod pattern;
 pub mod python_exports;
+pub mod qualified_names;
 pub mod supertypes;
 pub mod test_regions;
 pub mod unread_names;
@@ -23,6 +24,7 @@ pub use module_exports::module_export;
 pub use module_imports::{ModuleImport, module_imports, names_in};
 pub use names::can_hold_name;
 pub use python_exports::PythonModule;
+pub use qualified_names::{Holder, holder_of, qualified_names};
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, SuperUse, WrittenName, python_protocols, super_uses,
     supertypes_of_member, supertypes_of_type,

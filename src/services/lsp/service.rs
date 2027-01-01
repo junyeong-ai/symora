@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use super::LspService;
 use super::cache::{SymbolCache, WorkspaceSymbolCache};
 use crate::error::LspError;
+use crate::infra::lsp::servers::ServerId;
 use crate::infra::lsp::{HealthMonitor, LspClient, LspManager, PoolOwner, ProjectScope};
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::{
@@ -82,18 +83,27 @@ impl DefaultLspService {
         F: Fn(Arc<LspClient>) -> Fut,
         Fut: std::future::Future<Output = Result<T, LspError>>,
     {
-        let language = Self::language_for_file(file)?;
+        let server = ServerId::symbols(Self::language_for_file(file)?);
+        self.ask(server, op).await
+    }
+
+    /// Run `op` with `server`'s client, again with another where it needs one.
+    pub(super) async fn ask<F, T, Fut>(&self, server: ServerId, op: F) -> Result<T, LspError>
+    where
+        F: Fn(Arc<LspClient>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, LspError>>,
+    {
         let ws_cache = Arc::clone(&self.workspace_symbol_cache);
 
         self.manager
-            .execute_with_retry(language, |client| {
+            .execute_with_retry(server, |client| {
                 let ws_cache = Arc::clone(&ws_cache);
                 let fut = op(Arc::clone(&client));
                 async move {
                     match fut.await {
                         Ok(result) => Ok(result),
                         Err(e) if e.needs_restart() => {
-                            ws_cache.invalidate_language(language).await;
+                            ws_cache.invalidate_language(server.language).await;
                             Err(e)
                         }
                         Err(e) => Err(e),
@@ -236,11 +246,10 @@ impl LspService for DefaultLspService {
             let Ok(language) = Self::language_for_file(file) else {
                 continue;
             };
-            let Some(client) = self.manager.peek_client(language) else {
-                continue;
-            };
-            if let Err(e) = client.sync_edited_document(file).await {
-                tracing::debug!("Post-edit overlay sync failed for {}: {e}", file.display());
+            for client in self.manager.peek_clients(language) {
+                if let Err(e) = client.sync_edited_document(file).await {
+                    tracing::debug!("Post-edit overlay sync failed for {}: {e}", file.display());
+                }
             }
         }
     }
