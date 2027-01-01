@@ -245,6 +245,7 @@ flowchart LR
 | 검토한 변경만 적용할 때 | `--expect-preview <preview_id>`를 주면, 변경 내용이 미리보기와 다를 때 `conflict`로 거부합니다 |
 | 그사이 파일이 바뀌었을 때 | 쓰지 않고 `conflict`로 거부합니다 |
 | 선언을 지울 때 | `edit delete --expect-no-references`는 참조가 없다고 확인될 때만 지웁니다 |
+| 구문 패턴이 여러 곳에 맞을 때 | `edit pattern`은 쓰지 않고 거부하며 맞는 줄을 알려 줍니다. `--index`로 한 곳이나 전부를 고릅니다 |
 | 하위 클래스가 재정의한 메서드의 이름을 바꿀 때 | Python, TypeScript, Rust, C++에서는 `rename`이 재정의 관계에 있는 선언을 함께 바꿉니다. Python에서 옛 이름이 남는 자리는 `hints`에 적습니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`일 때만 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용할 수 있습니다. `timed_out`이면 다시 실행하고, `partial`이면 `hint`대로 빠진 파일을 해결합니다 |
 | 고친 뒤 확인할 때 | `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
@@ -259,15 +260,15 @@ flowchart LR
 symora setup skill
 ```
 
-Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 설치돼 있습니다. 스킬은 바이너리에 들어 있어 버전이 늘 맞습니다. 셸을 쓸 수 있는 다른 에이전트도 같은 명령을 그대로 실행하면 되고, 지침으로는 [`SKILL.md`](.claude/skills/symora/SKILL.md)를 주면 됩니다.
+Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 설치돼 있습니다. 스킬은 바이너리에 들어 있으니, 바이너리를 새 버전으로 바꾼 뒤에는 다시 실행해 스킬도 맞추세요. 셸을 쓸 수 있는 다른 에이전트도 같은 명령을 그대로 실행하면 되고, 지침으로는 [`SKILL.md`](.claude/skills/symora/SKILL.md)를 주면 됩니다.
 
 ---
 
-## 검색 대상
+## 읽는 파일
 
 git이 추적하는 파일을 읽습니다. 추적하지 않는 파일은 `.gitignore`에 걸리거나 숨김이면 빠집니다. 실행한 폴더에 `.gitignore`가 없으면 `node_modules`, `build`, `tmp`처럼 흔히 소스가 아닌 이름의 폴더도 빠집니다. 추적하지 않는 숨김 파일은 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. 추적하는 파일을 빼려면 `.symora/ignore`에 적으세요.
 
-빠진 파일에 있는 참조와 호출은 세지 않습니다. 숨김 폴더에 있는 것은 Python, TypeScript, JavaScript에서만 셉니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다.
+빠진 파일에 있는 참조와 호출은 세지 않습니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다. 추적하는 파일이라도 Java, C#, PHP, Ruby의 숨김 폴더에 있는 것과, Go에서 별도 모듈이 아닌 숨김 폴더에 있는 것은 세지 못합니다.
 
 내장 문법이 있는 언어는 그 문법으로 읽습니다. 그 밖의 언어는 이름이 적힌 파일만 language server에 묻고, 서버가 없으면 `coverage_gaps`에 적습니다.
 
@@ -277,7 +278,7 @@ git이 추적하는 파일을 읽습니다. 추적하지 않는 파일은 `.giti
 
 ## 설정
 
-프로젝트의 `.symora/config.toml`, 사용자의 `~/.config/symora/config.toml`, 기본값 순으로 적용됩니다. `symora config init`(사용자 설정은 `--global`)이 모든 키와 기본값을 담은 파일을 만듭니다. `daemon`의 값은 `symora daemon restart`를 실행해야 적용됩니다.
+프로젝트의 `.symora/config.toml`, 사용자의 `~/.config/symora/config.toml`, 기본값 순으로 적용됩니다. `symora config init`(사용자 설정은 `--global`)이 모든 키와 기본값을 담은 파일을 만들고, `symora config show`가 지금 적용되는 값을 보여 줍니다. `daemon`의 값은 `symora daemon restart`를 실행해야 적용됩니다.
 
 | 키 | 기본값 | 뜻 |
 | --- | --- | --- |
@@ -322,7 +323,7 @@ extra-paths = ["packages/core/src"]
 ```bash
 symora setup                        # 스킬과 language server를 물어보며 설치
 symora setup deps --group core      # Rust · TypeScript · Python · Go 서버 설치
-symora self update                  # 최신 버전으로 교체
+symora self update                  # 최신 버전으로 교체. 이어서 `symora setup skill` 실행
 
 symora self uninstall               # 제거
 ```

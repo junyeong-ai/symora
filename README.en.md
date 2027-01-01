@@ -245,6 +245,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | You want only the reviewed change applied | `--expect-preview <preview_id>` refuses with `conflict` if the change differs from its preview |
 | The file changed after it was read | Nothing is written; the answer is `conflict` |
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
+| A syntax pattern matches more than once | `edit pattern` refuses, writes nothing and lists the lines. Choose one or all with `--index` |
 | Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
 | You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
@@ -259,15 +260,15 @@ One file is replaced atomically. `rename` can touch several, and that is not one
 symora setup skill
 ```
 
-This installs the Claude Code skill, as the install script already does. The skill ships inside the binary, so it always matches its version. Any other agent with a shell runs the same commands: give it [`SKILL.md`](.claude/skills/symora/SKILL.md) as instructions.
+This installs the Claude Code skill, as the install script already does. The skill ships inside the binary, so run this again after replacing the binary with another version. Any other agent with a shell runs the same commands: give it [`SKILL.md`](.claude/skills/symora/SKILL.md) as instructions.
 
 ---
 
-## What a search reads
+## Which files are read
 
 Symora reads the files git tracks. One git does not track is skipped where `.gitignore` matches it or it is hidden and, where the directory you run it in has no `.gitignore`, in a directory with a name that seldom holds source, such as `node_modules`, `build` or `tmp`. An untracked hidden file is read when you name its path, as in `search symbols render --path .storybook`. To leave out a tracked file, list it in `.symora/ignore`.
 
-References and calls in a skipped file are not counted; those in a hidden directory are counted in Python, TypeScript and JavaScript alone. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too.
+References and calls in a skipped file are not counted. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too. In Java, C#, PHP and Ruby, those in a hidden directory are not counted even where git tracks the file, nor in Go unless that directory is a module of its own.
 
 A language with a built-in grammar is read by it. In any other language, the language server lists the files that spell the name, and if it is not installed, `coverage_gaps` says so.
 
@@ -277,7 +278,7 @@ To search text that is not a declaration's name, use `rg`.
 
 ## Configuration
 
-The project's `.symora/config.toml` comes first, then your `~/.config/symora/config.toml`, then the defaults. `symora config init` (`--global` for your own) writes a file listing every key and its default. A `daemon` value applies after `symora daemon restart`.
+The project's `.symora/config.toml` comes first, then your `~/.config/symora/config.toml`, then the defaults. `symora config init` (`--global` for your own) writes a file listing every key and its default, and `symora config show` prints the values in effect. A `daemon` value applies after `symora daemon restart`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -322,7 +323,7 @@ extra-paths = ["packages/core/src"]
 ```bash
 symora setup                        # install the skill and language servers, asking as it goes
 symora setup deps --group core      # Rust · TypeScript · Python · Go servers
-symora self update                  # replace the binary with the latest release
+symora self update                  # replace the binary with the latest release, then run `symora setup skill`
 
 symora self uninstall               # remove it
 ```

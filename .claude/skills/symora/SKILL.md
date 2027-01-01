@@ -23,6 +23,7 @@ symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch r
 ```
 
 - `search symbols` finds declarations by name in the files as they are now, so a zero with neither `incomplete` nor `coverage_gaps` means none has that name. Use `rg` for any other text.
+- A new file in a hidden or an ignored directory (`.github/scripts/x.py`) is not read until git tracks it: `git add` it before you trace or rename what it uses.
 - `refs`, `callers`, `callees`, `implementations`, `context` and `impact` read `file:line` as the declaration on that line or around it. `def`, `hover` and `typedef` need the column the name starts at, and `rename` does unless the line declares one symbol.
 - Only `symbols` and `edit` take `--symbol`: a name, `Class/method`, `*/method` or a returned `name_path`. A trailing `[kind]` chooses among same-named declarations: `Svc[class]` rather than its constructors, `Circle[impl]` for a Rust `impl` block.
 - `test_files` leaves out a test that reaches the change through another function: run the changed module's own tests too.
