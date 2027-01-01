@@ -29,7 +29,8 @@ pub struct DefinitionOutput {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub coverage_gaps: Vec<super::CoverageGap>,
     /// Which of this tree's files a definition outside the project is
-    /// another checkout's copy of, where the relative path proves it.
+    /// another checkout's copy of, where the relative path proves it,
+    /// and where else the name is declared.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<String>,
 }
