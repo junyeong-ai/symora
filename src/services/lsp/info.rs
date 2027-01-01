@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use crate::error::LspError;
 use crate::infra::lsp::protocol::{Hover, TextDocumentIdentifier, TextDocumentPositionParams};
+use crate::infra::lsp::servers::ServerId;
 use crate::infra::lsp::{LspClient, LspFeature, ProjectScope};
 use crate::models::diagnostic::{Diagnostic, DiagnosticsReport, DiagnosticsStatus};
 use crate::models::lsp::{HoverInfo, Indexed, path_to_uri};
@@ -89,7 +90,7 @@ pub(super) async fn diagnostics(
     let file = file.to_path_buf();
 
     service
-        .execute_with_retry(&file, |client| {
+        .ask(ServerId::diagnostics(lang), |client| {
             let file = file.clone();
             async move {
                 let content = read_file_validated(&file, max_file_size).await?;
@@ -195,7 +196,7 @@ pub(super) async fn diagnostics(
 /// immediately, so clean files don't burn the window. `None` means no
 /// answer for the synced content came within it: the honest answer is
 /// "unconfirmed", never a synthesized "clean".
-async fn read_fresh_diagnostics(
+pub(super) async fn read_fresh_diagnostics(
     client: &LspClient,
     uri: &str,
     synced_version: u32,
@@ -243,7 +244,7 @@ mod tests {
 
     async fn pull_server(root: &Path, mode: &str) -> Arc<LspClient> {
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             root.to_path_buf(),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             false,

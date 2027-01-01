@@ -257,7 +257,7 @@ impl LspClient {
     }
 
     fn rust_analyzer_options(&self) -> Value {
-        ServerConfiguration::resolve(self.language, &self.root, &self.config)
+        ServerConfiguration::resolve(self.server(), &self.root, &self.config)
             .settings
             .get(RUST_ANALYZER)
             .cloned()

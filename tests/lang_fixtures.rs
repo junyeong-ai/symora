@@ -876,6 +876,35 @@ fn a_python_member_is_renamed_with_every_override() {
     assert_eq!(read("pay.py"), expected);
 }
 
+/// ty assumes no operating system where it is asked about symbols, so a use on
+/// another one is counted. A name declared for each system is then any of them
+/// at once, which a check of the project does not say and a diagnosis must not.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_python_file_is_diagnosed_for_its_own_platform_alone() {
+    require("ty");
+    let source = "import sys\n\n\nclass Job:\n    def stop(self): ...\n\n\n\
+                  if sys.platform == \"win32\":\n    Job().stop()\n    name = 1\nelse:\n    \
+                  name = \"job\"\nname.upper()\n";
+    let repo = repository(&[("app.py", source)]);
+    let session = Session::new(
+        "a_python_file_is_diagnosed_for_its_own_platform",
+        repo.path(),
+    );
+    let errors = || {
+        let page = session.ask(&["diagnostics", "app.py"]);
+        let items = page["items"].as_array().unwrap_or_else(|| panic!("{page}"));
+        let faults = items.iter().filter(|item| item["severity"] != "hint");
+        faults
+            .map(|item| item["line"].as_u64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert!(errors().is_empty());
+    assert_eq!(session.ask(&["refs", "app.py:5"])["count"], 1);
+    std::fs::write(repo.path().join("app.py"), format!("{source}Job().go()\n")).unwrap();
+    assert_eq!(errors(), [14]);
+}
+
 /// An entry of `__all__` is left dangling by the delete of what it names,
 /// though ty counts it as no reference: the guard refuses over it and says
 /// where it is, and a delete without the guard lists it.

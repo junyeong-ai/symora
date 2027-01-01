@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use super::LspManager;
 use super::client::LspClient;
+use super::servers::ServerId;
 use crate::config::LspRuntimeConfig;
 use crate::models::symbol::Language;
 
@@ -24,22 +25,27 @@ pub async fn serves_workspace(
     config: Arc<LspRuntimeConfig>,
     timeout: Duration,
 ) -> bool {
-    let client = LspClient::new(language, root.to_path_buf(), config, false);
+    let client = LspClient::new(
+        ServerId::symbols(language),
+        root.to_path_buf(),
+        config,
+        false,
+    );
     let started = tokio::time::timeout(timeout, client.start(launch, || {})).await;
     let _ = client.shutdown().await;
     matches!(started, Ok(Ok(())))
 }
 
-/// Per-language failure bookkeeping for one monitor run. `consecutive` counts
+/// Per-server failure bookkeeping for one monitor run. `consecutive` counts
 /// unhealthy checks toward the next restart; `restarts` counts restart cycles
 /// that have NOT yet led to recovery and is what bounds the storm — only a
-/// genuine recovery clears it. `abandoned` holds the languages whose
+/// genuine recovery clears it. `abandoned` holds the servers whose
 /// give-up has been logged, so it is logged once rather than on every tick.
 #[derive(Default)]
 struct FailureTracker {
-    consecutive: HashMap<Language, u32>,
-    restarts: HashMap<Language, u32>,
-    abandoned: HashSet<Language>,
+    consecutive: HashMap<ServerId, u32>,
+    restarts: HashMap<ServerId, u32>,
+    abandoned: HashSet<ServerId>,
 }
 
 pub struct HealthMonitor {
@@ -84,15 +90,15 @@ impl HealthMonitor {
 
     async fn check_and_recover(&self, tracker: &mut FailureTracker) {
         let unhealthy = self.manager.unhealthy_servers().await;
-        let running = self.manager.running_languages().await;
+        let running = self.manager.running_servers().await;
 
         // Recovery: a healthy server clears all of its failure bookkeeping,
         // a prior give-up included.
-        for lang in &running {
-            if !unhealthy.contains(lang) {
-                tracker.consecutive.remove(lang);
-                tracker.restarts.remove(lang);
-                tracker.abandoned.remove(lang);
+        for server in &running {
+            if !unhealthy.contains(server) {
+                tracker.consecutive.remove(server);
+                tracker.restarts.remove(server);
+                tracker.abandoned.remove(server);
             }
         }
 
@@ -100,34 +106,33 @@ impl HealthMonitor {
             return;
         }
 
-        for lang in unhealthy {
-            let count = tracker.consecutive.entry(lang).or_insert(0);
+        for server in unhealthy {
+            let count = tracker.consecutive.entry(server).or_insert(0);
             *count += 1;
             if *count < self.failure_threshold {
                 continue;
             }
 
-            let attempts = tracker.restarts.entry(lang).or_insert(0);
+            let attempts = tracker.restarts.entry(server).or_insert(0);
             if *attempts >= self.max_restart_attempts {
                 // Give up: stop restarting and say why — but only once, so a
                 // permanently-broken server neither restarts nor floods the log
                 // on every subsequent tick.
-                if tracker.abandoned.insert(lang) {
+                if tracker.abandoned.insert(server) {
                     let reason = format!(
                         "language server stayed unhealthy after {} restart attempts; \
                          auto-restart abandoned — run `symora daemon restart --project` after fixing it",
                         attempts
                     );
-                    tracing::error!("{:?} language server giving up: {}", lang, reason);
+                    tracing::error!("{server} giving up: {reason}");
                 }
-                tracker.consecutive.remove(&lang);
+                tracker.consecutive.remove(&server);
                 continue;
             }
 
             *attempts += 1;
             tracing::warn!(
-                "{:?} server unhealthy ({} consecutive failures), restart attempt {}/{}",
-                lang,
+                "{server} unhealthy ({} consecutive failures), restart attempt {}/{}",
                 count,
                 attempts,
                 self.max_restart_attempts
@@ -136,22 +141,22 @@ impl HealthMonitor {
             // outcome: we re-accumulate over the next `failure_threshold` checks
             // before restarting again, and `restarts` (cleared only on recovery)
             // is what bounds the total attempts.
-            if let Err(e) = self.manager.restart_client(lang).await {
+            if let Err(e) = self.manager.restart_client(server).await {
                 // The restart failed to spawn/initialize, so the manager dropped
-                // the client from the pool — this language will NOT reappear in
+                // the client from the pool — this server will NOT reappear in
                 // `unhealthy_servers` next tick, and would silently vanish
                 // instead of ever reaching the give-up branch above. It already
                 // failed `failure_threshold` health checks, so a failed restart
                 // on top is a broken server, not a transient blip: say so now,
                 // once. Recovery still clears it when a later start succeeds and
                 // the monitor sees it healthy.
-                if tracker.abandoned.insert(lang) {
+                if tracker.abandoned.insert(server) {
                     let reason =
                         format!("language server failed to start ({e}); auto-restart abandoned");
-                    tracing::error!("{:?} language server giving up: {}", lang, reason);
+                    tracing::error!("{server} giving up: {reason}");
                 }
             }
-            tracker.consecutive.remove(&lang);
+            tracker.consecutive.remove(&server);
         }
     }
 }

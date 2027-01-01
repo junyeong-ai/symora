@@ -287,6 +287,7 @@ mod tests {
 
     use super::*;
     use crate::infra::lsp::protocol::FileChangeType;
+    use crate::infra::lsp::servers::ServerId;
     use crate::infra::lsp::watch::{FileChange, PathKind};
     use crate::models::symbol::Language;
 
@@ -374,7 +375,7 @@ mod tests {
     #[test]
     fn a_registration_batch_applies_whole_and_unregisters_by_method() {
         let client = LspClient::new(
-            Language::Python,
+            ServerId::symbols(Language::Python),
             PathBuf::from("/w"),
             Arc::new(crate::config::LspRuntimeConfig::default()),
             true,

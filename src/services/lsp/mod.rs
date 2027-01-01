@@ -15,6 +15,7 @@ mod projects;
 mod rename;
 mod service;
 mod symbols;
+mod unreachable;
 
 use std::path::Path;
 

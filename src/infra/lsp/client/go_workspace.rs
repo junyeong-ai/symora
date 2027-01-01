@@ -267,7 +267,7 @@ impl LspClient {
     }
 
     fn gopls_options(&self) -> Value {
-        ServerConfiguration::resolve(self.language, &self.root, &self.config).settings
+        ServerConfiguration::resolve(self.server(), &self.root, &self.config).settings
     }
 
     /// The `go` command gopls runs: its process has the environment the user

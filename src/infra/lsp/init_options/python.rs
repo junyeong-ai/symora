@@ -3,12 +3,13 @@ use serde_json::{Value, json};
 use super::discovery::{ty_environment, venv_python};
 use super::exclude::{lsp_exclude_globs, tracked_hidden_globs};
 use crate::infra::file_filter::FileFilter;
+use crate::infra::lsp::servers::Purpose;
 use crate::models::symbol::Language;
 
 /// What ty is told through `workspace/configuration`, under the `ty` section
 /// it asks for. Its `initializationOptions` take the same options without
 /// that section and warn about any other key, so none are sent.
-pub(super) fn python_settings(filter: &FileFilter) -> Value {
+pub(super) fn python_settings(purpose: Purpose, filter: &FileFilter) -> Value {
     let root = filter.root();
     // A project narrows `src` to what it type-checks, often leaving its tests
     // out, and ty searches for references there alone, with nothing in the
@@ -26,6 +27,13 @@ pub(super) fn python_settings(filter: &FileFilter) -> Value {
         "exclude": exclude,
         "respect-ignore-files": false,
     } });
+    let mut environment = serde_json::Map::new();
+    // ty reads no member used in code it takes not to run, which is what another
+    // operating system's is. Asked about symbols it assumes none. Its
+    // diagnostics would then be of code the project's own check does not read.
+    if purpose == Purpose::Symbols {
+        environment.insert("python-platform".into(), "all".into());
+    }
     // Left to itself ty takes `$VIRTUAL_ENV` before the project's `.venv`, and
     // a daemon's is whichever project started it. A value given here overrides
     // the project's own ty configuration, so one that names an environment is
@@ -33,8 +41,9 @@ pub(super) fn python_settings(filter: &FileFilter) -> Value {
     if ty_environment(root).is_none()
         && let Some(interpreter) = venv_python(root)
     {
-        configuration["environment"] = json!({ "python": interpreter.to_string_lossy() });
+        environment.insert("python".into(), interpreter.to_string_lossy().into());
     }
+    configuration["environment"] = environment.into();
     json!({ "ty": { "configuration": configuration } })
 }
 
@@ -44,18 +53,20 @@ mod tests {
 
     use super::*;
 
-    fn environment(root: &Path) -> Value {
-        python_settings(&FileFilter::new(root))["ty"]["configuration"]["environment"].clone()
+    fn interpreter_given(root: &Path) -> Value {
+        let settings = python_settings(Purpose::Symbols, &FileFilter::new(root));
+        settings["ty"]["configuration"]["environment"]["python"].clone()
     }
 
     #[test]
     fn the_projects_environment_is_handed_over_unless_its_configuration_names_one() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(environment(dir.path()), Value::Null);
+        let given = || interpreter_given(dir.path());
+        assert_eq!(given(), Value::Null);
 
         let interpreter = super::super::discovery::tests::make_venv(dir.path(), ".venv");
         assert_eq!(
-            environment(dir.path())["python"],
+            given(),
             json!(interpreter.canonicalize().unwrap().to_string_lossy())
         );
 
@@ -64,6 +75,6 @@ mod tests {
             "[tool.ty.environment]\npython = \"envs/dev\"\n",
         )
         .unwrap();
-        assert_eq!(environment(dir.path()), Value::Null);
+        assert_eq!(given(), Value::Null);
     }
 }

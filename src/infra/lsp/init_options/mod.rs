@@ -7,6 +7,7 @@
 use serde_json::Value;
 
 use crate::infra::file_filter::FileFilter;
+use crate::infra::lsp::servers::ServerId;
 use crate::models::symbol::Language;
 
 mod csharp;
@@ -61,12 +62,12 @@ pub fn init_options(language: Language, filter: &FileFilter) -> Option<Value> {
 
 /// What the server is answered when it asks for its configuration: its
 /// `initializationOptions`, for a server that reads one payload either way.
-pub fn settings(language: Language, filter: &FileFilter) -> Option<Value> {
-    match language {
-        Language::Python => Some(python::python_settings(filter)),
+pub fn settings(server: ServerId, filter: &FileFilter) -> Option<Value> {
+    match server.language {
+        Language::Python => Some(python::python_settings(server.purpose, filter)),
         // Asked for by section, which `ServerConfiguration::resolve` fills.
         Language::Rust => None,
-        _ => init_options(language, filter),
+        language => init_options(language, filter),
     }
 }
 
