@@ -23,7 +23,7 @@ use super::diagnostic_pull::PROJECT_METHOD;
 use super::{GivenProjects, IndexingEvent, LspClient, ProjectScope};
 use crate::error::LspError;
 use crate::infra::cargo_workspaces::{CargoWorkspace, CargoWorkspaces, MANIFEST, manifests};
-use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER, ServerConfiguration};
+use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER};
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::lsp::{IndexingDegradation, path_to_uri};
 
@@ -257,7 +257,7 @@ impl LspClient {
     }
 
     fn rust_analyzer_options(&self) -> Value {
-        ServerConfiguration::resolve(self.server(), &self.root, &self.config)
+        self.resolved_configuration()
             .settings
             .get(RUST_ANALYZER)
             .cloned()

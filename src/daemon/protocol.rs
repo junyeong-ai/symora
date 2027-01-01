@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::infra::environment::Environment;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub jsonrpc: String,
@@ -15,6 +17,10 @@ pub struct Request {
     /// request before doing any of its work.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub instance: Option<String>,
+    /// What the sending command runs in, with its first request on a
+    /// connection: it holds for the rest of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment: Option<Environment>,
 }
 
 impl Request {
@@ -26,6 +32,7 @@ impl Request {
             params,
             timeout_ms: None,
             instance: None,
+            environment: None,
         }
     }
 }

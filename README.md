@@ -307,7 +307,7 @@ extra-paths = ["packages/core/src"]
 - 섹션 이름은 `symora doctor`가 출력하는 `language` 값입니다.
 - `settings`와 `initialization_options`는 기본값에 합쳐집니다. 배열은 통째로 바뀝니다.
 - 프로젝트 설정에 같은 언어의 섹션이 있으면 사용자 설정의 그 섹션은 쓰지 않습니다.
-- 서버 설정을 바꾸면 다음 요청부터 적용됩니다. 가상 환경을 새로 만들었을 때는 `symora daemon restart --project`를 실행하세요.
+- 서버 설정을 바꾸면 다음 요청부터 적용됩니다. 서버는 자신을 띄운 명령의 환경 변수로 실행됩니다. `GOOS`나 `VIRTUAL_ENV`처럼 서버가 읽는 변수를 바꿨을 때는 `symora daemon restart --project`를 실행하세요.
 - 잘못된 설정은 적용하지 않고 응답의 `config_errors`로 알립니다.
 
 </details>

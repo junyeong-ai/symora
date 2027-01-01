@@ -4,6 +4,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use crate::error::LspError;
+use crate::infra::environment::Environment;
 use crate::models::config::{ServerOverride, ServerTier};
 use crate::models::symbol::Language;
 
@@ -116,15 +117,16 @@ pub struct ServerConfig {
 pub struct ServerLaunch {
     pub command: PathBuf,
     pub args: Vec<String>,
-    pub env: BTreeMap<String, String>,
+    pub environment: Environment,
 }
 
 impl ServerConfig {
+    /// How to start the server for the running command, in its environment.
     pub fn launch(&self, root: &Path) -> Result<ServerLaunch, LspError> {
         Ok(ServerLaunch {
             command: self.resolve(root)?,
             args: self.args.clone(),
-            env: self.env.clone(),
+            environment: Environment::current().with(&self.env),
         })
     }
 
@@ -181,7 +183,7 @@ impl ServerConfig {
         let launch = ServerLaunch {
             command: path,
             args: vec![self.version_arg.to_string()],
-            env: self.env.clone(),
+            environment: Environment::current().with(&self.env),
         };
         let output = run_with_timeout(&launch, root, self.init_timeout())?;
         if !output.status.success() {
@@ -244,19 +246,16 @@ fn resolve_command(command: &str, root: &Path) -> Result<PathBuf, Vec<PathBuf>> 
         };
     }
 
-    let dirs = search_path(std::env::var_os("PATH"), well_known_dirs(), root);
+    let environment = Environment::current();
+    let dirs = search_path(environment.get("PATH"), well_known_dirs(&environment), root);
     search_dirs(command, &dirs)
 }
 
 /// The directories a command is looked for in: `PATH`'s, then the
 /// well-known ones it lacks, each relative one taken under `root`.
-fn search_path(
-    path: Option<std::ffi::OsString>,
-    well_known: Vec<PathBuf>,
-    root: &Path,
-) -> Vec<PathBuf> {
+fn search_path(path: Option<&str>, well_known: Vec<PathBuf>, root: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = path
-        .map(|path| std::env::split_paths(&path).collect())
+        .map(|path| std::env::split_paths(path).collect())
         .unwrap_or_default();
     for dir in well_known {
         if !dirs.contains(&dir) {
@@ -282,13 +281,13 @@ fn search_dirs(command: &str, dirs: &[PathBuf]) -> Result<PathBuf, Vec<PathBuf>>
 /// Fixed, version-free directories where language servers commonly land
 /// outside the inherited `PATH`. Deliberately no globbing: a `*` over a
 /// version manager's tree (nvm/pyenv/asdf) picks an arbitrary toolchain.
-fn well_known_dirs() -> Vec<PathBuf> {
+fn well_known_dirs(environment: &Environment) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = match Platform::current() {
         Platform::MacOS => vec!["/opt/homebrew/bin".into(), "/usr/local/bin".into()],
         Platform::Linux => vec!["/usr/local/bin".into(), "/usr/bin".into()],
         Platform::Windows => vec![],
     };
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+    if let Some(home) = environment.get("HOME").map(PathBuf::from) {
         dirs.push(home.join(".local/bin"));
         dirs.push(home.join(".cargo/bin"));
     }
@@ -332,12 +331,12 @@ fn not_found_hint(install: &str) -> String {
          command = \"/absolute/path\" under [lsp.servers.<language>] in \
          .symora/config.toml"
     );
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    if let Some(home) = Environment::current().get("HOME").map(PathBuf::from)
         && home.join(".nvm").is_dir()
     {
         hint.push_str(
-            ". nvm detected: nvm-managed binaries are not on the daemon's PATH — point \
-             [lsp.servers.<language>] command at the binary under \
+            ". nvm detected: nvm-managed binaries are on PATH only in a shell that loads \
+             nvm — point [lsp.servers.<language>] command at the binary under \
              ~/.nvm/versions/node/<version>/bin",
         );
     }
@@ -363,11 +362,11 @@ fn run_with_timeout(
     let mut command = Command::new(&launch.command);
     command
         .args(&launch.args)
-        .envs(&launch.env)
         .current_dir(root)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    launch.environment.give_to(&mut command);
     #[cfg(unix)]
     crate::infra::fd_limit::restore_for_child(&mut command);
     let mut child = command.spawn().ok()?;
@@ -1296,7 +1295,7 @@ mod tests {
         std::fs::create_dir_all(root.path().join("node_modules/.bin")).unwrap();
         let bin = fake_executable(&root.path().join("node_modules/.bin"), "local-ls");
         let path = std::env::join_paths(["node_modules/.bin", "/usr/bin"]).unwrap();
-        let dirs = search_path(Some(path), vec!["/opt/bin".into()], root.path());
+        let dirs = search_path(path.to_str(), vec!["/opt/bin".into()], root.path());
         assert_eq!(
             dirs,
             [

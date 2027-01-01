@@ -9,6 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::infra::environment::Environment;
+
 /// Interpreter inside a virtualenv, platform-correct layout.
 fn venv_interpreter(venv_root: &Path) -> PathBuf {
     if cfg!(windows) {
@@ -42,18 +44,16 @@ fn is_executable_interpreter(path: &Path) -> bool {
 /// (never a bare directory check):
 ///
 /// 1. `$VIRTUAL_ENV` — accepted only when it canonicalizes *inside* the
-///    project root. The daemon inherits its environment once at boot and
-///    serves many projects; an unscoped `VIRTUAL_ENV` would leak one
-///    project's interpreter into every other project's server.
+///    project root: a shell keeps one active while it moves between projects.
 /// 2. `<root>/.venv`
 /// 3. `<root>/venv`
 ///
 /// Subpackage venvs are deliberately not searched: picking one of many
 /// is picking arbitrarily.
-pub fn venv_python(root: &Path) -> Option<PathBuf> {
+pub fn venv_python(root: &Path, environment: &Environment) -> Option<PathBuf> {
     let canonical_root = root.canonicalize().ok()?;
 
-    if let Some(env_venv) = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from)
+    if let Some(env_venv) = environment.get("VIRTUAL_ENV").map(PathBuf::from)
         && let Ok(canonical_venv) = env_venv.canonicalize()
         && canonical_venv.starts_with(&canonical_root)
     {
@@ -102,8 +102,8 @@ pub fn interpreter_of(path: PathBuf) -> PathBuf {
 /// exists there. [`venv_python`] hands it to a server only inside the
 /// project root; outside it, it is what a server left to choose for itself
 /// may take, so its installs are evidence about that choice, never proof.
-pub fn virtual_env_python() -> Option<PathBuf> {
-    let venv = std::env::var_os("VIRTUAL_ENV").map(PathBuf::from)?;
+pub fn virtual_env_python(environment: &Environment) -> Option<PathBuf> {
+    let venv = PathBuf::from(environment.get("VIRTUAL_ENV")?);
     let interpreter = venv_interpreter(&venv);
     is_executable_interpreter(&interpreter).then_some(interpreter)
 }
@@ -364,7 +364,7 @@ pub(super) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let interpreter = make_venv(dir.path(), ".venv");
         assert_eq!(
-            venv_python(dir.path()),
+            venv_python(dir.path(), &Environment::of_process()),
             Some(interpreter.canonicalize().unwrap_or(interpreter))
         );
     }
@@ -375,7 +375,7 @@ pub(super) mod tests {
         let dot = make_venv(dir.path(), ".venv");
         make_venv(dir.path(), "venv");
         assert_eq!(
-            venv_python(dir.path()),
+            venv_python(dir.path(), &Environment::of_process()),
             Some(dot.canonicalize().unwrap_or(dot))
         );
     }
@@ -384,14 +384,14 @@ pub(super) mod tests {
     fn empty_venv_dir_is_declined() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join(".venv")).unwrap();
-        assert_eq!(venv_python(dir.path()), None);
+        assert_eq!(venv_python(dir.path(), &Environment::of_process()), None);
     }
 
     #[test]
     fn venv_as_plain_file_is_declined() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(".venv"), "not a venv").unwrap();
-        assert_eq!(venv_python(dir.path()), None);
+        assert_eq!(venv_python(dir.path(), &Environment::of_process()), None);
     }
 
     #[test]
@@ -570,6 +570,12 @@ pub(super) mod tests {
 
     #[test]
     fn missing_root_yields_none() {
-        assert_eq!(venv_python(Path::new("/definitely/not/a/root")), None);
+        assert_eq!(
+            venv_python(
+                Path::new("/definitely/not/a/root"),
+                &Environment::of_process()
+            ),
+            None
+        );
     }
 }

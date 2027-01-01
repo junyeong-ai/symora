@@ -5,12 +5,13 @@
 //! published version. So what may use a module is read off the `go.mod` files.
 //! `go mod edit` reads them, and one it cannot read builds nothing.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use futures::StreamExt;
 use serde::Deserialize;
 
+use super::environment::Environment;
 use super::file_filter::FileFilter;
 
 pub const MANIFEST: &str = "go.mod";
@@ -33,7 +34,7 @@ pub struct GoModule {
 /// The `go` command as a language server runs it: with the environment the
 /// server was given.
 #[derive(Debug, Clone)]
-pub struct GoCommand(pub BTreeMap<String, String>);
+pub struct GoCommand(pub Environment);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -62,9 +63,10 @@ impl GoCommand {
     /// What `go` prints when run with `args` in `directory`; `None` where it
     /// fails.
     pub async fn run(&self, directory: &Path, args: &[&str]) -> Option<String> {
-        let output = tokio::process::Command::new("go")
+        let mut command = tokio::process::Command::new("go");
+        self.0.give_to(command.as_std_mut());
+        let output = command
             .args(args)
-            .envs(&self.0)
             .current_dir(directory)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -85,9 +87,8 @@ impl GoCommand {
 
     /// The same command in the workspace of a `go.work` file.
     pub fn in_workspace(&self, file: &Path) -> Self {
-        let mut environment = self.0.clone();
-        environment.insert("GOWORK".to_string(), file.display().to_string());
-        Self(environment)
+        let file = ("GOWORK".to_string(), file.display().to_string());
+        Self(self.0.clone().with([(&file.0, &file.1)]))
     }
 
     /// The directories of the modules the workspace around `directory` joins;

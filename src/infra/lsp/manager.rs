@@ -13,6 +13,7 @@ use super::limit::{Command, ServerLimit};
 use super::servers::{self, ServerConfig, ServerId, ServerLaunch};
 use super::watch::{Batch, Markers, RawEvent, WorkspaceWatcher};
 use crate::error::{LspError, UnreadInput};
+use crate::infra::environment::{self, Environment};
 use crate::models::symbol::Language;
 
 /// Whom a pool's servers answer, which decides what keeping them takes.
@@ -452,11 +453,15 @@ impl LspManager {
         self: &Arc<Self>,
         server: ServerId,
     ) -> Result<Arc<LspClient>, LspError> {
+        let environment = match self.peek_client(server) {
+            Some(client) => client.environment(),
+            None => Environment::current(),
+        };
         if let Err(e) = self.shutdown_client(server).await {
             tracing::warn!("Error shutting down the {server} before restart: {e}");
         }
         tracing::info!("{server} restarting");
-        self.client_of(server).await
+        environment::scope(environment, self.client_of(server)).await
     }
 
     pub async fn shutdown_all(&self) {

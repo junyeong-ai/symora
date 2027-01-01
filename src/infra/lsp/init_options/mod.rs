@@ -6,6 +6,7 @@
 
 use serde_json::Value;
 
+use crate::infra::environment::Environment;
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::servers::ServerId;
 use crate::models::symbol::Language;
@@ -30,11 +31,15 @@ pub use discovery::{
     venv_python, virtual_env_python,
 };
 
-pub fn init_options(language: Language, filter: &FileFilter) -> Option<Value> {
+pub fn init_options(
+    language: Language,
+    filter: &FileFilter,
+    environment: &Environment,
+) -> Option<Value> {
     match language {
         Language::Kotlin => Some(kotlin::kotlin_init_options(filter.root())),
         Language::Rust => Some(rust::rust_init_options()),
-        Language::Java => Some(java::java_init_options(filter)),
+        Language::Java => Some(java::java_init_options(filter, environment)),
         Language::Go => Some(go::go_init_options(filter)),
         Language::CSharp => Some(csharp::csharp_init_options(filter)),
         Language::Ruby => Some(ruby::ruby_init_options(filter)),
@@ -62,12 +67,12 @@ pub fn init_options(language: Language, filter: &FileFilter) -> Option<Value> {
 
 /// What the server is answered when it asks for its configuration: its
 /// `initializationOptions`, for a server that reads one payload either way.
-pub fn settings(server: ServerId, filter: &FileFilter) -> Option<Value> {
+pub fn settings(server: ServerId, filter: &FileFilter, environment: &Environment) -> Option<Value> {
     match server.language {
-        Language::Python => Some(python::python_settings(server.purpose, filter)),
+        Language::Python => Some(python::python_settings(server.purpose, filter, environment)),
         // Asked for by section, which `ServerConfiguration::resolve` fills.
         Language::Rust => None,
-        language => init_options(language, filter),
+        language => init_options(language, filter, environment),
     }
 }
 
@@ -188,10 +193,10 @@ mod tests {
         ];
         for lang in supported {
             assert!(
-                init_options(lang, &filter).is_some(),
+                init_options(lang, &filter, &Environment::of_process()).is_some(),
                 "expected init options for {lang:?}",
             );
         }
-        assert!(init_options(Language::Unknown, &filter).is_none());
+        assert!(init_options(Language::Unknown, &filter, &Environment::of_process()).is_none());
     }
 }
