@@ -334,7 +334,8 @@ async fn rename(
 
 /// The server's edits and those it leaves out: of what a Python member overrides
 /// or is overridden by ([`family_of`]), of the other declarations of a name
-/// ([`add_alternatives`]) and of the entries of `__all__` ([`exports_of`]).
+/// ([`add_alternatives`]) and of the strings that name it, in `__all__`
+/// ([`exports_of`]) or in what makes its value ([`repeated_names`]).
 async fn whole_rename(
     app: &App,
     loc: &ParsedLocation,
@@ -393,11 +394,28 @@ async fn whole_rename(
             Location::point(change.file.clone(), at.line + 1, at.character + 1)
         })
     });
-    let exports = exports_of(lsp, app.root(), places).await?;
-    for (file, name) in family.super_uses.into_iter().chain(exports) {
+    let places: Vec<Location> = places.collect();
+    let exports = exports_of(lsp, app.root(), places.iter().cloned()).await?;
+    let strings = exports.into_iter().chain(repeated_names(&places));
+    for (file, name) in family.super_uses.into_iter().chain(strings) {
         write_over(renamed, file, &name, new_name);
     }
     Ok((answer, family.kept))
+}
+
+/// The strings that give what is declared at one of `places` its name once more.
+fn repeated_names(places: &[Location]) -> Vec<(PathBuf, WrittenName)> {
+    let files: BTreeSet<&PathBuf> = places.iter().map(|at| &at.file).collect();
+    let mut repeated = Vec::new();
+    for file in files {
+        let content = std::fs::read_to_string(file).unwrap_or_default();
+        let in_file = places.iter().filter(|at| at.file == *file);
+        let names = PythonModule::read(&content)
+            .into_iter()
+            .flat_map(|module| module.repeated_at(in_file.clone().map(|at| (at.line, at.column))));
+        repeated.extend(names.map(|name| (file.clone(), name)));
+    }
+    repeated
 }
 
 /// Add to `renamed` the edits of the other declarations of the name `old_name`
