@@ -14,8 +14,10 @@ use crate::cli::left_out::left_out_hints;
 use crate::cli::overrides::{Family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{Cutting, FileChangeOutput, Section};
-use crate::cli::utils::{SymbolResolution, find_named_at_position, line_addressed_symbol};
-use crate::cli::{OutputError, ParsedLocation};
+use crate::cli::utils::{
+    SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
+};
+use crate::cli::{ErrorCode, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::WrittenName;
@@ -84,7 +86,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     let (answer, kept) = match rename(app, &loc, &args.new_name).await {
         Ok(renamed) => renamed,
         Err(e) => {
-            ctx.print_error(e);
+            ctx.print_error(refused_by_server(e, &args.location));
             return Ok(());
         }
     };
@@ -195,6 +197,26 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// A rename the server answers with a reason not to: clangd's of a macro, gopls's
+/// of a method an interface asks for. No protocol code stands for that, so what
+/// none of them explains is taken as the reason.
+fn refused_by_server(error: LspError, location: &str) -> OutputError {
+    let classified = OutputError::from(&error);
+    match error {
+        LspError::ServerError { message, .. } if classified.code == ErrorCode::Internal => {
+            OutputError::unsupported(format!(
+                "The language server refuses this rename: {message}"
+            ))
+            .with_hint(format!(
+                "Nothing was changed. Where the reason names no rename to make instead, edit \
+                     the uses by hand: symora refs -- {}",
+                shell_arg(location)
+            ))
+        }
+        _ => classified,
+    }
 }
 
 /// Where the line of `loc` writes the name of the one declaration on it. One
