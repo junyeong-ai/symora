@@ -5,6 +5,7 @@ pub mod import_aliases;
 pub mod line_starts;
 pub mod module_exports;
 pub mod module_imports;
+pub mod names;
 pub mod pattern;
 pub mod python_exports;
 pub mod supertypes;
@@ -18,6 +19,7 @@ pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
 pub use module_exports::module_export;
 pub use module_imports::{ModuleImport, module_imports, names_in};
+pub use names::can_hold_name;
 pub use python_exports::PythonModule;
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, SuperUse, WrittenName, python_protocols, super_uses,

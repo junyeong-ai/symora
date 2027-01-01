@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use clap::Args;
@@ -13,19 +13,21 @@ use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
 use crate::cli::overrides::{Family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
-use crate::cli::response::{Cutting, FileChangeOutput, Section};
+use crate::cli::response::disclosure::name_some;
+use crate::cli::response::{Cutting, FileChangeOutput, LocationOutput, Section};
 use crate::cli::utils::{
     SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
 };
 use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
-use crate::infra::ast::WrittenName;
+use crate::infra::ast::{PythonModule, WrittenName, can_hold_name};
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
 };
-use crate::models::symbol::{Language, Location};
+use crate::models::symbol::{Language, Location, Symbol};
+use crate::services::symbols::SymbolExtractor;
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
@@ -80,10 +82,19 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         false => declared_on(app, loc).await?,
     };
 
+    if let Some(refusal) = refuse_unwritable_name(&loc, &args.new_name, app.root())? {
+        ctx.print_error(refusal);
+        return Ok(());
+    }
     let old_name = get_symbol_name_at_position(app, &loc).await;
 
     let (answer, kept) = match rename(app, &loc, &args.new_name).await {
-        Ok(renamed) => renamed,
+        Ok((answer, mut kept)) => {
+            let taken = (answer.data.as_ref())
+                .and_then(|renamed| taken_hint(app.root(), renamed, &args.new_name));
+            kept.extend(taken);
+            (answer, kept)
+        }
         Err(e) => {
             ctx.print_error(refused_by_server(e, &ctx.relative_path(&loc.file), &loc));
             return Ok(());
@@ -198,6 +209,26 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     Ok(())
 }
 
+/// ty and tsc write any text they are given over the name and its uses.
+fn refuse_unwritable_name(
+    loc: &ParsedLocation,
+    new_name: &str,
+    root: &Path,
+) -> Result<Option<OutputError>> {
+    let language = Language::from_path(&loc.file);
+    let content = std::fs::read_to_string(&loc.file)?;
+    let holds = can_hold_name(&content, language, (loc.line, loc.column), new_name);
+    Ok((!holds).then(|| {
+        OutputError::invalid(format!(
+            "{language:?} does not take `{new_name}` for the name at {}:{}:{}",
+            LocationOutput::from_path(&loc.file, loc.line, loc.column, root).file,
+            loc.line,
+            loc.column
+        ))
+        .with_hint("Nothing was changed. Pass one identifier that is no reserved word")
+    }))
+}
+
 /// A rename the server answers with a reason not to: clangd's of a macro, gopls's
 /// of a method an interface asks for. No protocol code stands for that, so what
 /// none of them explains is taken as the reason.
@@ -300,6 +331,60 @@ async fn rename(
         write_over(renamed, file, &name, new_name);
     }
     Ok((answer, family.kept))
+}
+
+/// A hint of where `new_name` already names something the renamed symbol would
+/// share a scope with: another declaration beside it, or for one no type holds,
+/// a declaration or a Python import at the top of a file that uses it. Python
+/// runs whichever comes last and says nothing of it. A local variable is not
+/// looked for.
+fn taken_hint(root: &Path, renamed: &RenameResult, new_name: &str) -> Option<String> {
+    let mut sources = Vec::new();
+    for change in &renamed.changes {
+        let Ok(content) = std::fs::read_to_string(&change.file) else {
+            continue;
+        };
+        let language = Language::from_path(&change.file);
+        let declared = SymbolExtractor::shared().extract(&change.file, &content, language);
+        sources.push((&change.file, content, declared));
+    }
+    let declared = || sources.iter().flat_map(|(_, _, declared)| declared);
+    let (renamed, named): (Vec<&Symbol>, Vec<&Symbol>) = declared()
+        .filter(|symbol| symbol.name == new_name || renamed.edits(&symbol.location))
+        .partition(|symbol| symbol.name != new_name);
+    let is_global = renamed.iter().any(|symbol| symbol.scope().is_none());
+    let mut taken = Vec::new();
+    for (file, content, _) in &sources {
+        let at = LocationOutput::from_path(file, 1, 1, root).file;
+        let beside = named.iter().filter(|symbol| {
+            symbol.location.file == **file
+                && (renamed.iter()).any(|renamed| {
+                    // A C++ namespace goes on from one file to the next.
+                    renamed.scope() == symbol.scope()
+                        && (renamed.container.is_none() || renamed.location.file == **file)
+                })
+        });
+        let lines: Vec<String> = beside
+            .map(|symbol| format!("{at}:{}", symbol.location.line))
+            .collect();
+        let is_imported = || {
+            is_global
+                && Language::from_path(file) == Language::Python
+                && PythonModule::read(content).is_some_and(|module| module.binds(new_name))
+        };
+        match lines.is_empty() {
+            false => taken.extend(lines),
+            true if is_imported() => taken.push(at),
+            true => {}
+        }
+    }
+    (!taken.is_empty()).then(|| {
+        format!(
+            "`{new_name}` already names something else where the renamed symbol is declared or \
+             used: {}. After the rename one hides the other there",
+            name_some(&taken)
+        )
+    })
 }
 
 /// Add the edit that writes `new_name` over `name` in `file`, where the server
@@ -425,6 +510,67 @@ async fn get_symbol_name_at_position(app: &App, loc: &ParsedLocation) -> Option<
 mod tests {
     use super::*;
     use crate::cli::errors::ErrorCode;
+
+    /// One name hides another only in a scope they share: beside the renamed
+    /// declaration, and for a global in each file that takes it.
+    #[test]
+    fn a_new_name_something_else_has_in_the_same_scope_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, content: &str| {
+            std::fs::write(dir.path().join(name), content).unwrap();
+        };
+        write(
+            "core.py",
+            "def fetch(): ...\ndef load(): ...\nclass A:\n    def go(self): ...\n    \
+             def run(self): ...\nclass B:\n    def stop(self): ...\n",
+        );
+        write(
+            "use.py",
+            "from core import fetch\nfrom json import load, dump\n",
+        );
+        write(
+            "lib.rs",
+            "fn fetch() {}\nmod tests {\n    fn load() {}\n}\nfn dump() {}\n",
+        );
+        write("core.h", "namespace n { void fetch(); }\n");
+        write(
+            "core.cpp",
+            "namespace n { void load(); }\nnamespace m { void dump(); }\nauto f = n::fetch;\n",
+        );
+        let told = |new_name: &str, edited: &[(&str, u32, u32)]| {
+            let mut renamed = RenameResult::default();
+            for (file, line, column) in edited {
+                let name = WrittenName {
+                    name: "old".to_string(),
+                    line: *line,
+                    column: *column,
+                };
+                write_over(&mut renamed, dir.path().join(file), &name, new_name);
+            }
+            let hint = taken_hint(dir.path(), &renamed, new_name);
+            hint.map(|hint| {
+                hint.split(": ")
+                    .nth(1)
+                    .unwrap()
+                    .split(". ")
+                    .next()
+                    .unwrap()
+                    .to_string()
+            })
+        };
+        let global = [("core.py", 1, 5), ("use.py", 1, 18)];
+        assert_eq!(told("load", &global).unwrap(), "core.py:2, use.py");
+        assert_eq!(told("dump", &global).unwrap(), "use.py");
+        assert_eq!(told("stop", &global), None);
+        assert_eq!(told("run", &[("core.py", 4, 9)]).unwrap(), "core.py:5");
+        assert_eq!(told("stop", &[("core.py", 4, 9)]), None);
+        assert_eq!(told("load", &[("core.py", 4, 9)]), None);
+        assert_eq!(told("load", &[("lib.rs", 1, 4)]), None);
+        assert_eq!(told("dump", &[("lib.rs", 1, 4)]).unwrap(), "lib.rs:5");
+        let in_namespace = [("core.h", 1, 20), ("core.cpp", 3, 13)];
+        assert_eq!(told("load", &in_namespace).unwrap(), "core.cpp:1");
+        assert_eq!(told("dump", &in_namespace), None);
+    }
 
     /// A server that renames the name itself has it edited once.
     #[test]
