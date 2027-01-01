@@ -222,7 +222,7 @@ A failure exits non-zero and prints this to stdout. `hint` is there only when yo
 | `--symbol 'Class/method'` · `'*/method'` | Declarations matching the path |
 | `--symbol 'Svc[class]'` | Only that kind among declarations sharing a name |
 
-- `def`, `hover`, `typedef` and `rename` read a missing column as column 1, so give them one.
+- `def`, `hover` and `typedef` read a missing column as column 1, so give them one. `rename` takes a line alone only where it declares one symbol.
 - When a name matches several declarations, `edit` refuses and lists where each one is.
 - A Rust `impl` and a Swift or Dart `extension` have kind `impl`: `Circle[impl]` names those blocks, not the type.
 

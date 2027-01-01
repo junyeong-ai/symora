@@ -9,11 +9,12 @@ use crate::app::App;
 use crate::cli::analysis::anchor_at;
 use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::exports::exports_of;
+use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
 use crate::cli::overrides::{Family, family_of};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::{CoverageGap, FileChangeOutput};
-use crate::cli::utils::find_named_at_position;
+use crate::cli::utils::{SymbolResolution, find_named_at_position, line_addressed_symbol};
 use crate::cli::{OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
@@ -26,7 +27,8 @@ use crate::models::symbol::{Language, Location};
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
-    /// File path with position (file:line[:column])
+    /// The symbol's position (file:line:column), or the line that declares it
+    /// alone (file:line)
     pub location: String,
 
     /// New name for the symbol
@@ -75,6 +77,10 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         .transpose()?;
     let ctx = &app.output;
     let loc = ParsedLocation::parse(&args.location)?.resolve(Some(app.root()))?;
+    let loc = match loc.column_explicit {
+        true => loc,
+        false => declared_on(app, loc).await?,
+    };
 
     let old_name = get_symbol_name_at_position(app, &loc).await;
 
@@ -177,6 +183,31 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Where the line of `loc` writes the name of the one declaration on it. One
+/// around the line is not taken: a rename is not what a line in a body asks of
+/// the function that holds it.
+async fn declared_on(app: &App, loc: ParsedLocation) -> Result<ParsedLocation> {
+    let options = FindSymbolsOptions::default().with_depth(10);
+    let declared = declared_at_line(app, &loc.file, options, loc.line).await?;
+    let refusal = match line_addressed_symbol(&declared.symbols, loc.line) {
+        SymbolResolution::Match(symbol) if symbol.location.line == loc.line => {
+            return Ok(ParsedLocation {
+                column: symbol.location.column,
+                ..loc
+            });
+        }
+        SymbolResolution::Ambiguous(several) => {
+            let names: Vec<&str> = several.iter().map(|symbol| symbol.name.as_str()).collect();
+            format!("declares multiple symbols ({})", names.join(", "))
+        }
+        _ => "declares no symbol".to_string(),
+    };
+    let at = format!("{}:{}", app.output.relative_path(&loc.file), loc.line);
+    Err(OutputError::invalid(format!("{at} {refusal}"))
+        .with_hint("Pass the column the name to rename starts at (file:line:column)")
+        .into())
 }
 
 /// The edits that rename what is at `loc`, and hints of what they leave with
