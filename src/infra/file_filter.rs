@@ -98,16 +98,43 @@ pub struct FileFilter {
     inner: Arc<Policy>,
 }
 
-/// The files a [`FileFilter`] was read from, each with when it was last written:
-/// `None` for one that is not there, or was written while the policy was read.
-pub struct PolicySources(Vec<(PathBuf, Option<SystemTime>)>);
+/// What a [`FileFilter`] judged by, to tell later whether it would judge alike.
+pub struct PolicySources {
+    root: PathBuf,
+    /// The ignore files, each with when it was last written: `None` for one that
+    /// is not there, or was written while the policy was read.
+    ignore_files: Vec<(PathBuf, Option<SystemTime>)>,
+    index: Option<(PathBuf, Option<SystemTime>)>,
+    /// [`FileFilter::kept_files`].
+    kept: Vec<PathBuf>,
+}
 
 impl PolicySources {
-    /// Whether the policy may be another one now. A nested `.gitignore` that
-    /// was not there is not noticed: short of a negation, it leaves out more.
-    pub fn have_changed(&self) -> bool {
-        (self.0.iter()).any(|(path, written)| last_written(path) != *written)
+    /// Whether none was written since, nor a repository made around the root. A
+    /// nested `.gitignore` that was not there is not noticed: short of a
+    /// negation, it leaves out more.
+    pub fn stand(&self) -> bool {
+        let index = git::index_of(&self.root).map(|index| {
+            let at = last_written(&index);
+            (index, at)
+        });
+        index == self.index && self.ignore_files.iter().all(stands)
     }
+
+    /// Whether these judge as `now` does, which was read since: git writes its
+    /// index for every commit, and few change what is read. If so, `now` is what
+    /// the index is compared with from here on.
+    pub fn judge_as(&mut self, now: Self) -> bool {
+        let alike = self.ignore_files.iter().all(stands) && self.kept == now.kept;
+        if alike {
+            self.index = now.index;
+        }
+        alike
+    }
+}
+
+fn stands((file, written): &(PathBuf, Option<SystemTime>)) -> bool {
+    last_written(file) == *written
 }
 
 /// The matchers and per-directory cache backing [`FileFilter`]. Shared by every
@@ -154,6 +181,14 @@ enum Verdict {
     ByDefaultName,
 }
 
+#[derive(PartialEq, Eq)]
+enum Judged {
+    Read,
+    /// Read only because git tracks it.
+    Kept,
+    LeftOut,
+}
+
 impl FileFilter {
     /// Build the ignore policy for `root` — a point-in-time snapshot of the
     /// tree's ignore-source files (see the type doc); rebuild after they change.
@@ -189,40 +224,36 @@ impl FileFilter {
         &self.inner.root
     }
 
-    /// What the answers so far were read from.
+    /// What the answers so far were judged by.
     pub fn sources(&self) -> PolicySources {
         let policy = &self.inner;
-        let mut files = vec![
-            policy.root.join(".gitignore"),
-            policy.root.join(".symora").join("ignore"),
-        ];
-        files.extend(git::index_of(&policy.root));
+        let kept = self.kept_files();
+        let written = |file: PathBuf| {
+            let at = last_written(&file).filter(|at| *at < policy.created);
+            (file, at)
+        };
         let nested = policy.gitignore_cache.lock().unwrap();
-        files.extend(
-            (nested.iter())
-                .filter(|(dir, rules)| rules.is_some() && **dir != policy.root)
-                .map(|(dir, _)| dir.join(".gitignore")),
-        );
-        let written = |file: &PathBuf| last_written(file).filter(|at| *at < policy.created);
-        PolicySources(
-            (files.into_iter())
-                .map(|file| (file.clone(), written(&file)))
+        let nested = (nested.iter())
+            .filter(|(dir, rules)| rules.is_some() && **dir != policy.root)
+            .map(|(dir, _)| dir.join(".gitignore"));
+        PolicySources {
+            root: policy.root.clone(),
+            ignore_files: [".gitignore", ".symora/ignore"]
+                .map(|name| policy.root.join(name))
+                .into_iter()
+                .chain(nested)
+                .map(written)
                 .collect(),
-        )
+            index: git::index_of(&policy.root).map(written),
+            kept,
+        }
     }
 
-    /// The files with one of `extensions` that are read for being tracked, under
-    /// a hidden name.
-    pub fn tracked_hidden_files(&self, extensions: &[&str]) -> Vec<PathBuf> {
+    /// The files that are read only because git tracks them.
+    pub fn kept_files(&self) -> Vec<PathBuf> {
         let policy = &self.inner;
-        let tracked = policy.tracked.get_or_init(|| Tracked::under(&policy.root));
-        let is_hidden = |file: &Path| {
-            (file.strip_prefix(&policy.root))
-                .is_ok_and(|rel| rel.components().any(is_hidden_component))
-        };
-        (tracked.files.iter())
-            .filter(|file| has_extension(file, extensions) && is_hidden(file))
-            .filter(|file| !policy.is_ignored(file, false))
+        (policy.tracked().files.iter())
+            .filter(|file| policy.judge(file, false) == Judged::Kept)
             .cloned()
             .collect()
     }
@@ -341,18 +372,22 @@ impl FileFilter {
 
 impl Policy {
     fn is_ignored(&self, path: &Path, is_dir: bool) -> bool {
+        self.judge(path, is_dir) == Judged::LeftOut
+    }
+
+    fn judge(&self, path: &Path, is_dir: bool) -> Judged {
         let Ok(rel) = path.strip_prefix(&self.root) else {
-            return false; // outside the project — not ours to judge
+            return Judged::Read; // outside the project — not ours to judge
         };
         if rel.as_os_str().is_empty() {
-            return false; // the root itself
+            return Judged::Read; // the root itself
         }
 
         if rel
             .components()
             .any(|component| matches!(component.as_os_str().to_str(), Some(".git" | ".symora")))
         {
-            return true;
+            return Judged::LeftOut;
         }
 
         // Walk the path's elements from the shallowest down to the leaf. The
@@ -365,23 +400,24 @@ impl Policy {
         let components: Vec<Component<'_>> = rel.components().collect();
         let last = components.len().saturating_sub(1);
         let mut element = self.root.clone();
+        let mut judged = Judged::Read;
         let mut only_tracked = false;
         for (depth, component) in components.iter().enumerate() {
             element.push(component);
             match self.verdict(&element, depth < last || is_dir) {
-                Verdict::LeftOut => return true,
-                Verdict::Read if !only_tracked => {}
-                _ if !self.is_tracked(&element) => return true,
+                Verdict::LeftOut => return Judged::LeftOut,
+                Verdict::Read if !only_tracked => continue,
+                _ if !self.tracked().holds(&element) => return Judged::LeftOut,
                 Verdict::UnlessTracked => only_tracked = true,
                 Verdict::Read | Verdict::ByDefaultName => {}
             }
+            judged = Judged::Kept;
         }
-        false
+        judged
     }
 
-    fn is_tracked(&self, element: &Path) -> bool {
-        let tracked = self.tracked.get_or_init(|| Tracked::under(&self.root));
-        tracked.holds(element)
+    fn tracked(&self) -> &Tracked {
+        self.tracked.get_or_init(|| Tracked::under(&self.root))
     }
 
     /// [`Self::verdict_of`], with directory verdicts memoized so a directory's

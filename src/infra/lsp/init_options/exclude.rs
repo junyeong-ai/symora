@@ -38,7 +38,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::infra::file_filter::{DEFAULT_IGNORE_PATTERNS, FileFilter};
+use crate::infra::file_filter::{DEFAULT_IGNORE_PATTERNS, FileFilter, has_extension};
 
 /// Exclude globs projecting [`FileFilter::is_ignored`] into the glob form a
 /// language server's `exclude` expects. A name-only ignore becomes `**/<name>`
@@ -114,14 +114,18 @@ pub(super) fn lsp_exclude_globs(filter: &FileFilter) -> Vec<String> {
 /// out.
 pub(super) fn tracked_hidden_globs(filter: &FileFilter, extensions: &[&str]) -> Vec<String> {
     let root = filter.root();
-    let files = filter.tracked_hidden_files(extensions);
+    let files = filter.kept_files();
     let hidden = |path: &Path| {
         (path.components()).any(|part| part.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
     };
     let within = |path: &Path| path.to_string_lossy().replace('\\', "/");
     let mut directories = BTreeSet::new();
     let mut globs = Vec::new();
-    for file in files.iter().filter_map(|file| file.strip_prefix(root).ok()) {
+    let files = (files.iter())
+        .filter(|file| has_extension(file, extensions))
+        .filter_map(|file| file.strip_prefix(root).ok())
+        .filter(|file| hidden(file));
+    for file in files {
         let above = file
             .ancestors()
             .skip(1)

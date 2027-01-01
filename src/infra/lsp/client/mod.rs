@@ -19,6 +19,7 @@ use super::protocol::{
 use super::transport::{Intake, Transport, write_notification, write_request, write_response};
 use super::watch::{Backlog, FileChange, WATCHED_FILES_METHOD, WatchRegistry};
 use crate::error::LspError;
+use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::path_to_uri;
 use crate::models::symbol::Language;
 
@@ -580,15 +581,24 @@ impl LspClient {
         self.intake.untaken_since(since)
     }
 
-    /// Whether the server was started under ignore rules that are others now, so
-    /// that it leaves out files symora reads, which no answer of its own shows.
-    pub async fn is_under_old_ignore_rules(&self) -> bool {
+    /// Go along with a change of which files are the project's, in its ignore
+    /// rules or in what git tracks. `false` where this server cannot, since it
+    /// was started with exclusions that are others now: it would leave out files
+    /// symora reads, which no answer of its own shows.
+    pub async fn follows_ignore_rules(&self) -> bool {
         let mut started_with = self.configuration.lock().await;
-        let Some(started) = started_with.as_ref() else {
-            return false;
+        let Some(started) = started_with.as_mut() else {
+            return true;
         };
-        if !started.may_be_outdated() {
-            return false;
+        if started.ignore_sources.stand() {
+            return true;
+        }
+        let root = self.root.clone();
+        let now = tokio::task::spawn_blocking(move || FileFilter::new(root).sources())
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        if started.ignore_sources.judge_as(now) {
+            return true;
         }
         let (language, root, config) = (self.language, self.root.clone(), self.config.clone());
         let now = tokio::task::spawn_blocking(move || {
@@ -596,11 +606,16 @@ impl LspClient {
         })
         .await
         .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-        let is_same = now.says_the_same_as(started);
-        if is_same {
-            *started_with = Some(now);
+        if !now.says_the_same_as(started) {
+            return false;
         }
-        !is_same
+        *started = now;
+        bump_content_generation();
+        self.clang_builds.outdate();
+        self.held_projects.outdate();
+        self.joined_modules.outdate();
+        self.linked_projects.outdate();
+        true
     }
 
     /// Check if server is running

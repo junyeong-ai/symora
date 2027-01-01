@@ -16,7 +16,7 @@ pub const RUST_ANALYZER: &str = "rust-analyzer";
 pub struct ServerConfiguration {
     pub initialization_options: Option<Value>,
     pub settings: Value,
-    ignore_sources: PolicySources,
+    pub ignore_sources: PolicySources,
 }
 
 impl ServerConfiguration {
@@ -49,11 +49,6 @@ impl ServerConfiguration {
             settings,
             ignore_sources: filter.sources(),
         }
-    }
-
-    /// Whether the ignore rules it was resolved under may be others now.
-    pub fn may_be_outdated(&self) -> bool {
-        self.ignore_sources.have_changed()
     }
 
     pub fn says_the_same_as(&self, other: &Self) -> bool {

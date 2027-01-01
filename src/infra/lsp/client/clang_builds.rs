@@ -62,12 +62,16 @@ struct Opened {
 }
 
 impl ClangBuilds {
+    pub(super) fn outdate(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn note(&self, changes: &[FileChange]) {
         let concerns = |change: &FileChange| {
             change.kind != PathKind::File || has_extension(&change.path, Language::Cpp.extensions())
         };
         if changes.iter().any(concerns) {
-            self.changes.fetch_add(1, Ordering::AcqRel);
+            self.outdate();
         }
     }
 
