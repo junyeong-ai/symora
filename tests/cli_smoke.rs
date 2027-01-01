@@ -2824,8 +2824,7 @@ fn a_deletes_dangling_references_stand_where_the_delete_leaves_them() {
 /// A call chain runs between functions, methods and constructors, so finding
 /// none to a class or a variable, or from one, says nothing of reaching it:
 /// the endpoint reads `not_callable`. Finding none to a function shows no more
-/// than that, and the answer names where to ask instead. This fake names no
-/// outgoing calls, so no chain is found from anywhere.
+/// than that, and the answer names where to ask instead.
 #[cfg(unix)]
 #[test]
 fn a_call_path_not_found_says_what_that_leaves_open() {
@@ -2862,14 +2861,14 @@ fn a_call_path_not_found_says_what_that_leaves_open() {
         "{from_a_class}"
     );
 
-    let function = path(&["a.py:12", "--to", "a.py:8"]);
+    let function = path(&["a.py:8", "--to", "a.py:12"]);
     assert_eq!(function["found"], false, "{function}");
     assert!(function.get("target_status").is_none(), "{function}");
     assert!(
         function["hints"][0]
             .as_str()
             .unwrap()
-            .ends_with("symora callers --from-references -- 'a.py:8:5'"),
+            .ends_with("symora callers --from-references -- 'a.py:12:5'"),
         "{function}"
     );
 }

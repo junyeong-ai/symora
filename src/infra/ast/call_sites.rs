@@ -18,20 +18,21 @@ use tree_sitter::Node;
 use super::module_exports::parse_module;
 use crate::models::symbol::Language;
 
-/// Whether [`called_names`] has a rule for `language`.
-pub fn reads_calls(language: Language) -> bool {
-    matches!(
-        language,
-        Language::Python | Language::TypeScript | Language::JavaScript | Language::Cpp
-    )
-}
-
 /// The 1-indexed line and Unicode-scalar column of every name `content`
 /// calls: `f` in `f(x)`, `Circle` in `shapes.Circle(2.0)`, in `Box[int](x)`, in
-/// `new shapes.Circle()` and in `<shapes.Circle />`. `None` where no rule for
-/// `language` is written, or the file does not parse.
+/// `new shapes.Circle()`, in `<shapes.Circle />` and among the arguments of a Rust
+/// macro. `None` where no rule for `language` is written, or the file does not
+/// parse.
 pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u32)>> {
-    if !reads_calls(language) {
+    let is_read = matches!(
+        language,
+        Language::Python
+            | Language::TypeScript
+            | Language::JavaScript
+            | Language::Cpp
+            | Language::Rust
+    );
+    if !is_read {
         return None;
     }
     let tree = parse_module(content, language)?;
@@ -41,10 +42,12 @@ pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u
         let name = match node.kind() {
             "call" => (node.child_by_field_name("function")).and_then(python_callee),
             "call_expression" => node.child_by_field_name("function").and_then(last_callee),
+            "token_tree" => before_arguments(content, node),
             "new_expression" => (node.child_by_field_name("constructor")).and_then(last_callee),
-            "jsx_opening_element" | "jsx_self_closing_element" => {
-                node.child_by_field_name("name").and_then(last_callee)
-            }
+            "jsx_opening_element" | "jsx_self_closing_element" => (node
+                .child_by_field_name("name"))
+            .filter(|name| !is_markup(content, *name))
+            .and_then(last_callee),
             _ => None,
         };
         called.extend(name.map(|name| scalar_start(content, name)));
@@ -54,16 +57,34 @@ pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u
     Some(called)
 }
 
-/// The name a TypeScript, JavaScript or C++ expression calls: itself, or the
+/// Whether an element of this `name` is the page's own, as `<div>`, and no component:
+/// JSX tells the two apart by a small first letter.
+fn is_markup(content: &str, name: Node) -> bool {
+    name.kind() == "identifier"
+        && content[name.byte_range()].starts_with(|first: char| first.is_ascii_lowercase())
+}
+
+/// The name right before `arguments` in parentheses, which a macro is given as no
+/// more than its tokens: `f` in `assert!(f(1))`, and neither `vec` in `vec!(1)` nor
+/// `f` in `fn f()`.
+fn before_arguments<'a>(content: &str, arguments: Node<'a>) -> Option<Node<'a>> {
+    let name = arguments.prev_sibling()?;
+    let declares = name.prev_sibling().is_some_and(|word| word.kind() == "fn");
+    let is_call = content[arguments.byte_range()].starts_with('(') && name.kind() == "identifier";
+    (is_call && !declares).then_some(name)
+}
+
+/// The name a TypeScript, JavaScript, C++ or Rust expression calls: itself, or the
 /// last one of an access or a qualified name.
 fn last_callee(function: Node) -> Option<Node> {
     let last = match function.kind() {
         "identifier" | "field_identifier" | "property_identifier" => return Some(function),
         "member_expression" => function.child_by_field_name("property"),
         "field_expression" => function.child_by_field_name("field"),
-        "qualified_identifier" | "template_function" | "template_method" => {
+        "qualified_identifier" | "scoped_identifier" | "template_function" | "template_method" => {
             function.child_by_field_name("name")
         }
+        "generic_function" => function.child_by_field_name("function"),
         "non_null_expression" | "parenthesized_expression" => function.named_child(0),
         _ => None,
     };
@@ -144,7 +165,7 @@ mod tests {
                        run(run);\n\
                        const a = new shapes.Circle(2);\n\
                        a.grow!(1);\n\
-                       const b = <Panel><a.Item value={run} /></Panel>;\n\
+                       const b = <Panel><a.Item value={run} /><div /></Panel>;\n\
                        type T = Circle;\n";
         assert_eq!(
             called_in(content, Language::TypeScript),
@@ -164,6 +185,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_rust_name_is_called_among_a_macro_s_arguments_too() {
+        let content = "fn f() { run(1); a::run::<u8>(2); s.go(3); }\n\
+                       fn g() { assert!(s.ok(run(4)), \"run(5)\"); vec!(1); m! { fn run() {} } }\n";
+        assert_eq!(
+            called_in(content, Language::Rust),
+            [(1, 10), (1, 21), (1, 37), (2, 20), (2, 23)],
+            "run, a::run, s.go, s.ok and run"
+        );
+    }
+
     /// The column is counted in Unicode scalars, as a server's position is
     /// decoded, not in the bytes before the name.
     #[test]
@@ -173,6 +205,6 @@ mod tests {
 
     #[test]
     fn a_language_without_a_rule_is_not_read() {
-        assert!(called_names("fn main() { f(); }\n", Language::Rust).is_none());
+        assert!(called_names("func main() { f() }\n", Language::Go).is_none());
     }
 }

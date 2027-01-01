@@ -2,22 +2,30 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use futures::future::try_join_all;
+
 use crate::error::LspError;
-use crate::infra::ast::{called_names, reads_calls};
-use crate::infra::lsp::LspFeature;
+use crate::infra::ast::{called_names, module_imports};
 use crate::infra::lsp::protocol::{
     CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
 };
+use crate::infra::lsp::{LspClient, LspFeature};
 use crate::models::lsp::{CallHierarchyItem, Indexed, path_to_uri};
-use crate::models::symbol::{Language, Location, Symbol, SymbolKind, enclosing_callable};
+use crate::models::symbol::{
+    Language, Location, Symbol, SymbolKind, enclosing_callable, symbols_over,
+};
 use crate::services::symbols::SymbolExtractor;
 
-use super::beyond::{Declared, beyond};
+use super::beyond::{Declared, beyond, identifier_at};
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{GivenUses, UsesOf, give_uses, references};
+use super::projects::{
+    CONCURRENT_QUESTIONS, GivenUses, UsesOf, definitions, give_uses, references,
+};
 use super::service::{DefaultLspService, ensure_indexed};
+
+const PREPARE: &str = "textDocument/prepareCallHierarchy";
 
 pub(super) async fn incoming_calls(
     service: &DefaultLspService,
@@ -85,7 +93,7 @@ async fn call_hierarchy(
                 });
 
                 let items: Option<Vec<LspCallHierarchyItem>> = client
-                    .request("textDocument/prepareCallHierarchy", Some(prepare_params))
+                    .request(PREPARE, Some(prepare_params))
                     .await
                     .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, feature))?;
 
@@ -140,7 +148,7 @@ async fn call_hierarchy(
                     // A hierarchy leaves functions out with nothing to say so: tsc's
                     // (7.1.2) one without a name, as `{ start: () => 1 }` holds, and
                     // one asked about at an overload, and clangd's every macro.
-                    if callers.is_empty() && reads_calls(Language::from_path(&file)) {
+                    if callers.is_empty() && counts_calls_alone(Language::from_path(&file)) {
                         let answered = references(&client, &file, position, false).await?;
                         add_callers(&mut callers, &answered, &mut conv);
                     }
@@ -178,37 +186,157 @@ async fn call_hierarchy(
                         None => None,
                     };
 
-                    Ok(indexing.finish(
-                        calls
-                            .unwrap_or_default()
-                            .into_iter()
-                            .map(|c| {
-                                let location = uri_range_to_location(
-                                    &c.to.uri,
-                                    &c.to.selection_range,
-                                    &mut conv,
-                                );
-                                CallHierarchyItem {
-                                    name: c.to.name,
-                                    kind: convert_symbol_kind(c.to.kind, &location.file),
-                                    location,
-                                    call_site: c
-                                        .from_ranges
-                                        .first()
-                                        .map(|r| uri_range_to_location(&uri, r, &mut conv)),
-                                }
-                            })
-                            .collect(),
-                    ))
+                    let mut counted = Vec::new();
+                    let mut callees = Vec::new();
+                    for call in calls.unwrap_or_default() {
+                        let sites = (call.from_ranges.iter())
+                            .map(|range| uri_range_to_location(&uri, range, &mut conv));
+                        let sites: Vec<Location> = sites.collect();
+                        let callee = CallHierarchyItem {
+                            call_site: sites.first().cloned(),
+                            ..item_of(call.to, &mut conv)
+                        };
+                        counted.extend(sites.into_iter().map(|site| (callee.name.clone(), site)));
+                        callees.push(callee);
+                    }
+                    let asked = Location::point(file.clone(), line, column);
+                    let left_out = calls_beside(&counted, &asked, &content);
+                    for asked in left_out.chunks(CONCURRENT_QUESTIONS) {
+                        let called = asked
+                            .iter()
+                            .map(|at| callee_at(&client, &file, &content, *at));
+                        for callee in try_join_all(called).await?.into_iter().flatten() {
+                            let is_known =
+                                |known: &CallHierarchyItem| known.location.is_at(&callee.location);
+                            if !callees.iter().any(is_known) {
+                                callees.push(callee);
+                            }
+                        }
+                    }
+                    Ok(indexing.finish(callees))
                 }
             }
         })
         .await
 }
 
-/// Add to `callers` the functions `uses` lie in. rust-analyzer and gopls count
-/// any use in a function as a call from it. ty and tsc count calls alone, and
-/// one that lies in no function as its module's.
+fn item_of(item: LspCallHierarchyItem, conv: &mut PositionConverter) -> CallHierarchyItem {
+    let location = uri_range_to_location(&item.uri, &item.selection_range, conv);
+    CallHierarchyItem {
+        name: item.name,
+        kind: convert_symbol_kind(item.kind, &location.file),
+        location,
+        call_site: None,
+    }
+}
+
+/// Where the function `asked` for calls something beside the `counted` calls, as
+/// its source has them. A hierarchy leaves calls out with nothing to say so:
+/// rust-analyzer's (1.101.0) those among a macro's arguments and all in a function
+/// its build leaves out, tsc's (7.1.2) those of a function without a name of its
+/// own, and clangd's those of a macro.
+fn calls_beside(
+    counted: &[(String, Location)],
+    asked: &Location,
+    content: &str,
+) -> Vec<(u32, u32)> {
+    let language = Language::from_path(&asked.file);
+    let Some(called) = called_names(content, language) else {
+        return Vec::new();
+    };
+    let symbols = SymbolExtractor::shared().extract(&asked.file, content, language);
+    let over = symbols_over(&symbols, asked.line, Some(asked.column));
+    let Some(own) = over.into_iter().find(|symbol| symbol.location.is_at(asked)) else {
+        return Vec::new();
+    };
+    // clangd has what a macro calls be called where the macro is.
+    let is_counted = |line, column| {
+        let name = identifier_at(content, (line, column));
+        (counted.iter())
+            .any(|(called, site)| site.spans(line, column) && name == Some(called.as_str()))
+    };
+    let is_left_out = |&(line, column): &(u32, u32)| {
+        // One in a function inside this one is that one's.
+        let runs_in = enclosing_callable(&symbols, line, Some(column));
+        own.location.spans(line, column)
+            && runs_in.is_none_or(|runs_in| runs_in.location.spans(asked.line, asked.column))
+            && !is_counted(line, column)
+    };
+    let mut places: Vec<(u32, u32)> = called.into_iter().filter(is_left_out).collect();
+    places.sort();
+    places
+}
+
+/// What is called at a 1-indexed line and Unicode-scalar column of `file`: as the
+/// server names it, or else the declaration in the project that it leads to. One
+/// inside a function is a parameter or a local, and no function of its own, and an
+/// import is of a module that is not there.
+async fn callee_at(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    (line, column): (u32, u32),
+) -> Result<Option<CallHierarchyItem>, LspError> {
+    let encoding = client.position_encoding().await;
+    let params = serde_json::json!({
+        "textDocument": { "uri": path_to_uri(file) },
+        "position": to_lsp_position(line, column, content, encoding),
+    });
+    let call_site = Some(Location::point(file.to_path_buf(), line, column));
+    let named: Option<Vec<LspCallHierarchyItem>> = match client.request(PREPARE, Some(params)).await
+    {
+        Ok(named) => named,
+        Err(LspError::ServerError { .. }) => None,
+        Err(error) => return Err(error),
+    };
+    if let Some(item) = named.into_iter().flatten().next() {
+        let mut conv = PositionConverter::new(encoding);
+        return Ok(Some(CallHierarchyItem {
+            call_site,
+            ..item_of(item, &mut conv)
+        }));
+    }
+    let leads = definitions(client, file, content, (line, column)).await?;
+    let source = ProjectSource::of(client.root());
+    let Some(location) = leads.into_iter().next().filter(|to| source.holds(&to.file)) else {
+        return Ok(None);
+    };
+    let Ok(declaring) = tokio::fs::read_to_string(&location.file).await else {
+        return Ok(None);
+    };
+    let language = Language::from_path(&location.file);
+    let symbols = SymbolExtractor::shared().extract(&location.file, &declaring, language);
+    let over = symbols_over(&symbols, location.line, Some(location.column));
+    let (listed, around): (Vec<&Symbol>, Vec<&Symbol>) =
+        (over.into_iter()).partition(|symbol| symbol.location.is_at(&location));
+    let kind = (listed.first()).map_or(SymbolKind::Function, |symbol| symbol.kind);
+    let is_local = around.iter().any(|symbol| symbol.kind.is_callable());
+    let is_imported = module_imports(&declaring, language, |_| true)
+        .iter()
+        .any(|import| import.lines.contains(&location.line));
+    if is_imported || is_local && !listed.iter().any(|symbol| symbol.kind.is_callable()) {
+        return Ok(None);
+    }
+    let name = identifier_at(&declaring, (location.line, location.column));
+    Ok(name.map(|name| CallHierarchyItem {
+        name: name.to_string(),
+        kind,
+        location,
+        call_site,
+    }))
+}
+
+/// Whether the call hierarchy of `language`'s server holds no function that uses
+/// another without calling it. rust-analyzer's and gopls's do.
+fn counts_calls_alone(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Python | Language::TypeScript | Language::JavaScript | Language::Cpp
+    )
+}
+
+/// Add to `callers` the functions `uses` lie in. ty and tsc count a call that
+/// lies in no function as its module's.
 fn add_callers(
     callers: &mut Vec<CallHierarchyItem>,
     uses: &[LspLocation],
@@ -226,7 +354,9 @@ fn add_callers(
             let content = std::fs::read_to_string(&call.file).unwrap_or_default();
             Source {
                 symbols: SymbolExtractor::shared().extract(&call.file, &content, language),
-                calls: called_names(&content, language),
+                calls: counts_calls_alone(language)
+                    .then(|| called_names(&content, language))
+                    .flatten(),
             }
         });
         if (source.calls.as_ref()).is_some_and(|calls| !calls.contains(&(call.line, call.column))) {
