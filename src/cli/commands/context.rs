@@ -517,8 +517,10 @@ async fn fetch_types(
 ) -> Section<TypeInfoOutput> {
     match lsp.goto_type_definition(file, line, column).await {
         Ok(answer) => {
-            let mut items = Vec::with_capacity(answer.data.len());
-            for type_loc in &answer.data {
+            // A server can give a function's own declaration as its type.
+            let others = (answer.data.iter()).filter(|at| !at.covers(file, line, column));
+            let mut items = Vec::new();
+            for type_loc in others {
                 let type_symbols = lsp
                     .find_symbols(&type_loc.file, FindSymbolsOptions::default())
                     .await
