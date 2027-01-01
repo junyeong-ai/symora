@@ -1,21 +1,22 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
+use crate::infra::ast::called_names;
 use crate::infra::lsp::LspFeature;
 use crate::infra::lsp::protocol::{
     CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
 };
 use crate::models::lsp::{CallHierarchyItem, Indexed, path_to_uri};
-use crate::models::symbol::{Language, Symbol, enclosing_callable};
+use crate::models::symbol::{Language, Location, Symbol, SymbolKind, enclosing_callable};
 use crate::services::symbols::SymbolExtractor;
 
+use super::beyond::{Declared, beyond};
 use super::converters::*;
-use super::crates::elsewhere;
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{GivenUses, UsesOf, give_uses};
+use super::projects::{GivenUses, UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn incoming_calls(
@@ -120,6 +121,7 @@ async fn call_hierarchy(
                     let mut callers: Vec<CallHierarchyItem> = calls
                         .unwrap_or_default()
                         .into_iter()
+                        .filter(|c| !is_gone(&c.from.uri))
                         .map(|c| {
                             let location = uri_range_to_location(
                                 &c.from.uri,
@@ -137,8 +139,17 @@ async fn call_hierarchy(
                             }
                         })
                         .collect();
-                    for other in elsewhere(&client, &file, &content, (line, column)).await? {
-                        add_callers(&mut callers, &other.uses, &mut conv);
+                    let at = (line, column);
+                    if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
+                        let answered = references(&client, &file, position, false).await?;
+                        let more = beyond(&client, &declared, &answered).await?;
+                        // rust-analyzer's references count the functions a
+                        // `#[cfg]` keeps out of its build, and its hierarchy none.
+                        if declared.language() == Language::Rust {
+                            add_callers(&mut callers, &answered, &mut conv);
+                        }
+                        add_callers(&mut callers, &more.uses, &mut conv);
+                        given.left_out.extend(more.left_out);
                     }
                     given
                         .left_out
@@ -184,37 +195,61 @@ async fn call_hierarchy(
         .await
 }
 
-/// Add to `callers` the functions `uses` lie in. The hierarchy answers for the
-/// crate a declaration is read in wherever it is asked, and counts any use in a
-/// function as a call from it, so the callers in another crate are read off the
-/// uses there.
+/// Add to `callers` the functions `uses` lie in. rust-analyzer and gopls count
+/// any use in a function as a call from it. ty counts calls alone, and one that
+/// lies in no function as its module's.
 fn add_callers(
     callers: &mut Vec<CallHierarchyItem>,
     uses: &[LspLocation],
     conv: &mut PositionConverter,
 ) {
-    let mut declared: HashMap<PathBuf, Vec<Symbol>> = HashMap::new();
+    struct Source {
+        symbols: Vec<Symbol>,
+        calls: Option<HashSet<(u32, u32)>>,
+    }
+    let mut read: HashMap<PathBuf, Source> = HashMap::new();
     for found in uses {
         let call = convert_location(found, conv);
-        let symbols = declared.entry(call.file.clone()).or_insert_with(|| {
+        let language = Language::from_path(&call.file);
+        let source = read.entry(call.file.clone()).or_insert_with(|| {
             let content = std::fs::read_to_string(&call.file).unwrap_or_default();
-            SymbolExtractor::shared().extract(&call.file, &content, Language::Rust)
+            Source {
+                symbols: SymbolExtractor::shared().extract(&call.file, &content, language),
+                calls: called_names(&content, language),
+            }
         });
-        let Some(caller) = enclosing_callable(symbols, call.line, Some(call.column)) else {
+        if (source.calls.as_ref()).is_some_and(|calls| !calls.contains(&(call.line, call.column))) {
             continue;
+        }
+        let caller = match enclosing_callable(&source.symbols, call.line, Some(call.column)) {
+            Some(caller) => (caller.name.clone(), caller.kind, caller.location.clone()),
+            None if language == Language::Python => {
+                let module = python_module_name(&call.file);
+                (
+                    module,
+                    SymbolKind::Module,
+                    Location::point(call.file.clone(), 1, 1),
+                )
+            }
+            None => continue,
         };
-        let at = &caller.location;
-        let is_known = callers.iter().any(|known| {
-            let known = &known.location;
-            (&known.file, known.line, known.column) == (&at.file, at.line, at.column)
-        });
-        if !is_known {
+        let (name, kind, location) = caller;
+        if !callers.iter().any(|known| known.location.is_at(&location)) {
             callers.push(CallHierarchyItem {
-                name: caller.name.clone(),
-                kind: caller.kind,
-                location: at.clone(),
+                name,
+                kind,
+                location,
                 call_site: Some(call),
             });
         }
     }
+}
+
+/// What ty calls the module `file` is: by its directory where it is a package.
+fn python_module_name(file: &Path) -> String {
+    let named = match file.file_stem() {
+        Some(stem) if stem == "__init__" => file.parent().and_then(Path::file_name),
+        stem => stem,
+    };
+    named.unwrap_or_default().to_string_lossy().into_owned()
 }

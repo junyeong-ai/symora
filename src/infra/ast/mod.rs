@@ -1,5 +1,7 @@
 pub mod call_sites;
+pub mod class_patterns;
 pub mod grammar;
+pub mod import_aliases;
 pub mod line_starts;
 pub mod module_exports;
 pub mod module_imports;
@@ -7,9 +9,12 @@ pub mod pattern;
 pub mod python_exports;
 pub mod supertypes;
 pub mod test_regions;
+pub mod unread_names;
 
 pub use call_sites::called_names;
+pub use class_patterns::{class_of_attribute, declares_attribute, pattern_keywords};
 pub use grammar::grammar;
+pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
 pub use module_exports::module_export;
 pub use module_imports::{ModuleImport, module_imports, names_in};
@@ -19,3 +24,4 @@ pub use supertypes::{
     supertypes_of_member, supertypes_of_type,
 };
 pub use test_regions::{has_test_regions, test_regions};
+pub use unread_names::unread_names;

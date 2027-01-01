@@ -98,7 +98,7 @@ pub(super) async fn give_uses(
             let sources = FileFilter::for_paths(client.root(), given.left_out)
                 .discover_files(client.language().extensions())
                 .files;
-            files = files_whose_text(&sources, move |text| names.may_be_in(text)).await;
+            files = files_matching(&sources, move |_, text| names.may_be_in(text)).await;
         }
         return Ok(GivenUses {
             waited: given.waited,
@@ -123,8 +123,9 @@ pub(super) async fn give_uses(
         if unseen.is_empty() {
             break;
         }
-        let spells = move |text: &str| unseen.iter().any(|name| spells_identifier(text, name));
-        let spelling = files_whose_text(&beyond, spells).await;
+        let spells =
+            move |_: &Path, text: &str| unseen.iter().any(|name| spells_identifier(text, name));
+        let spelling = files_matching(&beyond, spells).await;
         if !loader.load(spelling).await? {
             break;
         }
@@ -151,7 +152,7 @@ pub(super) async fn hold_declarations(
     query: &str,
 ) -> Result<Option<IndexingDegradation>, LspError> {
     let words = NameWords::of(query);
-    let spells = move |text: &str| words.are_spelled_in(text);
+    let spells = move |_: &Path, text: &str| words.are_spelled_in(text);
     if !client.searches_loaded_projects().await {
         let indexed = client.index_builds().await?.waited;
         let unlinked = client.unlinked_packages().await?;
@@ -161,12 +162,12 @@ pub(super) async fn hold_declarations(
         let sources = FileFilter::for_paths(client.root(), unlinked)
             .discover_files(Language::Rust.extensions())
             .files;
-        let spelling = files_whose_text(&sources, spells).await;
+        let spelling = files_matching(&sources, spells).await;
         return Ok((!spelling.is_empty()).then_some(IndexingDegradation::Partial));
     }
     let beyond = client.hold_projects().await?;
     let mut loader = Loader::new(client, max_file_size);
-    let spelling = files_whose_text(&beyond, spells).await;
+    let spelling = files_matching(&beyond, spells).await;
     loader.load(spelling).await?;
     let is_short = !loader.shortfall().await.is_empty();
     Ok(is_short.then_some(IndexingDegradation::Partial))
@@ -180,18 +181,18 @@ fn not_given(files: Vec<PathBuf>) -> Vec<LeftOut> {
     }
 }
 
-/// Those of `files` whose text `matches`. The size cap is left to the
-/// [`Loader`]: a file over it is a gap in the answer only where it matches.
-pub(super) async fn files_whose_text(
+/// Those of `files` that `matches`, given each and its text. The size cap is left
+/// to the [`Loader`]: a file over it is a gap in the answer only where it does.
+pub(super) async fn files_matching(
     files: &[PathBuf],
-    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
+    matches: impl Fn(&Path, &str) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
     let scan = scan(
         files.to_vec(),
         u64::MAX,
         crate::infra::deadline::current(),
         move |matching: &mut Vec<PathBuf>, file, text| {
-            if matches(text) {
+            if matches(file, text) {
                 matching.push(file.to_path_buf());
             }
         },
@@ -424,6 +425,21 @@ pub(super) async fn definitions(
     let mut converter = PositionConverter::new(encoding);
     let located = |location| convert_location(location, &mut converter);
     Ok(named.iter().map(located).collect())
+}
+
+/// The references a server gives for what is at a wire position of `file`.
+pub(super) async fn references(
+    client: &LspClient,
+    file: &Path,
+    position: Position,
+    include_declaration: bool,
+) -> Result<Vec<LspLocation>, LspError> {
+    let params = serde_json::json!({
+        "textDocument": { "uri": path_to_uri(file) },
+        "position": position,
+        "context": { "includeDeclaration": include_declaration }
+    });
+    parse_location_response(client.request(REFERENCES, Some(params)).await?)
 }
 
 struct Loader<'a> {

@@ -20,6 +20,7 @@ use serde_json::Value;
 
 mod common;
 mod isolated_daemon;
+mod marked_uses;
 
 use common::symora;
 use isolated_daemon::IsolatedDaemon;
@@ -59,6 +60,17 @@ fn find_identifier(path: &Path, ident: &str, occurrence: usize) -> (u32, u32) {
         "identifier '{ident}' occurrence {occurrence} not found in {}",
         path.display()
     );
+}
+
+/// The 1-indexed Unicode-scalar column `word` first stands at in `line`.
+fn word_column(line: &str, word: &str) -> usize {
+    let is_part = |c: char| c.is_alphanumeric() || c == '_';
+    let (at, _) = (line.match_indices(word))
+        .find(|(at, _)| {
+            !line[..*at].ends_with(is_part) && !line[at + word.len()..].starts_with(is_part)
+        })
+        .unwrap_or_else(|| panic!("no `{word}` in {line}"));
+    line[..at].chars().count() + 1
 }
 
 fn run_in_fixture(args: &[String]) -> Value {
@@ -183,9 +195,13 @@ fn runs_with(server: &str, version: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-/// A scratch git repository holding `files`.
+/// A scratch git repository holding `files`, under a name without the leading
+/// dot a temporary directory has by default: gopls reads no package below one.
 fn repository(files: &[(&str, &str)]) -> tempfile::TempDir {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("repository")
+        .tempdir()
+        .unwrap();
     let status = Command::new("git")
         .args(["init", "-q"])
         .current_dir(dir.path())
@@ -1981,4 +1997,57 @@ fn an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar() {
     let mut chosen = Vec::new();
     rows(&selected["items"], &mut chosen);
     assert_eq!(impls(&chosen), [7, 13], "{selected}");
+}
+
+/// Hold one language's server to its sample (see [`marked_uses`]).
+fn assert_marked_uses(
+    language: &str,
+    comment: &'static str,
+    confirms: bool,
+    prepare: impl Fn(&Path),
+) {
+    let repo = repository(&[]);
+    let session = Session::new(&format!("marked_uses_{language}"), repo.path());
+    let sample = marked_uses::Sample::read(language, comment, confirms);
+    marked_uses::assert_every_use_is_answered(&session, &sample, prepare);
+}
+
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_marked_use_is_answered_in_python() {
+    if ty_on_path() {
+        assert_marked_uses("python", "#", true, |_| {});
+    }
+}
+
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_marked_use_is_answered_in_typescript() {
+    if tsc_on_path() {
+        assert_marked_uses("typescript", "//", false, |_| {});
+    }
+}
+
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_marked_use_is_answered_in_rust() {
+    if rust_analyzer_on_path() {
+        assert_marked_uses("rust", "//", true, |_| {});
+    }
+}
+
+#[test]
+#[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_marked_use_is_answered_in_go() {
+    if gopls_on_path() {
+        assert_marked_uses("go", "//", false, |_| {});
+    }
+}
+
+#[test]
+#[ignore = "requires clangd; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_marked_use_is_answered_in_cpp() {
+    if clangd_on_path() {
+        assert_marked_uses("cpp", "//", false, marked_uses::write_compile_commands);
+    }
 }
