@@ -5,6 +5,7 @@
 //! read here; where they lead is asked of the server.
 
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,10 +14,12 @@ use super::LspClient;
 use super::tsc_projects::source_extensions;
 use crate::infra::ast::{ModuleImport, module_imports};
 use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::lsp::protocol::FileChangeType;
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::symbol::Language;
 
 const MANIFEST: &str = "package.json";
+const NODE_MODULES: &str = "node_modules";
 
 /// A package of the workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -125,12 +128,47 @@ impl WorkspacePackage {
         let is_installed = holder
             .directory
             .components()
-            .any(|component| component.as_os_str() == "node_modules");
+            .any(|component| component.as_os_str() == NODE_MODULES);
         let is_copy = holder.name == self.name
             && holder.directory != self.directory
             && (!is_installed || holder.version == self.version);
         is_copy.then_some(holder.directory)
     }
+}
+
+/// Whether `path` is where a package is installed, or holds such places: an
+/// entry of a `node_modules` or of a scope in one, or either of the two.
+fn is_package_place(path: &Path) -> bool {
+    let begins = |name: &OsStr, with: u8| name.as_encoded_bytes().first() == Some(&with);
+    let names: Vec<&OsStr> = path.iter().collect();
+    let Some(at) = names.iter().rposition(|name| *name == NODE_MODULES) else {
+        return false;
+    };
+    match names[at + 1..] {
+        [] => true,
+        [name] => !begins(name, b'.'),
+        [scope, _] => begins(scope, b'@'),
+        _ => false,
+    }
+}
+
+/// Whether `changes` put a link where a package is installed, or may have
+/// taken one from there. What is no directory in such a place is a link. So is
+/// what left it, unless it is said to have been a directory, or a directory took
+/// its place, as an update renames the old one away.
+fn touches_package_link(changes: &[FileChange]) -> bool {
+    let is_directory_now = |path: &Path| {
+        changes.iter().any(|change| {
+            change.change == FileChangeType::Created
+                && change.kind == PathKind::Directory
+                && change.path == path
+        })
+    };
+    changes.iter().any(|change| {
+        change.kind != PathKind::Directory
+            && is_package_place(&change.path)
+            && !is_directory_now(&change.path)
+    })
 }
 
 /// The imports of `package` in the tree's files outside it.
@@ -171,6 +209,14 @@ fn read_imports(root: &Path, package: &WorkspacePackage) -> Vec<PackageImport> {
 }
 
 impl LspClient {
+    /// Whether the server would go on with a package as it was before
+    /// `changes`. tsc (7.1.2) keeps what a link led to until it is told of the
+    /// very files it read through it, and a watch reports the link alone.
+    pub fn is_outdated_by(&self, changes: &[FileChange]) -> bool {
+        matches!(self.language, Language::TypeScript | Language::JavaScript)
+            && touches_package_link(changes)
+    }
+
     /// The package `file` belongs to and the imports of it that are not known
     /// to lead to its source; `None` for a file of no named package.
     pub async fn package_imports(
@@ -215,5 +261,52 @@ impl LspClient {
         let resolution = (import.import.specifier.clone(), import.from.clone());
         let mut read = self.package_imports.read.lock().await;
         read.lead_to_source.insert(resolution);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use FileChangeType::*;
+    use PathKind::*;
+
+    #[test]
+    fn only_a_link_at_a_package_place_is_a_package_link() {
+        let touches = |changes: &[(&str, FileChangeType, PathKind)]| {
+            let changes: Vec<FileChange> = changes
+                .iter()
+                .map(|&(path, change, kind)| FileChange {
+                    path: Path::new("/w").join(path),
+                    change,
+                    kind,
+                })
+                .collect();
+            touches_package_link(&changes)
+        };
+        for place in [
+            "node_modules",
+            "node_modules/core",
+            "app/node_modules/@acme",
+            "node_modules/@acme/core",
+            "node_modules/.pnpm/core@1.0.0/node_modules/dep",
+        ] {
+            assert!(touches(&[(place, Created, File)]), "{place}");
+            assert!(touches(&[(place, Deleted, File)]), "{place}");
+            assert!(touches(&[(place, Deleted, Unknown)]), "{place}");
+            assert!(!touches(&[(place, Deleted, Directory)]), "{place}");
+            let updated = [(place, Deleted, Unknown), (place, Created, Directory)];
+            assert!(!touches(&updated), "{place}");
+            let linked = [(place, Deleted, Directory), (place, Created, File)];
+            assert!(touches(&linked), "{place}");
+        }
+        for other in [
+            "src/core",
+            "node_modules/.package-lock.json",
+            "node_modules/.bin/tsc",
+            "node_modules/core/index.js",
+            "node_modules/@acme/core/index.js",
+        ] {
+            assert!(!touches(&[(other, Created, File)]), "{other}");
+        }
     }
 }
