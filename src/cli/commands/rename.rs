@@ -22,7 +22,9 @@ use crate::cli::utils::{
 use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
-use crate::infra::ast::{PythonModule, WrittenName, can_hold_name, class_of_attribute};
+use crate::infra::ast::{
+    PythonModule, WrittenName, can_hold_name, class_of_attribute, identifier_at,
+};
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
@@ -400,7 +402,11 @@ async fn whole_rename(
     for (file, name) in family.super_uses.into_iter().chain(strings) {
         write_over(renamed, file, &name, new_name);
     }
-    Ok((answer, family.kept))
+    let mut kept = family.kept;
+    if let Some(declared) = &declared {
+        kept.extend(kept_alternatives(app, renamed, &places, &declared.name, new_name).await?);
+    }
+    Ok((answer, kept))
 }
 
 /// The strings that give what is declared at one of `places` its name once more.
@@ -416,6 +422,59 @@ fn repeated_names(places: &[Location]) -> Vec<(PathBuf, WrittenName)> {
         repeated.extend(names.map(|name| (file.clone(), name)));
     }
     repeated
+}
+
+/// A hint of the declarations of `old_name` that one of the renamed `places` may
+/// run as well and that keep it: where a value is of one of two classes, as one
+/// chosen by platform is, a call runs the method of either.
+async fn kept_alternatives(
+    app: &App,
+    renamed: &RenameResult,
+    places: &[Location],
+    old_name: &str,
+    new_name: &str,
+) -> Result<Option<String>, LspError> {
+    let named: Vec<_> = futures::stream::iter(places)
+        .map(|at| app.lsp.goto_definition(&at.file, at.line, at.column))
+        .buffered(SERVER_QUERY_CONCURRENCY)
+        .try_collect()
+        .await?;
+    let mut kept: Vec<(Location, &Location)> = Vec::new();
+    for (place, named) in places.iter().zip(named) {
+        for at in named.data.into_iter().flat_map(|named| named.candidates) {
+            let is_known = renamed.edits(&at) || kept.iter().any(|(known, _)| known.is_at(&at));
+            let spells = |content: String| {
+                identifier_at(&content, (at.line, at.column)).is_some_and(|name| name == old_name)
+            };
+            if !is_known && std::fs::read_to_string(&at.file).is_ok_and(spells) {
+                kept.push((at, place));
+            }
+        }
+    }
+    let Some((_, place)) = kept.first() else {
+        return Ok(None);
+    };
+    let shown = |at: &Location| {
+        let at = LocationOutput::from_location(at, app.root());
+        format!("{}:{}:{}", at.file, at.line, at.column)
+    };
+    let (own, outside): (Vec<_>, Vec<_>) =
+        (kept.iter()).partition(|(at, _)| at.file.starts_with(app.root()));
+    let mut declarations: Vec<String> = own.iter().map(|(at, _)| shown(at)).collect();
+    declarations.extend((!outside.is_empty()).then(|| "one outside the project".to_string()));
+    let remedy = declarations.first().filter(|_| !own.is_empty()).map(|at| {
+        format!(
+            ". Rename it too: symora rename -- {} {}",
+            shell_arg(at),
+            shell_arg(new_name)
+        )
+    });
+    Ok(Some(format!(
+        "A renamed use may run another `{old_name}` as well, which keeps its name: {}, as at {}{}",
+        name_some(&declarations),
+        shown(place),
+        remedy.unwrap_or_default()
+    )))
 }
 
 /// Add to `renamed` the edits of the other declarations of the name `old_name`
