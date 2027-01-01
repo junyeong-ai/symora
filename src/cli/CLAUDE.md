@@ -8,9 +8,9 @@ A command that goes around one of these answers about another symbol, miscounts 
 
 ## Responses
 
-- An agent runs a `next_commands` entry or hint as printed. Encode every dynamic argument with `utils::shell_arg`, put positional values after `--`, and write option values as `--flag=value`.
+- An agent runs a `next_commands` entry or hint as printed. Encode every dynamic argument with `utils::shell_arg`, put positional values after `--`, and write option values as `--flag=value`. Suggest a text search only as `utils::text_search` writes it: a bare `rg` skips hidden directories, and without a path it can wait on standard input for ever.
 - Omit what is unknown. A zero, an empty string or an empty list reads as a fact: a count not taken is absent, with a `*_status` that says why.
-- Give an answer about a symbol's uses its `left_out_hints` along with its `indexing`: `partial` alone does not say which files are not counted.
+- Give an answer about a symbol's uses the `left_out_hints` of its `Indexed::left_out` along with its `indexing`: `partial` alone does not say which files are not counted, and uses in files that are not the project's source are left out with no marker at all.
 - State what was observed, never a verdict. A static zero is not "unused", a test reference is not coverage, and a caller graph is not a risk score.
 - Declare every field that is no list before the lists: a reader may see only the head of a response.
 - Give a list that grows with the project the shared `Section` shape. The size limit can shorten nothing else, so a bare array takes the room of the lists beside it.

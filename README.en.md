@@ -173,7 +173,7 @@ flowchart LR
 | tree-sitter | `search symbols` `symbols` `edit` | Not required |
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
-- **The daemon starts by itself.** It keeps language servers running, so the second call is fast. Where no daemon can run, commands do the work themselves.
+- **The daemon starts by itself.** It keeps language servers running, so the second call is fast: up to `daemon.max_servers` of them, over all projects. Where no daemon can run, commands do the work themselves.
 - **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
 - **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
@@ -198,7 +198,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
-| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed or leads to its built declarations and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do. Without one, search the name with `rg` |
+| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed, or leads to its built declarations or to another checkout's copy and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do. Without one, search the name with `rg` |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
@@ -245,6 +245,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | You want only the reviewed change applied | `--expect-preview <preview_id>` refuses with `conflict` if the change differs from its preview |
 | The file changed after it was read | Nothing is written; the answer is `conflict` |
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
+| Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
 | You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
@@ -274,7 +275,7 @@ To search text that is not a declaration's name, use `rg`.
 
 ## Configuration
 
-The project's `.symora/config.toml` comes first, then your `~/.config/symora/config.toml`, then the defaults. `symora config init` (`--global` for your own) writes a file listing every key and its default.
+The project's `.symora/config.toml` comes first, then your `~/.config/symora/config.toml`, then the defaults. `symora config init` (`--global` for your own) writes a file listing every key and its default. A `daemon` value applies after `symora daemon restart`.
 
 | Key | Default | Meaning |
 | --- | --- | --- |
@@ -283,7 +284,7 @@ The project's `.symora/config.toml` comes first, then your `~/.config/symora/con
 | `output.max_response_chars` | 20000 | Target response size; 0 removes it |
 | `test.file_patterns` · `test.dir_patterns` | none | More files · directories to treat as test code |
 | `daemon.idle_timeout_mins` | 30 | Minutes before an unused project or server is unloaded. Read from your own config only |
-| `daemon.max_servers` | 4 | Language servers to keep running, over all projects. Past it, those no running command uses are stopped, the one unused longest first. Raise it for a project that uses more languages. Read from your own config only |
+| `daemon.max_servers` | 4 | Language servers to keep running, over all projects. Past it, those no running command uses are stopped, the one unused longest first. Read from your own config only |
 
 <details>
 <summary><b>Using another language server</b></summary>
@@ -358,6 +359,7 @@ Every download is checked against its SHA-256. With `gh` installed, `symora self
 | `precondition_failed` | A condition you asked for does not hold. Follow the `hint`; retrying alone does not help |
 | `unsupported` | The server has no such feature. Use `search symbols` or `rg` |
 | `timeout` | Narrow the request or raise `lsp.timeout_secs` |
+| The second call is slow too | Servers stop and start again where you move between more projects, or one project uses more languages, than `daemon.max_servers`. Raise it in your own config and run `symora daemon restart` |
 | The daemon does not start | `symora daemon status` says why. Commands work without it |
 | Anything else | `symora -v <command>` prints logs |
 
