@@ -219,6 +219,7 @@ pub fn assert_every_use_is_answered(session: &Session, sample: &Sample, prepare:
     prepare(root);
     let mut wrong = compare(session, "at first", &first, |_| true);
     wrong.extend(compare_at_uses(session, &first));
+    wrong.extend(compare_callees(session, &first));
 
     let added = whole.marked();
     let late = |name: &str| {
@@ -272,6 +273,22 @@ fn compare_at_uses(session: &Session, sample: &Sample) -> Vec<String> {
                 && !target["name"].as_str().unwrap().ends_with(word_of(&name))
             {
                 wrong.push(format!("refs at {at} of `{name}` are of {target}"));
+            }
+        }
+    }
+    wrong
+}
+
+/// Which functions marked to call a name do not list it among what they call.
+fn compare_callees(session: &Session, sample: &Sample) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (name, marked) in sample.marked() {
+        // A module begins at its first line, and calls nothing as a function.
+        for (file, line) in marked.callers.iter().filter(|(_, line)| *line > 1) {
+            let asked = session.ask(&["callees", &format!("{file}:{line}"), "--limit", "99"]);
+            if asked["error"].is_object() || lines_of(&asked).is_disjoint(&marked.declared) {
+                let text = sample.files[file].lines().nth(*line as usize - 1).unwrap();
+                wrong.push(format!("callees of {file}:{line} lack `{name}`: {text}"));
             }
         }
     }

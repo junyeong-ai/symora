@@ -13,7 +13,7 @@ pub mod supertypes;
 pub mod test_regions;
 pub mod unread_names;
 
-pub use call_sites::{called_names, reads_calls};
+pub use call_sites::called_names;
 pub use class_patterns::{
     attribute_of, class_of_attribute, keywords_in_case_clauses, pattern_keywords,
 };

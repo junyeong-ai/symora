@@ -63,12 +63,17 @@ impl Declared {
 /// The identifier at a declaration.
 async fn name_at(declared: &Location) -> Option<String> {
     let content = tokio::fs::read_to_string(&declared.file).await.ok()?;
-    let start = LineStarts::new(&content).byte(declared.line, declared.column)?;
+    identifier_at(&content, (declared.line, declared.column)).map(str::to_string)
+}
+
+/// The identifier that begins at a 1-indexed line and Unicode-scalar column.
+pub(super) fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> {
+    let start = LineStarts::new(content).byte(line, column)?;
     let rest = &content[start..];
     let end = rest
         .find(|character| !is_identifier_char(character))
         .unwrap_or(rest.len());
-    (end > 0).then(|| rest[..end].to_string())
+    (end > 0).then(|| &rest[..end])
 }
 
 pub(super) struct Beyond {
