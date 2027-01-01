@@ -222,7 +222,7 @@ flowchart LR
 | `--symbol 'Class/method'` · `'*/method'` | 그 경로에 맞는 선언 |
 | `--symbol 'Svc[class]'` | 이름이 같은 선언 가운데 그 종류만 |
 
-- `def`, `hover`, `typedef`, `rename`은 열을 생략하면 1열로 읽으므로 열까지 적으세요.
+- `def`, `hover`, `typedef`는 열을 생략하면 1열로 읽으므로 열까지 적으세요. `rename`은 그 줄에 선언이 하나일 때만 열을 생략할 수 있습니다.
 - 이름이 여러 선언에 맞으면 `edit`은 고르지 않고 거부하며 후보의 위치를 알려 줍니다.
 - Rust의 `impl`, Swift와 Dart의 `extension`은 종류가 `impl`입니다. `Circle[impl]`은 타입이 아니라 그 블록을 가리킵니다.
 
