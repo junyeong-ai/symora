@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::time::Instant;
 
+use crate::infra::ast::is_identifier_char;
+
 /// What a scan gathered, and what kept it from the rest of the files.
 pub struct Scan<A> {
     /// One accumulator per worker. Which files share one is not an order a
@@ -86,10 +88,6 @@ pub async fn scan<A: Default + Send + 'static>(
     scan.unread.sort();
     scan.oversized.sort();
     scan
-}
-
-pub fn is_identifier_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
 }
 
 /// Whether `name` occurs in `text` as a whole identifier: between characters

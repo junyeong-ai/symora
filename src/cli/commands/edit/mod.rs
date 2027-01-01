@@ -21,9 +21,10 @@ use crate::cli::response::disclosure::{Cap, name_some, with_cap};
 use crate::cli::response::{LineRange, Section};
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::{shell_arg, text_search};
+use crate::infra::ast::is_identifier_char;
 use crate::models::lsp::IndexingDegradation;
 use crate::models::symbol::{Language, Location, Symbol};
-use crate::services::source_scan::{is_identifier_char, spells_identifier};
+use crate::services::source_scan::spells_identifier;
 use crate::utils::char_to_byte_index;
 
 mod pattern;

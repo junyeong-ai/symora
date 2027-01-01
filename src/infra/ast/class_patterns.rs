@@ -3,10 +3,12 @@
 //! `case Item(price=p)` reads the attribute `price` of what it matches. ty
 //! (1.5.0) names nothing at such a keyword, and only the class before it.
 
+use std::collections::BTreeSet;
+
 use tree_sitter::Node;
 
-use super::LineStarts;
 use super::supertypes::{WrittenName, parse};
+use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
 
 /// A keyword of a class pattern, and the name its class is written by.
@@ -43,6 +45,67 @@ pub fn pattern_keywords(content: &str, name: &str) -> Vec<PatternKeyword> {
     }
     found.sort_by_key(|found| (found.keyword.line, found.keyword.column));
     found
+}
+
+/// Every name [`pattern_keywords`] may find in `content`, told without parsing
+/// it: each written before a `=` between a `case` that opens a line and the colon
+/// that closes its clause. The guard's are among them, and so are those after a
+/// variable named `case`.
+pub fn keywords_in_case_clauses(content: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (at, word) in content.match_indices("case") {
+        let line = content[..at].rsplit('\n').next().unwrap_or_default();
+        let clause = &content[at + word.len()..];
+        let is_word = !clause.starts_with(is_identifier_char);
+        let begins_none = (clause.trim_start()).starts_with(['=', '.', ',', ')', ']', ':']);
+        if line.trim_start().is_empty() && is_word && !begins_none {
+            read_keywords(clause, &mut names);
+        }
+    }
+    names
+}
+
+fn read_keywords(clause: &str, names: &mut BTreeSet<String>) {
+    let mut rest = clause;
+    let mut depth = 0_usize;
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            ':' if depth == 0 => return,
+            '#' => rest.find('\n').unwrap_or(rest.len()),
+            '"' | '\'' => string_length(rest, first),
+            _ if is_identifier_char(first) => {
+                let end = (rest.find(|c| !is_identifier_char(c))).unwrap_or(rest.len());
+                let after = rest[end..].trim_start();
+                if after.starts_with('=') && !after.starts_with("==") {
+                    names.insert(rest[..end].to_string());
+                }
+                end
+            }
+            _ => {
+                match first {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                first.len_utf8()
+            }
+        };
+        rest = &rest[length..];
+    }
+}
+
+/// The length of the string literal `text` starts with, which `quote` opens.
+fn string_length(text: &str, quote: char) -> usize {
+    let mut is_escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        match c {
+            _ if is_escaped => is_escaped = false,
+            '\\' => is_escaped = true,
+            _ if c == quote => return at + 1,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 /// The class whose attribute is declared at a position: in its body, or through
@@ -174,6 +237,30 @@ match x:
         };
         assert_eq!(of("price"), [(12, 12, 20), (12, 33, 38), (14, 16, 21)]);
         assert_eq!(of("rate"), [(14, 32, 37)]);
+    }
+
+    #[test]
+    fn a_keyword_is_told_without_parsing_wherever_a_clause_may_hold_one() {
+        let source = "\
+match x:
+    case Item(tag=\"a: (\", price=1): pass
+    case (
+        Item(  # don't: (
+            rate = {'k\\': [': v}, cost=C(size=1),
+        )
+    ) if f(guard=1) and a == b:
+        inner(call=1)
+    case\\
+        Item(after=1): pass
+case = Item(assigned=1)
+cases(other=1); case(same_line=1)
+";
+        let names = keywords_in_case_clauses(source);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        assert_eq!(
+            names,
+            ["after", "cost", "guard", "price", "rate", "size", "tag"]
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other. Check an example or an output claim in prose against the binary. The binary embeds the skill and tests check it, so a change to the skill runs `cargo test` too.
+After a behaviour change, also run the affected commands from `target/debug/symora` on this repository and on one other. Time a change to what a question about one symbol costs on `diff-impact` over a tree of thousands of files as well: it asks that question for every symbol a diff touches. Check an example or an output claim in prose against the binary. The binary embeds the skill and tests check it, so a change to the skill runs `cargo test` too.
 
 A change to the language-server layer or the daemon also runs the real-server suites, which `cargo test` skips. Install rust-analyzer, gopls and clangd, then:
 

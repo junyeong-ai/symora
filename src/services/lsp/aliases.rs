@@ -108,7 +108,7 @@ async fn places_naming(
         .discover_files(language.extensions())
         .files;
     let spelled = name.to_string();
-    let spelling = files_matching(&sources, move |_, text| spells_identifier(text, &spelled)).await;
+    let spelling = files_matching(&sources, move |text| spells_identifier(text, &spelled)).await;
     let mut found = Vec::new();
     for asked in spelling.chunks(CONCURRENT_QUESTIONS) {
         let named = asked
