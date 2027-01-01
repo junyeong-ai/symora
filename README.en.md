@@ -203,7 +203,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
 > [!IMPORTANT]
-> **Zero references does not mean unused.** Reflection, registration, serialization and outside users are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look.
+> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look.
 
 A failure exits non-zero and prints this to stdout. `hint` is there only when you can act on it.
 
@@ -231,7 +231,7 @@ A failure exits non-zero and prints this to stdout. `hint` is there only when yo
 <details>
 <summary><b>Output size</b></summary>
 
-Responses aim for `output.max_response_chars` (20,000 characters by default). Source bodies (`body_omitted`) or a rename's diffs (`preview_omitted`) are dropped first, then lists are cut (`truncated`). `count` stays as it was, and `hints` gives the command that lists what was cut.
+Responses aim for `output.max_response_chars` (20,000 characters by default). Source bodies (`body_omitted`) or a rename's diffs (`preview_omitted`) are dropped first, then lists are cut (`truncated`). `count` stays as it was, and `hints` says how to see what was left out.
 
 </details>
 
@@ -248,6 +248,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | A syntax pattern matches more than once | `edit pattern` refuses, writes nothing and lists the lines. Choose one or all with `--index` |
 | Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
+| You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. Search the old name with `rg --hidden` |
 | You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
 One file is replaced atomically. `rename` can touch several, and that is not one transaction: if a write fails partway, the error names the files already changed.

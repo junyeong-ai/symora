@@ -203,7 +203,7 @@ flowchart LR
 | `callers_status: "references_derived"` | 호출자를 참조에서 읽었습니다 | 함수를 값으로 쓴 곳도 호출로 셉니다 |
 
 > [!IMPORTANT]
-> **참조 0건은 "쓰이지 않음"이 아닙니다.** 리플렉션, 등록, 직렬화, 외부 사용자는 참조로 잡히지 않습니다. 인터페이스나 부모 클래스를 통한 사용도 빠질 수 있으며, Python, Rust, C++에서는 힌트가 어디를 더 조회할지 알려 줍니다.
+> **참조 0건은 "쓰이지 않음"이 아닙니다.** 리플렉션, 등록, 직렬화, 외부 사용자, 그리고 타입을 알 수 없는 값(타입 표시가 없는 매개변수, mock)을 거친 사용은 참조로 잡히지 않습니다. 인터페이스나 부모 클래스를 통한 사용도 빠질 수 있으며, Python, Rust, C++에서는 힌트가 어디를 더 조회할지 알려 줍니다.
 
 실패하면 0이 아닌 코드로 끝나고, stdout에 다음 형식이 나옵니다. `hint`는 할 수 있는 조치가 있을 때만 붙습니다.
 
@@ -231,7 +231,7 @@ flowchart LR
 <details>
 <summary><b>출력 크기</b></summary>
 
-응답은 `output.max_response_chars`(기본 20,000자)에 맞춥니다. 넘치면 소스 본문(`body_omitted`)이나 이름 변경의 diff(`preview_omitted`)를 먼저 빼고, 그래도 넘치면 목록을 줄입니다(`truncated`). `count`는 그대로 두고, 줄인 목록을 다시 보는 명령을 `hints`에 적습니다.
+응답은 `output.max_response_chars`(기본 20,000자)에 맞춥니다. 넘치면 소스 본문(`body_omitted`)이나 이름 변경의 diff(`preview_omitted`)를 먼저 빼고, 그래도 넘치면 목록을 줄입니다(`truncated`). `count`는 그대로 두고, 빠진 것을 보는 방법을 `hints`에 적습니다.
 
 </details>
 
@@ -248,6 +248,7 @@ flowchart LR
 | 구문 패턴이 여러 곳에 맞을 때 | `edit pattern`은 쓰지 않고 거부하며 맞는 줄을 알려 줍니다. `--index`로 한 곳이나 전부를 고릅니다 |
 | 하위 클래스가 재정의한 메서드의 이름을 바꿀 때 | Python, TypeScript, Rust, C++에서는 `rename`이 재정의 관계에 있는 선언을 함께 바꿉니다. Python에서 옛 이름이 남는 자리는 `hints`에 적습니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`일 때만 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용할 수 있습니다. `timed_out`이면 다시 실행하고, `partial`이면 `hint`대로 빠진 파일을 해결합니다 |
+| 이름을 바꾼 뒤 옛 이름이 남았는지 볼 때 | 타입을 알 수 없는 값, 문자열, 주석에는 옛 이름이 남을 수 있고, 진단에도 나오지 않습니다. `rg --hidden`으로 옛 이름을 찾으세요 |
 | 고친 뒤 확인할 때 | `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
 
 파일 하나는 원자적으로 바뀌지만, 여러 파일을 고치는 `rename`은 하나의 트랜잭션이 아닙니다. 중간에 실패하면 오류가 이미 바뀐 파일을 알려 줍니다.

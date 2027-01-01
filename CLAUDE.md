@@ -47,7 +47,7 @@ Write a test so that it can fail, and inject the defect once to see it:
 ## Where knowledge goes
 
 - State a behaviour once, in the doc comment of the declaration that implements it. A guide or rule holds only what spans files or what an edit would break without warning, never a doc comment, a test or a command inventory again.
-- `.claude/skills/symora/SKILL.md` tells an agent what neither a response nor `--help` says. What one of those can say belongs there instead.
+- `.claude/skills/symora/SKILL.md` tells an agent what neither a response nor `--help` says. What one of those can say belongs there instead. Keep its `description` opening on when to use it: a small model passes over one that opens on what the skill does.
 
 ## Anti-goals
 
