@@ -23,7 +23,8 @@ use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
-    PythonModule, WrittenName, can_hold_name, class_of_attribute, identifier_at,
+    PythonModule, WrittenName, can_hold_name, class_of_attribute, declared_in_package_too,
+    identifier_at,
 };
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
@@ -334,7 +335,8 @@ async fn rename(
     Ok((answer, hints))
 }
 
-/// The server's edits and those it leaves out: of what a Python member overrides
+/// The server's edits and those it leaves out: of a Go declaration's counterparts in
+/// other builds ([`add_other_builds`]), of what a Python member overrides
 /// or is overridden by ([`family_of`]), of the other declarations of a name
 /// ([`add_alternatives`]) and of the strings that name it, in `__all__`
 /// ([`exports_of`]) or in what makes its value ([`repeated_names`]).
@@ -352,8 +354,9 @@ async fn whole_rename(
         return Ok((answer, Vec::new()));
     };
     if language == Language::Go {
-        let kept = kept_implementations(app, loc, renamed).await?;
-        return Ok((answer, kept.into_iter().collect()));
+        let unused = add_other_builds(app, loc, new_name, renamed).await?;
+        let implementing = kept_implementations(app, loc, renamed).await?;
+        return Ok((answer, unused.into_iter().chain(implementing).collect()));
     }
     if language != Language::Python {
         return Ok((answer, Vec::new()));
@@ -521,6 +524,70 @@ async fn add_alternatives(
         }
     }
     Ok(())
+}
+
+/// Add to `renamed` the edits of what other builds declare in place of a Go
+/// declaration, as a file for another system does, where a use renamed with it runs
+/// that too; and a hint of those that no such use tells are its counterparts. gopls
+/// (0.25.0) renames the one it is asked at with every use, which leaves the other
+/// builds without what they call.
+async fn add_other_builds(
+    app: &App,
+    loc: &ParsedLocation,
+    new_name: &str,
+    renamed: &mut RenameResult,
+) -> Result<Option<String>, LspError> {
+    let lsp = app.lsp.as_ref();
+    let named = lsp.goto_definition(&loc.file, loc.line, loc.column).await?;
+    let Some(declared) = (named.data)
+        .map(|named| named.location)
+        .filter(|at| renamed.edits(at))
+    else {
+        return Ok(None);
+    };
+    let mut kept = Vec::new();
+    for at in declared_in_other_builds(&declared)? {
+        let more = match lsp.rename(&at.file, at.line, at.column, new_name).await {
+            Ok(more) => more.data.filter(|more| shares_an_edit(renamed, more)),
+            Err(LspError::ServerError { .. }) => None,
+            Err(error) => return Err(error),
+        };
+        match more {
+            Some(more) => renamed.add(more),
+            None => {
+                let at = LocationOutput::from_location(&at, app.root());
+                kept.push(format!("{}:{}:{}", at.file, at.line, at.column));
+            }
+        }
+    }
+    Ok((!kept.is_empty()).then(|| {
+        format!(
+            "The package declares the name for other builds too, where it is kept: {}. Rename it \
+             there where it stands for the same: symora rename -- {} {}",
+            name_some(&kept),
+            shell_arg(&kept[0]),
+            shell_arg(new_name)
+        )
+    }))
+}
+
+/// Where the other files of its package declare what `declared` does.
+fn declared_in_other_builds(declared: &Location) -> Result<Vec<Location>, LspError> {
+    let content = std::fs::read_to_string(&declared.file)?;
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(declared.file.parent().unwrap_or(Path::new(".")))? {
+        let file = entry?.path();
+        if file == declared.file || Language::from_path(&file) != Language::Go {
+            continue;
+        }
+        let Ok(other) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let at = declared_in_package_too(&content, (declared.line, declared.column), &other);
+        found.extend(at.map(|(line, column)| Location::point(file, line, column)));
+    }
+    found.sort_by(|one, other| one.file.cmp(&other.file));
+    Ok(found)
 }
 
 fn shares_an_edit(one: &RenameResult, other: &RenameResult) -> bool {
