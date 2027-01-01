@@ -7,6 +7,7 @@ from typing import (
     Generic,
     Iterator,
     NamedTuple,
+    NewType,
     Protocol,
     TypedDict,
     TypeVar,
@@ -99,7 +100,10 @@ def pick(a):  # !pick
     return a
 
 
-Rate = int  # !Rate
+Rate = NewType(  # !Rate
+    "Rate",  # +Rate
+    int,
+)
 T = TypeVar("T")
 
 

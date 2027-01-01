@@ -1,14 +1,34 @@
-//! What a Python module exports by name, as the syntax tree reads it. An entry
-//! of `__all__` names a global of the module in a string, which its server (ty
-//! 1.5.0) gives neither among the global's references nor in its rename, so what
-//! renames or removes the global alone leaves `from module import *` failing.
+//! The strings of a Python module that name what it declares, as the syntax tree
+//! reads them. An entry of `__all__` names a global of the module, and
+//! `T = TypeVar("T")` what it is assigned to. Its server (ty 1.5.0) gives neither
+//! among the references nor in a rename, so what renames or removes the one alone
+//! leaves `from module import *` failing or a type checker refusing the other.
 
 use tree_sitter::{Node, Tree};
 
 use super::LineStarts;
-use super::call_sites::scalar_start;
+use super::call_sites::{python_callee, scalar_start};
 use super::supertypes::{WrittenName, parse};
 use crate::models::symbol::Language;
+
+/// What is given, first, the name of the variable its result is assigned to:
+/// the typing specification asks that they match, and `pickle` finds a class by
+/// it.
+const TAKES_ITS_OWN_NAME: [&str; 13] = [
+    "TypeVar",
+    "TypeVarTuple",
+    "ParamSpec",
+    "TypeAliasType",
+    "NewType",
+    "TypedDict",
+    "NamedTuple",
+    "namedtuple",
+    "Enum",
+    "IntEnum",
+    "StrEnum",
+    "Flag",
+    "IntFlag",
+];
 
 /// A module's globals and what it lists of them.
 pub struct PythonModule<'a> {
@@ -104,6 +124,33 @@ impl<'a> PythonModule<'a> {
         entries
     }
 
+    /// The names that the variables assigned at `positions` are given once more in
+    /// what makes their value ([`TAKES_ITS_OWN_NAME`]).
+    pub fn repeated_at(&self, positions: impl IntoIterator<Item = (u32, u32)>) -> Vec<WrittenName> {
+        let lines = LineStarts::new(self.content);
+        let text = |node: Node| &self.content[node.byte_range()];
+        let root = self.tree.root_node();
+        let repeated = positions.into_iter().filter_map(|(line, column)| {
+            let at = lines.byte(line, column)?;
+            let name = root.named_descendant_for_byte_range(at, at + 1)?;
+            let assignment = name.parent().filter(|parent| {
+                parent.kind() == "assignment" && parent.child_by_field_name("left") == Some(name)
+            })?;
+            let call = assignment.child_by_field_name("right")?;
+            let made_by = call
+                .child_by_field_name("function")
+                .and_then(python_callee)?;
+            let arguments = call.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let first = (arguments.named_children(&mut cursor))
+                .find(|argument| argument.kind() != "comment")?;
+            let given = (first.kind() == "string").then(|| first.named_child(1))??;
+            (TAKES_ITS_OWN_NAME.contains(&text(made_by)) && text(given) == text(name))
+                .then(|| WrittenName::of(self.content, given))
+        });
+        repeated.collect()
+    }
+
     /// Visit each node of the code the module itself runs, which no function's
     /// or class's body is.
     fn each_statement(&self, mut visit: impl FnMut(Node<'_>)) {
@@ -193,6 +240,30 @@ mod tests {
                 (entry.line, entry.column)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_name_is_repeated_where_a_typing_construct_or_a_factory_is_given_it() {
+        let content = "\
+T = TypeVar(\"T\", bound=int)
+Id: type = typing.NewType(  # so
+    'Id', int)
+Kind = Enum(\"Other\", \"A\")
+name = column(\"name\")
+class A:
+    Row = namedtuple(\"Row\", [\"x\"])
+";
+        let module = PythonModule::read(content).unwrap();
+        let at = [(1, 1), (2, 1), (4, 1), (5, 1), (7, 5)];
+        let repeated = module.repeated_at(at).into_iter();
+        let repeated: Vec<_> = repeated
+            .map(|name| (name.name, name.line, name.column))
+            .collect();
+        let expected = [("T", 1, 14), ("Id", 3, 6), ("Row", 7, 23)];
+        assert_eq!(
+            repeated,
+            expected.map(|(name, line, column)| (name.to_string(), line, column))
+        );
     }
 
     #[test]
