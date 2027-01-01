@@ -174,7 +174,7 @@ flowchart LR
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast: up to `daemon.max_servers` of them, over all projects. Where no daemon can run, commands do the work themselves.
-- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. So are Go files built for another system alone, as `open_windows.go` is. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
+- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. So are Go files built for another system alone, as `open_windows.go` is, and Python code set apart by `sys.platform`. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
 - **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
 
@@ -203,7 +203,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
 > [!IMPORTANT]
-> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look. A use in the body of a Rust or C/C++ macro, or in `#ifdef` or `#[cfg]` code the current build leaves out, may not be counted, and a hint names the file.
+> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look. A use in the body of a Rust or C/C++ macro, in `#ifdef`, `#[cfg]` or `//go:build` code the current build leaves out, or in Python code that does not run, such as a branch for another Python version, may not be counted, and a hint names the file.
 
 A failure exits non-zero and prints this to stdout. `hint` is there only when you can act on it.
 
@@ -289,7 +289,7 @@ The project's `.symora/config.toml` comes first, then your `~/.config/symora/con
 | `output.max_response_chars` | 20000 | Target response size; 0 removes it |
 | `test.file_patterns` · `test.dir_patterns` | none | More files · directories to treat as test code |
 | `daemon.idle_timeout_mins` | 30 | Minutes before an unused project or server is unloaded. Read from your own config only |
-| `daemon.max_servers` | 4 | Language servers to keep running, over all projects. Past it, those no running command uses are stopped, the one unused longest first. Read from your own config only |
+| `daemon.max_servers` | 4 | Language servers to keep running, over all projects; `diagnostics` on Python takes one of its own. Past it, those no running command uses are stopped, the one unused longest first. Read from your own config only |
 
 <details>
 <summary><b>Using another language server</b></summary>
