@@ -29,7 +29,7 @@ use crate::cli::response::disclosure::name_some;
 use crate::cli::utils::{find_named_at_position, holder_of, shell_arg};
 use crate::error::LspError;
 use crate::infra::ast::{
-    PythonProtocol, python_protocols, supertypes_of_member, supertypes_of_type,
+    NamedSupertypes, PythonProtocol, python_protocols, supertypes_of_member, supertypes_of_type,
 };
 use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::FindSymbolsOptions;
@@ -68,10 +68,13 @@ pub enum Given {
 }
 
 impl Given {
-    /// Which part leaves out the uses made through a supertype. clangd's
-    /// references to a member hold those to what it overrides, and its call
-    /// hierarchy does not.
+    /// Which part leaves out the uses made through a supertype. tsc's answers
+    /// hold them. So do clangd's references to a member, and its call hierarchy
+    /// does not.
     fn short(self, language: Language) -> Option<&'static str> {
+        if matches!(language, Language::TypeScript | Language::JavaScript) {
+            return None;
+        }
         match (self, language == Language::Cpp) {
             (Self::References | Self::DerivedCallers, true) => None,
             (Self::References, false) => Some("references"),
@@ -214,14 +217,67 @@ impl<'a> Supertypes<'a> {
         if is_private_to_its_class(language, member) {
             return Ok(None);
         }
-        let options = || FindSymbolsOptions::default().with_depth(10);
         let content = std::fs::read_to_string(file)?;
         let Some(named) = supertypes_of_member(&content, language, line, column) else {
             return Ok(None);
         };
 
+        let mut types = Vec::new();
+        let walked = self.read_types(file, named, &mut types).await;
+        above.extend(types.iter().filter_map(|supertype| {
+            let declared = supertype
+                .children
+                .iter()
+                .find(|child| child.name == member)?;
+            Some(SupertypeMember {
+                path: format!("{}/{}", supertype.name, declared.name),
+                location: declared.location.clone(),
+                unnamed: false,
+            })
+        }));
+        let mut unread = walked?;
+        if language == Language::Python {
+            let options = FindSymbolsOptions::default().with_depth(10);
+            let symbols = self.lsp.find_symbols(file, options).await?;
+            if let Some(class) = holder_of(&symbols, line, column) {
+                let types = types.iter().chain([class]);
+                let held = types.flat_map(|class| &class.children);
+                let held: HashSet<String> = held.map(|child| child.name.clone()).collect();
+                let open = unread.is_some();
+                let unopened = self.add_protocols(file, class, member, &held, open, above);
+                unread = unread.or(unopened.await);
+            }
+        }
+        Ok(unread)
+    }
+
+    /// Every type above the one whose own name stands at `class`, as its file
+    /// lists it, and what could not be followed.
+    pub(crate) async fn types_above(
+        &self,
+        class: &Location,
+    ) -> Result<(Vec<Symbol>, Option<String>), LspError> {
+        let content = std::fs::read_to_string(&class.file)?;
+        let language = Language::from_path(&class.file);
+        let mut types = Vec::new();
+        let unread = match supertypes_of_type(&content, language, class.line, class.column) {
+            Some(named) => self.read_types(&class.file, named, &mut types).await?,
+            None => None,
+        };
+        Ok((types, unread))
+    }
+
+    /// Add to `types` those `named` in `file` and every one above them, and give
+    /// what could not be followed.
+    async fn read_types(
+        &self,
+        file: &Path,
+        named: NamedSupertypes,
+        types: &mut Vec<Symbol>,
+    ) -> Result<Option<String>, LspError> {
+        let language = Language::from_path(file);
+        let options = || FindSymbolsOptions::default().with_depth(10);
         let mut unread = None;
-        let mut held: HashSet<String> = HashSet::new();
         let mut seen: HashSet<(PathBuf, u32, u32)> = HashSet::new();
         let mut pending = VecDeque::from([(file.to_path_buf(), named)]);
         while let Some((from, named)) = pending.pop_front() {
@@ -231,57 +287,39 @@ impl<'a> Supertypes<'a> {
                 });
             }
             for name in named.names {
-                let definition = self
-                    .lsp
+                let named = (self.lsp)
                     .goto_definition(&from, name.line, name.column)
                     .await?
                     .data
                     .filter(|definition| !definition.is_self);
-                let mut unfollowed = || {
+                // A name can be given to something else before its type is
+                // declared, as `enum.py` gives `Enum` to `None`.
+                let mut supertype = None;
+                for at in named.iter().flat_map(|definition| &definition.candidates) {
+                    let symbols = self.lsp.find_symbols(&at.file, options()).await?;
+                    supertype = find_named_at_position(&symbols, at.line, at.column)
+                        .filter(|symbol| symbol.kind.holds_members())
+                        .cloned();
+                    if supertype.is_some() {
+                        break;
+                    }
+                }
+                let Some(supertype) = supertype else {
                     unread.get_or_insert_with(|| {
                         format!("no declaration of a type was found for `{}`", name.name)
                     });
-                };
-                let Some(at) = definition.map(|definition| definition.location) else {
-                    unfollowed();
                     continue;
                 };
+                let at = supertype.location.clone();
                 if !seen.insert((at.file.clone(), at.line, at.column)) {
                     continue;
                 }
-                let symbols = self.lsp.find_symbols(&at.file, options()).await?;
-                let Some(supertype) = find_named_at_position(&symbols, at.line, at.column)
-                    .filter(|symbol| symbol.kind.holds_members())
-                else {
-                    unfollowed();
-                    continue;
-                };
-                held.extend(supertype.children.iter().map(|child| child.name.clone()));
-                above.extend(
-                    supertype
-                        .children
-                        .iter()
-                        .find(|child| child.name == member)
-                        .map(|child| SupertypeMember {
-                            path: format!("{}/{}", supertype.name, child.name),
-                            location: child.location.clone(),
-                            unnamed: false,
-                        }),
-                );
+                types.push(supertype);
                 let content = std::fs::read_to_string(&at.file)?;
                 pending.extend(
                     supertypes_of_type(&content, language, at.line, at.column)
                         .map(|named| (at.file.clone(), named)),
                 );
-            }
-        }
-        if language == Language::Python {
-            let symbols = self.lsp.find_symbols(file, options()).await?;
-            if let Some(class) = holder_of(&symbols, line, column) {
-                held.extend(class.children.iter().map(|child| child.name.clone()));
-                let open = unread.is_some();
-                let unopened = self.add_protocols(file, class, member, &held, open, above);
-                unread = unread.or(unopened.await);
             }
         }
         Ok(unread)

@@ -1,17 +1,14 @@
 //! The supertypes a type's declaration names, and the Protocols a Python file
 //! declares, as the syntax tree reads them.
 //!
-//! Only languages whose server was checked to leave the uses made through a
-//! supertype out of an implementation's are read: Python (ty 1.5.0)
-//! and Rust (rust-analyzer) out of references and call hierarchy, C++
-//! (clangd) out of call hierarchy alone. tsc counts those through a
-//! supertype the declaration names, so its languages are not read; nor is any
-//! whose server was not checked.
+//! Only languages whose server was checked are read: Python, Rust, C++,
+//! TypeScript and JavaScript.
 
-use tree_sitter::{Language as Grammar, Node, Parser, Tree};
+use tree_sitter::{Node, Tree};
 
 use super::LineStarts;
 use super::call_sites::{python_callee, scalar_start};
+use super::module_exports::parse_module;
 use crate::models::symbol::Language;
 
 /// A name as it is written, with its 1-indexed line and Unicode-scalar column.
@@ -219,15 +216,14 @@ pub fn python_protocols(content: &str) -> Vec<PythonProtocol> {
 }
 
 pub(super) fn parse(content: &str, language: Language) -> Option<Tree> {
-    let grammar: Grammar = match language {
-        Language::Python => tree_sitter_python::LANGUAGE.into(),
-        Language::Rust => tree_sitter_rust::LANGUAGE.into(),
-        Language::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        _ => return None,
-    };
-    let mut parser = Parser::new();
-    parser.set_language(&grammar).ok()?;
-    parser.parse(content, None)
+    match language {
+        Language::Python
+        | Language::Rust
+        | Language::Cpp
+        | Language::TypeScript
+        | Language::JavaScript => parse_module(content, language),
+        _ => None,
+    }
 }
 
 /// A declaration that names supertypes and holds members. A Rust trait names
@@ -235,7 +231,14 @@ pub(super) fn parse(content: &str, language: Language) -> Option<Tree> {
 fn is_type(node: Node) -> bool {
     matches!(
         node.kind(),
-        "class_definition" | "impl_item" | "class_specifier" | "struct_specifier"
+        "class_definition"
+            | "impl_item"
+            | "class_specifier"
+            | "struct_specifier"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "class"
+            | "interface_declaration"
     )
 }
 
@@ -251,33 +254,41 @@ fn is_function_body(node: Node) -> bool {
 
 /// What a type's declaration writes each of its supertypes as.
 fn written_supertypes(node: Node) -> Vec<Node> {
-    let mut cursor = node.walk();
-    let written: Vec<Node> = match node.kind() {
-        "class_definition" => node
-            .child_by_field_name("superclasses")
-            .into_iter()
-            .flat_map(|bases| {
-                let mut cursor = bases.walk();
-                bases.named_children(&mut cursor).collect::<Vec<_>>()
-            })
-            .collect(),
-        "impl_item" => node.child_by_field_name("trait").into_iter().collect(),
-        _ => node
-            .named_children(&mut cursor)
-            .filter(|child| child.kind() == "base_class_clause")
-            .flat_map(|clause| {
-                let mut cursor = clause.walk();
-                clause.named_children(&mut cursor).collect::<Vec<_>>()
-            })
-            .collect(),
-    };
+    fn named_children(node: Node) -> Vec<Node> {
+        let mut cursor = node.walk();
+        node.named_children(&mut cursor).collect()
+    }
+    fn in_clauses<'t>(node: Node<'t>, written: &mut Vec<Node<'t>>) {
+        for child in named_children(node) {
+            match child.kind() {
+                "base_class_clause"
+                | "class_heritage"
+                | "extends_clause"
+                | "implements_clause"
+                | "extends_type_clause" => in_clauses(child, written),
+                _ => written.push(child),
+            }
+        }
+    }
+    let mut written = Vec::new();
+    match node.kind() {
+        "class_definition" => {
+            let bases = node.child_by_field_name("superclasses");
+            written.extend(bases.into_iter().flat_map(named_children));
+        }
+        "impl_item" => written.extend(node.child_by_field_name("trait")),
+        _ => (named_children(node).into_iter())
+            .filter(|child| child.kind().ends_with("_clause") || child.kind() == "class_heritage")
+            .for_each(|clause| in_clauses(clause, &mut written)),
+    }
+    written.retain(|written| {
+        !written.is_extra()
+            && !matches!(
+                written.kind(),
+                "keyword_argument" | "access_specifier" | "type_arguments"
+            )
+    });
     written
-        .into_iter()
-        .filter(|written| {
-            !written.is_extra()
-                && !matches!(written.kind(), "keyword_argument" | "access_specifier")
-        })
-        .collect()
 }
 
 /// The last name a supertype is written with: `Base` in `pkg.Base[T]`,
@@ -285,10 +296,14 @@ fn written_supertypes(node: Node) -> Vec<Node> {
 fn last_name(written: Node) -> Option<Node> {
     match written.kind() {
         "type_identifier" => Some(written),
-        "scoped_type_identifier" | "qualified_identifier" | "template_type" => {
-            written.child_by_field_name("name").and_then(last_name)
-        }
-        "generic_type" => written.child_by_field_name("type").and_then(last_name),
+        "scoped_type_identifier"
+        | "qualified_identifier"
+        | "template_type"
+        | "nested_type_identifier" => written.child_by_field_name("name").and_then(last_name),
+        "generic_type" => (written.child_by_field_name("type"))
+            .or_else(|| written.child_by_field_name("name"))
+            .and_then(last_name),
+        "member_expression" => written.child_by_field_name("property"),
         _ => python_callee(written),
     }
 }
@@ -296,6 +311,33 @@ fn last_name(written: Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_typescript_type_names_what_it_extends_and_implements() {
+        for (content, names, unnamed) in [
+            ("class A extends B {}", &["B"][..], false),
+            (
+                "class A extends ns.B<T> implements C, D<E> {}",
+                &["B", "C", "D"],
+                false,
+            ),
+            ("abstract class A implements ns.C {}", &["C"], false),
+            ("interface A extends B, C<T> {}", &["B", "C"], false),
+            ("class A extends Mixed(B) {}", &[], true),
+            ("class A {}", &[], false),
+        ] {
+            let column = content.find('A').unwrap() as u32 + 1;
+            let named = supertypes_of_type(content, Language::TypeScript, 1, column).unwrap();
+            let written: Vec<&str> = named.names.iter().map(|name| name.name.as_str()).collect();
+            assert_eq!(
+                (written.as_slice(), named.unnamed),
+                (names, unnamed),
+                "{content}"
+            );
+        }
+        let script = supertypes_of_type("class A extends B {}", Language::JavaScript, 1, 7);
+        assert_eq!(script.unwrap().names[0].name, "B");
+    }
 
     /// A use is of the class whose body holds it, the innermost, whatever
     /// function or argument it stands in, and only through `super()` itself.

@@ -905,6 +905,55 @@ fn a_python_file_is_diagnosed_for_its_own_platform_alone() {
     assert_eq!(errors(), [14]);
 }
 
+/// A member given a name that a class above or below its own declares hides it
+/// or is hidden by it, and no check of the program says so.
+#[test]
+#[ignore = "requires ty, tsc 7 and clangd; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_rename_onto_a_name_of_a_class_above_or_below_is_told() {
+    let python = "import threading\n\n\nclass Top(threading.Thread):\n    def close(self): ...\n\
+                  class Mid(Top):\n    def __init__(self):\n        self.memo = 1\n\
+                  class Low(Mid):\n    def halt(self): ...\n";
+    let typescript = "class Top {\n  close() {}\n}\nclass Mid extends Top {\n  memo = 1;\n}\n\
+                      class Low extends Mid {\n  halt() {}\n}\n";
+    let cpp = "struct Top {\n  void close() {}\n};\nstruct Mid : Top {\n  int memo = 1;\n};\n\
+               struct Low : Mid {\n  void halt() {}\n};\n";
+    for (server, file, source, close, memo, halt) in [
+        ("ty", "a.py", python, "5:9", "8:14", "10:9"),
+        ("tsc", "a.ts", typescript, "2:3", "5:3", "8:3"),
+        ("clangd", "a.cpp", cpp, "2:8", "5:7", "8:8"),
+    ] {
+        require(server);
+        let repo = repository(&[(file, source)]);
+        let session = Session::new(&format!("a_rename_onto_a_name_{server}"), repo.path());
+        let told = |at: &str, new_name: &str| {
+            let page = session.ask(&["rename", &format!("{file}:{at}"), new_name, "--dry-run"]);
+            assert_eq!(page["count"], 1, "{page}");
+            let hints = page["hints"].as_array().into_iter().flatten();
+            let mut hints = hints.filter_map(|hint| hint.as_str());
+            hints
+                .find(|hint| hint.contains("already names something else"))
+                .map(String::from)
+        };
+        let line = |at: &str| format!("{file}:{}", at.split(':').next().unwrap());
+        for (at, new_name, taken) in [
+            (close, "memo", memo),
+            (close, "halt", halt),
+            (memo, "close", close),
+            (memo, "halt", halt),
+            (halt, "close", close),
+            (halt, "memo", memo),
+        ] {
+            let hint = told(at, new_name).unwrap_or_else(|| panic!("{file}:{at} to {new_name}"));
+            assert!(hint.contains(&line(taken)), "{hint}");
+        }
+        assert_eq!(told(halt, "other"), None);
+        if server == "ty" {
+            let hint = told(halt, "start").expect("a base outside the project is read");
+            assert!(hint.contains("threading.py"), "{hint}");
+        }
+    }
+}
+
 /// An entry of `__all__` is left dangling by the delete of what it names,
 /// though ty counts it as no reference: the guard refuses over it and says
 /// where it is, and a delete without the guard lists it.

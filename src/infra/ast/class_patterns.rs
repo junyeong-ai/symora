@@ -124,19 +124,17 @@ pub fn class_of_attribute(content: &str, line: u32, column: u32) -> Option<Writt
         .map(|class| WrittenName::of(content, class))
 }
 
-/// Whether the class named at a position declares the attribute `name` itself.
-pub fn declares_attribute(content: &str, (line, column): (u32, u32), name: &str) -> bool {
-    let Some(tree) = parse(content, Language::Python) else {
-        return false;
-    };
-    (LineStarts::new(content).byte(line, column))
-        .and_then(|at| tree.root_node().named_descendant_for_byte_range(at, at + 1))
-        .and_then(|class| class.parent())
-        .filter(|class| class.kind() == "class_definition")
-        .is_some_and(|class| {
-            let mut declared = attributes(content, class).into_iter();
-            declared.any(|attribute| &content[attribute.byte_range()] == name)
-        })
+/// Where the class named at a position declares the attribute `name` itself.
+pub fn attribute_of(content: &str, (line, column): (u32, u32), name: &str) -> Option<WrittenName> {
+    let tree = parse(content, Language::Python)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let class = (tree.root_node())
+        .named_descendant_for_byte_range(at, at + 1)?
+        .parent()
+        .filter(|class| class.kind() == "class_definition")?;
+    (attributes(content, class).into_iter())
+        .find(|attribute| &content[attribute.byte_range()] == name)
+        .map(|attribute| WrittenName::of(content, attribute))
 }
 
 /// The names of the attributes `class` declares, under a condition of its body
@@ -265,7 +263,7 @@ cases(other=1); case(same_line=1)
 
     #[test]
     fn a_class_declares_what_its_body_and_its_methods_assign() {
-        let holds = |name: &str| declares_attribute(SOURCE, (1, 7), name);
+        let holds = |name: &str| attribute_of(SOURCE, (1, 7), name).is_some();
         for (name, line, column, is_attribute) in [
             ("price", 2, 5, true),
             ("tag", 3, 11, true),
