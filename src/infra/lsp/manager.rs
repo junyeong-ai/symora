@@ -206,7 +206,7 @@ impl LspManager {
                 Some(Ok(client)) => {
                     if !client.is_running().await {
                         self.retire(language, &client);
-                    } else if client.is_under_old_ignore_rules().await {
+                    } else if !client.follows_ignore_rules().await {
                         self.withdraw(language, &client);
                     } else {
                         return Ok(client);
@@ -1181,7 +1181,6 @@ exec sleep 600
                     .status();
                 assert!(status.unwrap().success(), "git {args:?}");
             };
-            git(&["init", "-q"]);
             for dir in ["pkg/build", "pkg/made"] {
                 std::fs::create_dir_all(root.join(dir)).unwrap();
             }
@@ -1191,6 +1190,7 @@ exec sleep 600
 
             let first = asked().await;
             assert!(Arc::ptr_eq(&first, &asked().await));
+            git(&["init", "-q"]);
             git(&["add", "pkg"]);
             let tracked = asked().await;
             assert!(!Arc::ptr_eq(&first, &tracked));

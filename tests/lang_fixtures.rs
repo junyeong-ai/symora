@@ -1126,6 +1126,37 @@ fn a_use_is_counted_and_renamed_wherever_git_tracks_it() {
     assert_eq!(rename("src/m.py:2")["error"]["code"], "invalid_argument");
 }
 
+/// tsc is told of no exclusion, and the files no project includes are given to it
+/// as they were last found.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_use_in_a_hidden_file_reaches_tsc_once_git_tracks_it() {
+    if !tsc_on_path() {
+        return;
+    }
+    let using = "import { area } from \"../src/index.js\";\n\nexport const used = area(1);\n";
+    let repo = repository(&[
+        ("tsconfig.json", "{\"include\": [\"src\"]}\n"),
+        (
+            "src/index.ts",
+            "export function area(r: number) {\n  return r;\n}\n",
+        ),
+        (".ops/a.ts", using),
+    ]);
+    let session = Session::new(
+        "a_use_in_a_hidden_file_reaches_tsc_once_git_tracks_it",
+        repo.path(),
+    );
+    let refs = || files(&session.ask(&["refs", "src/index.ts:1"]), "items");
+    assert_eq!(refs(), [""; 0]);
+    let added = Command::new("git")
+        .args(["add", ".ops"])
+        .current_dir(repo.path())
+        .status();
+    assert!(added.unwrap().success());
+    assert_eq!(refs(), [".ops/a.ts"]);
+}
+
 /// tsc searches the projects it has loaded alone, so each answer here is of a
 /// workspace whose projects no other references: the first one asked for, and
 /// the one after a project joined.

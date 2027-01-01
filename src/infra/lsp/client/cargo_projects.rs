@@ -57,13 +57,17 @@ struct Links {
 }
 
 impl LinkedProjects {
+    pub(super) fn outdate(&self) {
+        self.changes.fetch_add(1, Ordering::AcqRel);
+    }
+
     pub(super) fn note(&self, changes: &[FileChange]) {
         let concerns = |change: &FileChange| {
             change.kind != PathKind::File
                 || change.path.file_name().is_some_and(|name| name == MANIFEST)
         };
         if changes.iter().any(concerns) {
-            self.changes.fetch_add(1, Ordering::AcqRel);
+            self.outdate();
         }
     }
 }
