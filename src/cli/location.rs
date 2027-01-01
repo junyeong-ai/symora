@@ -2,17 +2,38 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-use super::input_error::CliInputError;
+use super::input_error::{CliInputError, resolve_project_file};
+use super::symbol_path::{conflicting_addressing, declared_by_path};
+use crate::app::App;
 
 #[derive(clap::Args, Debug)]
 pub struct LocationArg {
-    /// File path with position (file:line[:column])
+    /// Position (file:line[:column]), or a file path with --symbol
     pub location: String,
+
+    /// Symbol path/pattern when the location is a file (name, "Class/method", or "*/method")
+    #[arg(short = 's', long)]
+    pub symbol: Option<String>,
 }
 
 impl LocationArg {
-    pub fn parse(&self) -> Result<ParsedLocation> {
-        ParsedLocation::parse(&self.location)
+    /// The position given, or where the one declaration `--symbol` names in the
+    /// file has its name.
+    pub async fn resolve(&self, app: &App) -> Result<ParsedLocation> {
+        let Some(pattern) = &self.symbol else {
+            return ParsedLocation::parse(&self.location)?.resolve(None);
+        };
+        if ParsedLocation::is_location_format(&self.location) {
+            bail!(conflicting_addressing(&self.location));
+        }
+        let file = resolve_project_file(Path::new(&self.location), app.root())?.canonicalize()?;
+        let (symbol, _) = declared_by_path(app, &file, pattern).await?;
+        Ok(ParsedLocation {
+            file,
+            line: symbol.location.line,
+            column: symbol.location.column,
+            column_explicit: true,
+        })
     }
 }
 

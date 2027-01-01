@@ -67,7 +67,7 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
     let ctx = &app.output;
     let cfg = app.config();
     let limit = args.limit.unwrap_or(cfg.lsp.calls_limit);
-    let loc = args.loc.parse()?.resolve(None)?;
+    let loc = args.loc.resolve(app).await?;
     let anchor = match crate::cli::commands::common::anchor_of(
         app,
         &loc,

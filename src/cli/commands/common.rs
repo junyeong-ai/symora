@@ -389,7 +389,7 @@ where
     O: Serialize + crate::cli::response::DisclosesIndexing,
 {
     let ctx = &app.output;
-    let loc = loc.parse()?.resolve(None)?;
+    let loc = loc.resolve(app).await?;
     let missing_column = missing_column_hint(&loc);
 
     match lsp_call(loc.file, loc.line, loc.column).await {
@@ -435,7 +435,7 @@ where
     O: Serialize,
 {
     let ctx = &app.output;
-    let loc = loc.parse()?.resolve(None)?;
+    let loc = loc.resolve(app).await?;
     let anchor = match anchor_of(app, &loc, FindSymbolsOptions::default().with_depth(10)).await {
         Ok(anchor) => anchor,
         Err(e) => {

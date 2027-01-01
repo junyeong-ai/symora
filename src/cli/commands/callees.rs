@@ -173,7 +173,7 @@ async fn probe_outgoing(app: &App, file: &std::path::Path, line: u32, column: u3
 
 async fn execute_reach(app: &App, loc: LocationArg, depth: u32, limit: usize) -> Result<()> {
     let ctx = &app.output;
-    let loc = loc.parse()?.resolve(None)?;
+    let loc = loc.resolve(app).await?;
     let anchor = match anchor_of(app, &loc, FindSymbolsOptions::default().with_depth(10)).await {
         Ok(anchor) => anchor,
         Err(e) => {
@@ -239,7 +239,7 @@ async fn execute_reach(app: &App, loc: LocationArg, depth: u32, limit: usize) ->
 
 async fn execute_path(app: &App, loc: LocationArg, to: &str, depth: Option<u32>) -> Result<()> {
     let ctx = &app.output;
-    let loc = loc.parse()?.resolve(None)?;
+    let loc = loc.resolve(app).await?;
     let target_loc = ParsedLocation::parse(to)?.resolve(None)?;
 
     let options = FindSymbolsOptions::default().with_depth(10);

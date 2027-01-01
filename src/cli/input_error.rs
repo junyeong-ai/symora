@@ -31,7 +31,9 @@ pub enum CliInputError {
     #[error("Location cannot be empty")]
     LocationEmpty,
 
-    #[error("Invalid location format. Expected: file:line[:column]\nExample: src/main.rs:10:5")]
+    #[error(
+        "Invalid location format. Expected: file:line[:column], or a file with --symbol\nExample: src/main.rs:10:5"
+    )]
     LocationMalformed,
 
     #[error("Invalid line number '{0}': must be a positive integer (1-indexed)")]

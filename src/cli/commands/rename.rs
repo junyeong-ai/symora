@@ -17,7 +17,7 @@ use crate::cli::response::{Cutting, FileChangeOutput, Section};
 use crate::cli::utils::{
     SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
 };
-use crate::cli::{ErrorCode, OutputError, ParsedLocation};
+use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::WrittenName;
@@ -29,9 +29,8 @@ use crate::models::symbol::{Language, Location};
 
 #[derive(Args, Debug)]
 pub struct RenameArgs {
-    /// The symbol's position (file:line:column), or the line that declares it
-    /// alone (file:line)
-    pub location: String,
+    #[command(flatten)]
+    pub loc: LocationArg,
 
     /// New name for the symbol
     pub new_name: String,
@@ -75,7 +74,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
         .then(|| super::edit::lock_edits(app.root()))
         .transpose()?;
     let ctx = &app.output;
-    let loc = ParsedLocation::parse(&args.location)?.resolve(Some(app.root()))?;
+    let loc = args.loc.resolve(app).await?.resolve(Some(app.root()))?;
     let loc = match loc.column_explicit {
         true => loc,
         false => declared_on(app, loc).await?,
@@ -86,7 +85,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     let (answer, kept) = match rename(app, &loc, &args.new_name).await {
         Ok(renamed) => renamed,
         Err(e) => {
-            ctx.print_error(refused_by_server(e, &args.location));
+            ctx.print_error(refused_by_server(e, &ctx.relative_path(&loc.file), &loc));
             return Ok(());
         }
     };
@@ -202,7 +201,7 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
 /// A rename the server answers with a reason not to: clangd's of a macro, gopls's
 /// of a method an interface asks for. No protocol code stands for that, so what
 /// none of them explains is taken as the reason.
-fn refused_by_server(error: LspError, location: &str) -> OutputError {
+fn refused_by_server(error: LspError, file: &str, loc: &ParsedLocation) -> OutputError {
     let classified = OutputError::from(&error);
     match error {
         LspError::ServerError { message, .. } if classified.code == ErrorCode::Internal => {
@@ -212,7 +211,7 @@ fn refused_by_server(error: LspError, location: &str) -> OutputError {
             .with_hint(format!(
                 "Nothing was changed. Where the reason names no rename to make instead, edit \
                      the uses by hand: symora refs -- {}",
-                shell_arg(location)
+                shell_arg(&format!("{file}:{}:{}", loc.line, loc.column))
             ))
         }
         _ => classified,
