@@ -919,6 +919,7 @@ fn file_change_output() {
     let out = FileChangeOutput {
         file: "src/api.rs".to_string(),
         edit_count: 4,
+        preview: None,
     };
     assert_json_snapshot!(out);
 }

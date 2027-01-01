@@ -63,22 +63,27 @@ pub fn apply_workspace_edits(
                 file.display()
             )));
         }
-        let new_content = apply_text_edits(&content, &edits)
+        let resolved = resolve_text_edits(&content, &edits)
             .with_context(|| format!("Invalid edit for {}", file.display()))?;
-
-        staged.push((file, content, new_content, edits.len()));
+        let new_content = apply_resolved_edits(&content, &resolved);
+        let change = AppliedFileChange {
+            file,
+            edit_count: edits.len(),
+            preview: dry_run.then(|| text_edit_hunks(&content, &resolved)),
+        };
+        staged.push((change, content, new_content));
     }
 
     let preview_id = guard.check(
         &root,
         operation,
-        staged
-            .iter()
-            .map(|(file, before, after, _)| (file.as_path(), before.as_str(), after.as_str())),
+        staged.iter().map(|(change, before, after)| {
+            (change.file.as_path(), before.as_str(), after.as_str())
+        }),
     )?;
     let mut results: Vec<AppliedFileChange> = Vec::with_capacity(staged.len());
-    for (file, content, new_content, edit_count) in staged {
-        if !dry_run && let Err(error) = write_file(&file, &new_content, &content) {
+    for (change, content, new_content) in staged {
+        if !dry_run && let Err(error) = write_file(&change.file, &new_content, &content) {
             if results.is_empty() {
                 return Err(error);
             }
@@ -98,11 +103,7 @@ pub fn apply_workspace_edits(
             return Err(error.into());
         }
 
-        results.push(AppliedFileChange {
-            file,
-            edit_count,
-            applied: !dry_run,
-        });
+        results.push(change);
     }
 
     Ok(AppliedWorkspaceEdit {
@@ -172,31 +173,20 @@ pub struct AppliedWorkspaceEdit {
     pub preview_id: Option<String>,
 }
 
-/// Result of applying edits to a single file
+/// The edits made to a single file.
 #[derive(Debug, Clone)]
 pub struct AppliedFileChange {
     pub file: PathBuf,
     pub edit_count: usize,
-    pub applied: bool,
+    /// The edits as diff hunks, on a dry run.
+    pub preview: Option<String>,
 }
 
-/// Apply text edits to `content`. Every range is resolved once against the
-/// original document — a stale (past-EOF) or inverted range aborts the whole
-/// application rather than letting a partial result report success.
-///
-/// The result is rebuilt left-to-right from the original content: edits are
-/// taken in ascending start order and each contributes `content[prev..start]`
-/// followed by its replacement text. Because nothing is ever applied against
-/// bytes an earlier edit already moved, the original offsets stay valid for
-/// every edit — including a zero-width insert that shares a boundary with an
-/// adjacent replace. An edit that starts before the previous one ended is a
-/// genuine overlap and is refused rather than silently misapplied. Several
-/// inserts at one position keep the order they were given.
-pub(crate) fn apply_text_edits(content: &str, edits: &[TextEdit]) -> Result<String> {
-    let resolved = resolve_text_edits(content, edits)?;
-    Ok(apply_resolved_edits(content, &resolved))
-}
-
+/// Where each edit lies in `content`, in order. A stale (past-EOF) or inverted
+/// range aborts them all rather than letting a partial result report success,
+/// and an edit that starts before the previous one ended is a genuine overlap,
+/// refused rather than silently misapplied. Several inserts at one position
+/// keep the order they were given.
 pub(super) fn resolve_text_edits<'a>(
     content: &str,
     edits: &'a [TextEdit],
@@ -253,6 +243,10 @@ pub(super) fn resolve_text_edits<'a>(
     Ok(resolved)
 }
 
+/// `content` with `edits` made, rebuilt left to right from the original:
+/// nothing is ever applied against bytes an earlier edit already moved, so the
+/// original offsets stay valid for every edit, a zero-width insert that shares
+/// a boundary with an adjacent replace included.
 pub(super) fn apply_resolved_edits(content: &str, edits: &[ResolvedEdit<'_>]) -> String {
     let mut result = String::with_capacity(content.len());
     let mut pos = 0usize;
@@ -274,48 +268,72 @@ pub(super) struct ResolvedEdit<'a> {
     pub(super) text: &'a str,
 }
 
-pub(super) fn text_edit_hunk(content: &str, edit: &ResolvedEdit<'_>, start_line: u32) -> String {
-    let line_start = content[..edit.start].rfind('\n').map_or(0, |at| at + 1);
-    let ends_at_line_start = edit.end == 0 || content.as_bytes()[edit.end - 1] == b'\n';
-    let preserves_line_boundary =
-        edit.text.ends_with('\n') || (edit.start == line_start && edit.text.is_empty());
-    let line_end = if ends_at_line_start && preserves_line_boundary {
-        edit.end
-    } else {
+/// The unified diff hunks of `edits`, which are in order and do not overlap:
+/// one for each run of lines they change, so a line that holds several is shown
+/// once with all of them made.
+pub(super) fn text_edit_hunks(content: &str, edits: &[ResolvedEdit<'_>]) -> String {
+    let line_start = |at: usize| content[..at].rfind('\n').map_or(0, |newline| newline + 1);
+    let line_end = |edit: &ResolvedEdit<'_>| {
+        let ends_at_line_start = edit.end == 0 || content.as_bytes()[edit.end - 1] == b'\n';
+        let preserves_line_boundary = edit.text.ends_with('\n')
+            || (edit.start == line_start(edit.start) && edit.text.is_empty());
+        if ends_at_line_start && preserves_line_boundary {
+            return edit.end;
+        }
         content[edit.end..]
             .find('\n')
             .map_or(content.len(), |at| edit.end + at + 1)
     };
-    let before = &content[line_start..line_end];
-    let after = format!(
-        "{}{}{}",
-        &content[line_start..edit.start],
-        edit.text,
-        &content[edit.end..line_end],
-    );
-    let removed = before.split_inclusive('\n').count();
-    let added = after.split_inclusive('\n').count();
-    let old_line = if removed == 0 {
-        start_line - 1
-    } else {
-        start_line
-    };
-    let new_line = if added == 0 {
-        start_line - 1
-    } else {
-        start_line
-    };
-    let mut hunk = format!("@@ -{old_line},{removed} +{new_line},{added} @@\n");
-    for (prefix, fragment) in [('-', before), ('+', after.as_str())] {
-        for line in fragment.split_inclusive('\n') {
-            hunk.push(prefix);
-            hunk.push_str(line);
-            if !line.ends_with('\n') {
-                hunk.push_str("\n\\ No newline at end of file\n");
+    let mut hunks = String::new();
+    let (mut read, mut old_line, mut new_line) = (0, 1, 1);
+    let mut rest = edits;
+    while let Some(first) = rest.first() {
+        let start = line_start(first.start);
+        let mut end = line_end(first);
+        let mut held = 1;
+        while let Some(next) = rest.get(held)
+            && (line_start(next.start) < end || line_start(next.start) == start)
+        {
+            end = end.max(line_end(next));
+            held += 1;
+        }
+        let (run, after_run) = rest.split_at(held);
+        rest = after_run;
+
+        let before = &content[start..end];
+        let mut after = String::new();
+        let mut at = start;
+        for edit in run {
+            after.push_str(&content[at..edit.start]);
+            after.push_str(edit.text);
+            at = edit.end;
+        }
+        after.push_str(&content[at..end]);
+
+        let unchanged = content[read..start].matches('\n').count();
+        old_line += unchanged;
+        new_line += unchanged;
+        let removed = before.split_inclusive('\n').count();
+        let added = after.split_inclusive('\n').count();
+        hunks.push_str(&format!(
+            "@@ -{},{removed} +{},{added} @@\n",
+            old_line - usize::from(removed == 0),
+            new_line - usize::from(added == 0),
+        ));
+        for (prefix, fragment) in [('-', before), ('+', after.as_str())] {
+            for line in fragment.split_inclusive('\n') {
+                hunks.push(prefix);
+                hunks.push_str(line);
+                if !line.ends_with('\n') {
+                    hunks.push_str("\n\\ No newline at end of file\n");
+                }
             }
         }
+        old_line += removed;
+        new_line += added;
+        read = end;
     }
-    hunk
+    hunks
 }
 
 /// Byte offset for an LSP (0-indexed) line/character position.
@@ -365,6 +383,11 @@ fn line_char_to_byte_offset(content: &str, line: usize, character: usize) -> Res
 mod tests {
     use super::*;
     use crate::models::lsp::{Position, Range as LspRange};
+
+    fn apply_text_edits(content: &str, edits: &[TextEdit]) -> Result<String> {
+        let resolved = resolve_text_edits(content, edits)?;
+        Ok(apply_resolved_edits(content, &resolved))
+    }
 
     /// Workspace-edit ranges are validated, never clamped: the canonical
     /// end-of-document append position works, anything past it is stale.
@@ -512,12 +535,11 @@ mod tests {
 
     #[test]
     fn text_edit_hunks_preserve_line_joins_and_eof_inserts() {
-        for (content, range, text, start_line, expected, hunk) in [
+        for (content, range, text, expected, hunk) in [
             (
                 "one\ntail\n",
                 LspRange::new(Position::new(0, 0), Position::new(1, 0)),
                 "joined",
-                1,
                 "joinedtail\n",
                 "@@ -1,2 +1,1 @@\n-one\n-tail\n+joinedtail\n",
             ),
@@ -525,7 +547,6 @@ mod tests {
                 "one\ntail\n",
                 LspRange::new(Position::new(0, 0), Position::new(1, 0)),
                 "new\n",
-                1,
                 "new\ntail\n",
                 "@@ -1,1 +1,1 @@\n-one\n+new\n",
             ),
@@ -533,7 +554,6 @@ mod tests {
                 "one\n",
                 LspRange::new(Position::new(1, 0), Position::new(1, 0)),
                 "tail",
-                2,
                 "one\ntail",
                 "@@ -1,0 +2,1 @@\n+tail\n\\ No newline at end of file\n",
             ),
@@ -544,8 +564,32 @@ mod tests {
             }];
             let resolved = resolve_text_edits(content, &edits).unwrap();
             assert_eq!(apply_resolved_edits(content, &resolved), expected);
-            assert_eq!(text_edit_hunk(content, &resolved[0], start_line), hunk);
+            assert_eq!(text_edit_hunks(content, &resolved), hunk);
         }
+    }
+
+    /// Each changed line is shown once with every edit on it, and numbered
+    /// past what the edits before it add or take away.
+    #[test]
+    fn text_edit_hunks_show_a_line_once_and_count_the_lines_before_it() {
+        let edit = |line: u32, from: u32, to: u32, text: &str| TextEdit {
+            range: LspRange::new(Position::new(line, from), Position::new(line, to)),
+            new_text: text.to_string(),
+        };
+        let content = "import run\nrun(run)\nkeep\nrun()\n";
+        let edits = [
+            edit(3, 0, 3, "go"),
+            edit(1, 4, 7, "go"),
+            edit(0, 0, 10, "import (\n  go\n)"),
+            edit(1, 0, 3, "go"),
+        ];
+        let resolved = resolve_text_edits(content, &edits).unwrap();
+        assert_eq!(
+            text_edit_hunks(content, &resolved),
+            "@@ -1,1 +1,3 @@\n-import run\n+import (\n+  go\n+)\n\
+             @@ -2,1 +4,1 @@\n-run(run)\n+go(go)\n\
+             @@ -4,1 +6,1 @@\n-run()\n+go()\n"
+        );
     }
 
     #[test]

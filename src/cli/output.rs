@@ -175,11 +175,14 @@ impl OutputContext {
     /// `body_paths`, and items whose own lists `relist` says how to list
     /// whole where the size target cuts them.
     pub fn print_source<T: Serialize>(&self, data: T, body_paths: &[String], relist: Option<&str>) {
-        let cutting = Cutting {
-            relist,
-            ..Cutting::default()
-        };
-        self.print_response(data, body_paths, &cutting, &Self::json);
+        self.print_cut(
+            data,
+            &Cutting {
+                sources: body_paths,
+                relist,
+                ..Cutting::default()
+            },
+        );
     }
 
     /// `print_source` for a symbol list whose reader asked for the source
@@ -196,25 +199,20 @@ impl OutputContext {
             Some(_) => &Self::json,
         };
         let cutting = Cutting {
+            sources: body_paths,
             relist,
             ..Cutting::default()
         };
-        self.print_response(data, body_paths, &cutting, render);
+        self.print_response(data, &cutting, render);
     }
 
     /// `print_success` for a response the size target cuts by a policy of its
     /// own.
     pub fn print_cut<T: Serialize>(&self, data: T, cutting: &Cutting) {
-        self.print_response(data, &[], cutting, &Self::json);
+        self.print_response(data, cutting, &Self::json);
     }
 
-    fn print_response<T: Serialize>(
-        &self,
-        data: T,
-        body_paths: &[String],
-        cutting: &Cutting,
-        render: Render,
-    ) {
+    fn print_response<T: Serialize>(&self, data: T, cutting: &Cutting, render: Render) {
         if self.options.quiet {
             return;
         }
@@ -241,10 +239,10 @@ impl OutputContext {
             };
             let measure =
                 |value: &serde_json::Value| -> usize { render(&compact, value).chars().count() };
-            crate::cli::response::fit_source_bodies(
+            crate::cli::response::fit_sources(
                 &mut response,
-                body_paths,
                 self.max_response_chars,
+                cutting,
                 &measure,
             );
             if crate::cli::response::fit_to_char_budget(

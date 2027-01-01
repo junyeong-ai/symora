@@ -417,7 +417,7 @@ pub(super) fn parse_text_edits(
             )));
         };
         // Decode the wire columns to native scalar offsets against the target
-        // file so apply_text_edits slices the correct bytes. FAIL CLOSED if the
+        // file so the edit is made at the correct bytes. FAIL CLOSED if the
         // target line cannot be read: an edit must never be applied at a guessed
         // byte offset (silent corruption on a multibyte line).
         let (Some(start_char), Some(end_char)) = (

@@ -442,6 +442,7 @@ pub async fn execute(args: DiffImpactArgs, app: &App) -> Result<()> {
             first: &["/unmeasured_files", "/deleted"],
             narrowing: "narrow the diff with --path",
             relist: Some(RELIST_CALLERS),
+            ..Cutting::default()
         },
     );
     Ok(())

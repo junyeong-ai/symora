@@ -943,7 +943,7 @@ fn a_python_member_is_renamed_with_every_override() {
     };
     let edits = |name: &str, occurrence| {
         let page = session.ask(&["rename", &at(name, occurrence), "renamed", "--dry-run"]);
-        let count = page["changes"][0]["edit_count"].as_u64();
+        let count = page["items"][0]["edit_count"].as_u64();
         (count.unwrap_or_else(|| panic!("{page}")), page)
     };
     let (attributes, kind) = edits("kind", 1);
@@ -1119,7 +1119,7 @@ fn a_use_is_counted_and_renamed_wherever_git_tracks_it() {
 
     let rename = |at| session.ask(&["rename", at, "renamed", "--dry-run"]);
     assert_eq!(
-        files(&rename("src/m.py:1"), "changes"),
+        files(&rename("src/m.py:1"), "items"),
         [".ci/scripts/nightly.py", "src/build/job.py", "src/m.py"]
     );
     // A line of its body does not ask for the function to be renamed.
@@ -1195,7 +1195,7 @@ fn tsc_finds_the_uses_in_projects_nothing_has_opened() {
 
     let renamed = session.ask(&["rename", "core/src/index.ts:1:17", "size", "--dry-run"]);
     assert_eq!(
-        files(&renamed, "changes"),
+        files(&renamed, "items"),
         ["core/src/index.ts", "named/src/a.ts", "named/test/a.ts"],
         "{renamed}"
     );
@@ -1318,7 +1318,7 @@ fn tsc_uses_in_ignored_files_are_named_wherever_they_are_not_counted() {
     );
     let rename = session.ask(&["rename", "src/total.ts:1:17", "sum", "--dry-run"]);
     assert_eq!(
-        files(&rename, "changes"),
+        files(&rename, "items"),
         ["legacy/direct.ts", "src/mid.ts", "src/total.ts"],
         "{rename}"
     );
@@ -1487,7 +1487,7 @@ fn gopls_answers_across_the_modules_that_replace_one_another() {
         "Surface",
         "--accept-unconfirmed",
     ]);
-    assert_eq!(renamed["affected_files"], 3, "{renamed}");
+    assert_eq!(renamed["count"], 3, "{renamed}");
     for file in ["app/main.go", "tool/main.go"] {
         let content = std::fs::read_to_string(repo.path().join(file)).unwrap();
         assert!(content.contains("core.Surface()"), "{file}: {content}");
@@ -1769,7 +1769,7 @@ fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
     };
     let renamed = settled(&["rename", "src/lib.rs:1:8", "size", "--dry-run"]);
     assert!(renamed.get("indexing").is_none(), "{renamed}");
-    assert_eq!(renamed["affected_files"], 2, "{renamed}");
+    assert_eq!(renamed["count"], 2, "{renamed}");
     let refs = settled(&["refs", "src/lib.rs:1"]);
     assert!(refs.get("indexing").is_none(), "{refs}");
     assert_eq!(refs["items"][0]["file"], "tools/gen/src/lib.rs", "{refs}");
@@ -1839,7 +1839,7 @@ fn rust_analyzer_answers_for_every_crate_that_holds_a_file() {
     assert_eq!(
         named(
             &["rename", "shape/src/lib.rs:4:8", "paint", "--dry-run"],
-            "changes"
+            "items"
         ),
         ["facade/src/lib.rs", "shape/src/lib.rs", "tool/src/main.rs"]
     );

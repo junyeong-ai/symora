@@ -108,4 +108,7 @@ pub struct LineRange {
 pub struct FileChangeOutput {
     pub file: String,
     pub edit_count: usize,
+    /// The edits as diff hunks, present on dry runs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
 }

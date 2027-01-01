@@ -14,7 +14,7 @@ use crate::models::symbol::Language;
 
 use super::splice::FileDocument;
 use super::target::resolve_file_path;
-use super::workspace_edit::{apply_resolved_edits, resolve_text_edits, text_edit_hunk};
+use super::workspace_edit::{apply_resolved_edits, resolve_text_edits, text_edit_hunks};
 use super::write::write_file;
 use super::{EditPreview, finish};
 
@@ -153,7 +153,7 @@ pub(super) async fn pattern_edit(
             },
             bytes_changed: edit.text.len() as i64 - (edit.end - edit.start) as i64,
             dry_run,
-            preview: dry_run.then(|| text_edit_hunk(&doc.content, edit, m.start_line)),
+            preview: dry_run.then(|| text_edit_hunks(&doc.content, std::slice::from_ref(edit))),
             preview_id: None,
             dangling_references: None,
             references_status: None,
