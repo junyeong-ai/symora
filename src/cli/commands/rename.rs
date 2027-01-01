@@ -26,7 +26,8 @@ use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
 };
-use crate::models::symbol::{Language, Location, Symbol};
+use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
+use crate::services::lsp::helpers::ProjectSource;
 use crate::services::symbols::SymbolExtractor;
 
 #[derive(Args, Debug)]
@@ -209,6 +210,53 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     Ok(())
 }
 
+/// A hint of the methods that implement a renamed Go interface method and keep
+/// the old name. gopls (0.25.0) renames one where a package it visits from then
+/// on holds it, so one declared below the package that uses it as the interface
+/// is left. A type need not be meant to implement what it does, so they are
+/// named and not renamed.
+async fn kept_implementations(
+    app: &App,
+    loc: &ParsedLocation,
+    renamed: &RenameResult,
+) -> Result<Option<String>, LspError> {
+    let lsp = app.lsp.as_ref();
+    let found = match lsp
+        .find_implementations(&loc.file, loc.line, loc.column)
+        .await
+    {
+        Ok(found) => found.data,
+        // gopls answers so of what is neither a method nor a type, and another
+        // server given for Go may not list implementations at all.
+        Err(error) if error.is_unsupported() => return Ok(None),
+        Err(LspError::ServerError { .. }) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let source = ProjectSource::of(app.root());
+    let mut kept = Vec::new();
+    for at in (found.iter()).filter(|at| source.holds(&at.file) && !renamed.edits(at)) {
+        let options = FindSymbolsOptions::default().with_depth(10);
+        let symbols = lsp.find_symbols(&at.file, options).await?;
+        // A type that implements a renamed one has a name of its own.
+        let is_method = find_named_at_position(&symbols, at.line, at.column)
+            .is_some_and(|symbol| symbol.kind == SymbolKind::Method);
+        if is_method {
+            let at = LocationOutput::from_location(at, app.root());
+            kept.push(format!("{}:{}:{}", at.file, at.line, at.column));
+        }
+    }
+    Ok((!kept.is_empty()).then(|| {
+        format!(
+            "{} method(s) that implement or are implemented by the renamed one keep its old name: \
+             {}. Where a value of such a type is used as the interface, edit the method and its \
+             uses too: symora refs -- {}",
+            kept.len(),
+            name_some(&kept),
+            shell_arg(&kept[0])
+        )
+    }))
+}
+
 /// ty and tsc write any text they are given over the name and its uses.
 fn refuse_unwritable_name(
     loc: &ParsedLocation,
@@ -286,13 +334,17 @@ async fn rename(
     let mut answer = lsp
         .rename(&loc.file, loc.line, loc.column, new_name)
         .await?;
-    let Some(renamed) = answer
-        .data
-        .as_mut()
-        .filter(|_| Language::from_path(&loc.file) == Language::Python)
-    else {
+    let language = Language::from_path(&loc.file);
+    let Some(renamed) = answer.data.as_mut() else {
         return Ok((answer, Vec::new()));
     };
+    if language == Language::Go {
+        let kept = kept_implementations(app, loc, renamed).await?;
+        return Ok((answer, kept.into_iter().collect()));
+    }
+    if language != Language::Python {
+        return Ok((answer, Vec::new()));
+    }
     let options = FindSymbolsOptions::default().with_depth(10);
     let symbols = lsp.find_symbols(&loc.file, options.clone()).await?;
     let anchor = anchor_at(lsp, loc, &symbols, loc.line, loc.column, options).await?;

@@ -32,6 +32,8 @@ func (i *Item) Save() int { // ^Item.Save =Item +Save <Save
 	return i.Cost() // =Cost
 }
 
+var _ Saver = (*Item)(nil) // =Saver =Item
+
 type Base struct{ Shared int } // !Base !Shared
 
 func (b Base) Run() int { // !Run =Base
