@@ -185,7 +185,7 @@ mod tests {
     #[tokio::test]
     async fn a_queued_request_expires_without_dispatch_and_the_connection_remains_usable() {
         let root = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let semaphore = Arc::new(Semaphore::new(0));
         let config = Arc::new(DaemonRuntimeConfig {
             socket_path: root.path().join("daemon.sock"),
@@ -259,7 +259,7 @@ mod tests {
     #[tokio::test]
     async fn a_request_bound_to_another_instance_is_refused_before_its_work() {
         let root = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let config = Arc::new(DaemonRuntimeConfig {
             socket_path: root.path().join("daemon.sock"),
             pid_path: root.path().join("daemon.pid"),
@@ -355,7 +355,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_queued_when_its_daemon_stops_is_answered_as_stopping() {
         let root = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let (shutdown, _) = watch::channel(false);
         let (client, server) = UnixStream::pair().unwrap();
         let handler = tokio::spawn(handle_connection(
@@ -425,7 +425,7 @@ mod tests {
             PoolOwner::OneCommand,
         ));
         let ctx = Arc::new(ctx);
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root);
         projects
             .write()
             .await

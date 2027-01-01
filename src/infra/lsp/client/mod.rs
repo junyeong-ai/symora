@@ -42,6 +42,7 @@ use process::ServerProcess;
 pub use diagnostic_pull::DiagnosticPull;
 pub use given_projects::{GivenProjects, ProjectScope};
 pub use indexing::{IndexingEvent, IndexingQuery, IndexingState};
+use package_imports::touches_package_link;
 pub use package_imports::{PackageImport, WorkspacePackage};
 
 type PendingRequest = oneshot::Sender<Response>;
@@ -1721,11 +1722,22 @@ impl LspClient {
         Ok(Value::Null)
     }
 
+    /// Whether the server would go on answering from before `changes`, whatever
+    /// it is told of them. tsc (7.1.2) keeps what a package link led to until it
+    /// hears of the very files it read through it, and a watch reports the link
+    /// alone. clangd reads the sources it indexed again only as it starts.
+    pub fn is_outdated_by(&self, changes: &[FileChange]) -> bool {
+        match self.language {
+            Language::TypeScript | Language::JavaScript => touches_package_link(changes),
+            Language::Cpp => clang_builds::concern_sources(changes),
+            _ => false,
+        }
+    }
+
     /// Tell the server about the changes on disk its watchers asked for.
     /// They join its [`Backlog`], so the caller never waits on the server and
     /// no budget of anyone's cuts them off while it lives.
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
-        self.clang_builds.note(changes);
         self.held_projects.note(changes);
         self.joined_modules.note(changes);
         self.linked_projects.note(changes);
@@ -1751,6 +1763,17 @@ impl LspClient {
                 self.language,
             ));
         }
+    }
+
+    /// Wait until the server has been written the changes on disk reported so
+    /// far, so that what it is asked next it answers from them.
+    pub async fn hear_of_changes(&self) {
+        let mut flushing = self
+            .watched_backlog
+            .lock()
+            .expect("watched-file backlog poisoned")
+            .flushing();
+        let _ = flushing.wait_for(|flushing| !flushing).await;
     }
 
     pub fn config(&self) -> &crate::config::LspRuntimeConfig {

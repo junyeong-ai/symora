@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use globset::{GlobBuilder, GlobMatcher};
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode};
@@ -14,7 +15,7 @@ use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use regex_automata::Anchored;
 use regex_automata::hybrid::dfa::DFA;
 use regex_automata::util::{start, syntax};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::protocol::{
     DidChangeWatchedFilesRegistrationOptions, FileChangeType, FileEvent, GlobPattern, Registration,
@@ -221,7 +222,7 @@ const COMPACT_FROM: usize = 4096;
 #[derive(Default)]
 pub struct Backlog {
     events: Vec<FileEvent>,
-    flushing: bool,
+    flushing: watch::Sender<bool>,
     compact_at: usize,
 }
 
@@ -233,14 +234,19 @@ impl Backlog {
             compact(&mut self.events);
             self.compact_at = 2 * self.events.len();
         }
-        !std::mem::replace(&mut self.flushing, true)
+        !self.flushing.send_replace(true)
+    }
+
+    /// Ends its wait for `false` once every event queued so far is written.
+    pub fn flushing(&self) -> watch::Receiver<bool> {
+        self.flushing.subscribe()
     }
 
     /// The events the flush writes next, or `None` once there are none and
     /// the flush ends.
     pub fn next_write(&mut self) -> Option<Vec<FileEvent>> {
         if self.events.is_empty() {
-            self.flushing = false;
+            self.flushing.send_replace(false);
             return None;
         }
         self.compact_at = 0;
@@ -250,7 +256,7 @@ impl Backlog {
     /// The server's input is gone, so nothing queued can reach it.
     pub fn abandon(&mut self) {
         self.events.clear();
-        self.flushing = false;
+        self.flushing.send_replace(false);
     }
 }
 
@@ -281,6 +287,68 @@ pub enum Batch {
     Changes(Vec<FileChange>),
     /// The watcher dropped events, so no list of changes is complete.
     Rescan,
+}
+
+/// Tells when a watch has reported every change made before a moment. Changes
+/// reach it some milliseconds late, and so does a file written at that moment
+/// outside the tree and watched with it.
+pub struct Markers {
+    /// Where they are written, as events name it.
+    directory: PathBuf,
+    reported: watch::Sender<u64>,
+}
+
+/// How many markers this process has written, whatever watch they were for.
+static MARKERS: AtomicU64 = AtomicU64::new(0);
+
+/// What the name of each marker of this process begins with: other daemons
+/// write theirs into the same directory.
+fn marker_prefix() -> String {
+    format!("marker-{}-", std::process::id())
+}
+
+impl Markers {
+    /// Wait until every change made before this call has been reported. FSEvents
+    /// gives what it reports together in no order, so one may still follow the
+    /// first marker, and none follows a marker written once that has passed.
+    pub async fn catch_up(&self) -> std::io::Result<()> {
+        self.mark().await?;
+        self.mark().await
+    }
+
+    async fn mark(&self) -> std::io::Result<()> {
+        let marker = MARKERS.fetch_add(1, Ordering::AcqRel) + 1;
+        // Removed when dropped, by a caller that stops waiting too.
+        let _file = tempfile::Builder::new()
+            .prefix(&format!("{}{marker}", marker_prefix()))
+            .rand_bytes(0)
+            .tempfile_in(&self.directory)?;
+        let mut reported = self.reported.subscribe();
+        let _ = reported.wait_for(|reported| *reported >= marker).await;
+        Ok(())
+    }
+
+    /// The last marker `events` report, or the last written where some were
+    /// lost, which may have been its.
+    pub fn last_in(&self, events: &[RawEvent]) -> Option<u64> {
+        if (events.iter().flatten()).any(notify::Event::need_rescan) {
+            return Some(MARKERS.load(Ordering::Acquire));
+        }
+        let paths = events.iter().flatten().flat_map(|event| &event.paths);
+        let names = paths.filter_map(|path| path.strip_prefix(&self.directory).ok()?.to_str());
+        let prefix = marker_prefix();
+        let marked = names.filter_map(|name| name.strip_prefix(&prefix)?.parse().ok());
+        marked.max()
+    }
+
+    /// Say that what was reported up to `marker` has been dealt with.
+    pub fn pass(&self, marker: u64) {
+        (self.reported).send_if_modified(|reported| {
+            let is_later = marker > *reported;
+            *reported = marker.max(*reported);
+            is_later
+        });
+    }
 }
 
 /// A watch on the workspace tree. Dropping it stops the watch and closes the
@@ -337,6 +405,17 @@ impl WorkspaceWatcher {
         };
         this.watch_root(&watch_root)?;
         Ok((this, events, watch_root))
+    }
+
+    /// Watch for markers in `directory` too, which has to outlast this watch.
+    pub fn watch_markers(&mut self, directory: &Path) -> notify::Result<Markers> {
+        let directory = directory.canonicalize()?;
+        self.watcher
+            .watch(&directory, RecursiveMode::NonRecursive)?;
+        Ok(Markers {
+            directory,
+            reported: watch::Sender::new(0),
+        })
     }
 
     /// Watch the tree afresh once events were lost. On Linux the watch
@@ -1515,6 +1594,45 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
         false
+    }
+
+    /// What changed before a command asked is reported by the time its wait
+    /// ends, and losing events ends it too.
+    #[tokio::test]
+    async fn a_marker_passes_after_what_changed_before_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (mut watcher, mut events, _) = WorkspaceWatcher::start(&root).unwrap();
+        let runtime_dir = tempfile::tempdir().unwrap();
+        let markers = &watcher.watch_markers(runtime_dir.path()).unwrap();
+        let (passed, reported) = watch::channel(HashSet::new());
+        let follow = async move {
+            let mut reported = HashSet::new();
+            loop {
+                let event = events.recv().await.expect("the watch goes on");
+                reported.extend(event.iter().flat_map(|event| event.paths.clone()));
+                if let Some(marker) = markers.last_in(&[event]) {
+                    passed.send_replace(reported.clone());
+                    markers.pass(marker);
+                }
+            }
+        };
+        let change = async {
+            for round in 0..5 {
+                let changed = root.join(format!("{round}.py"));
+                std::fs::write(&changed, "").unwrap();
+                markers.catch_up().await.unwrap();
+                assert!(reported.borrow().contains(&changed), "{round}");
+            }
+        };
+        tokio::select! {
+            () = follow => {}
+            () = change => {}
+        }
+
+        let lost = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let written = MARKERS.load(Ordering::Acquire);
+        assert!(markers.last_in(&[Ok(lost)]) >= Some(written));
     }
 
     /// Reading the tree queues nothing: inotify's queue holds only events

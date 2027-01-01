@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use futures::future::join_all;
@@ -11,7 +11,7 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use super::client::LspClient;
 use super::limit::{Command, ServerLimit};
 use super::servers::{self, ServerConfig, ServerLaunch};
-use super::watch::{Batch, RawEvent, WorkspaceWatcher};
+use super::watch::{Batch, Markers, RawEvent, WorkspaceWatcher};
 use crate::error::{LspError, UnreadInput};
 use crate::models::symbol::Language;
 
@@ -20,7 +20,12 @@ pub enum PoolOwner {
     /// Commands until it is stopped. A file that changes on disk between two
     /// of them has to reach the servers, and the servers kept for the next
     /// one count toward the limit it shares with its other pools.
-    Daemon(Arc<ServerLimit>),
+    Daemon {
+        limit: Arc<ServerLimit>,
+        /// Where the daemon is reached, so it is there for as long as the
+        /// daemon answers.
+        runtime_dir: PathBuf,
+    },
     /// One command, exiting with it. Its servers read the disk as
     /// it is, and a watch would cost a walk of the whole tree for nothing.
     /// They are still offered file watching, so none watches the tree itself
@@ -140,6 +145,8 @@ pub struct LspManager {
     /// together share one start: two walks of the tree would compete for the
     /// same watch budget.
     watcher: OnceCell<Mutex<WorkspaceWatcher>>,
+    /// Those of that watch.
+    markers: OnceLock<Arc<Markers>>,
 }
 
 impl LspManager {
@@ -149,7 +156,7 @@ impl LspManager {
         owner: PoolOwner,
     ) -> Self {
         let clients = Arc::default();
-        if let PoolOwner::Daemon(limit) = &owner {
+        if let PoolOwner::Daemon { limit, .. } = &owner {
             limit.count(&clients);
         }
         Self {
@@ -159,6 +166,7 @@ impl LspManager {
             configs: servers::merged(&runtime_config.servers),
             runtime_config,
             watcher: OnceCell::new(),
+            markers: OnceLock::new(),
         }
     }
 
@@ -188,9 +196,13 @@ impl LspManager {
         language: Language,
     ) -> Result<Arc<LspClient>, LspError> {
         let command = match &self.owner {
-            PoolOwner::Daemon(limit) => Some(limit.running_command()),
+            PoolOwner::Daemon { limit, .. } => Some(limit.running_command()),
             PoolOwner::OneCommand => None,
         };
+        if let Some(command) = &command {
+            let caught_up = || self.catch_up();
+            command.caught_up.get_or_try_init(caught_up).await?;
+        }
         loop {
             let pooled = self.pool().get(&language).map(|state| match state {
                 ClientState::Live { client } => {
@@ -209,6 +221,7 @@ impl LspManager {
                     } else if !client.follows_ignore_rules().await {
                         self.withdraw(language, &client);
                     } else {
+                        client.hear_of_changes().await;
                         return Ok(client);
                     }
                     continue;
@@ -289,9 +302,9 @@ impl LspManager {
         launch: &ServerLaunch,
         admit: impl FnOnce(&Arc<LspClient>),
     ) -> Result<Arc<LspClient>, LspError> {
-        let offers_file_watching = match self.owner {
+        let offers_file_watching = match &self.owner {
             PoolOwner::OneCommand => true,
-            PoolOwner::Daemon(_) => self.watch_workspace().await,
+            PoolOwner::Daemon { runtime_dir, .. } => self.watch_workspace(runtime_dir).await,
         };
         let client = LspClient::new(
             language,
@@ -313,28 +326,34 @@ impl LspManager {
     /// A server that answers for as long as this pool stands is offered file
     /// watching only while a watch stands behind it, because a server offered
     /// it leaves the watching to the client.
-    async fn watch_workspace(self: &Arc<Self>) -> bool {
+    async fn watch_workspace(self: &Arc<Self>, runtime_dir: &Path) -> bool {
         let mut installed = None;
         let started = self
             .watcher
             .get_or_try_init(|| async {
-                let root = self.root.clone();
-                let (watcher, events, watch_root) =
-                    tokio::task::spawn_blocking(move || WorkspaceWatcher::start(&root))
-                        .await
-                        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
-                installed = Some((events, watch_root));
+                let (root, runtime_dir) = (self.root.clone(), runtime_dir.to_path_buf());
+                let start = move || {
+                    let (mut watcher, events, watch_root) = WorkspaceWatcher::start(&root)?;
+                    let markers = Arc::new(watcher.watch_markers(&runtime_dir)?);
+                    Ok::<_, notify::Error>((watcher, (events, watch_root, markers)))
+                };
+                let (watcher, rest) = tokio::task::spawn_blocking(start)
+                    .await
+                    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))?;
+                installed = Some(rest);
                 Ok::<_, notify::Error>(Mutex::new(watcher))
             })
             .await;
         // Forwarding begins once the watcher is in place to follow what the
         // events report; until then they wait in the channel.
-        if let Some((events, watch_root)) = installed {
+        if let Some((events, watch_root, markers)) = installed {
             tokio::spawn(forward_file_changes(
                 Arc::downgrade(self),
                 events,
                 watch_root,
+                Arc::clone(&markers),
             ));
+            let _ = self.markers.set(markers);
         }
         match started {
             Ok(_) => true,
@@ -346,6 +365,16 @@ impl LspManager {
                 false
             }
         }
+    }
+
+    /// Wait until the servers are told what changed on disk before this call, so
+    /// that a command run right after an edit is answered from it. Nothing is
+    /// watched before the first server starts, which reads the disk as it is.
+    async fn catch_up(&self) -> Result<(), LspError> {
+        if let Some(markers) = self.markers.get() {
+            markers.catch_up().await?;
+        }
+        Ok(())
     }
 
     /// Keep the watch over what a batch reports: follow what changed and
@@ -586,6 +615,7 @@ async fn forward_file_changes(
     manager: Weak<LspManager>,
     mut events: mpsc::UnboundedReceiver<RawEvent>,
     watch_root: PathBuf,
+    markers: Arc<Markers>,
 ) {
     while let Some(first) = events.recv().await {
         let mut batch = vec![first];
@@ -595,6 +625,7 @@ async fn forward_file_changes(
         let Some(manager) = manager.upgrade() else {
             break;
         };
+        let marker = markers.last_in(&batch);
         let reduced = super::watch::reduce(batch, &watch_root, &manager.root);
         let following = Arc::clone(&manager);
         let root = watch_root.clone();
@@ -602,6 +633,9 @@ async fn forward_file_changes(
             .await
             .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
         manager.apply_file_changes(followed).await;
+        if let Some(marker) = marker {
+            markers.pass(marker);
+        }
     }
 }
 
@@ -773,6 +807,7 @@ exec sleep 600
 
         pub(crate) struct FakeServer {
             pub(crate) dir: tempfile::TempDir,
+            runtime_dir: tempfile::TempDir,
         }
 
         impl FakeServer {
@@ -782,13 +817,22 @@ exec sleep 600
                 let script = dir.path().join("fake-ls");
                 std::fs::write(&script, FAKE_SERVER).unwrap();
                 std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
-                Self { dir }
+                let runtime_dir = tempfile::tempdir().unwrap();
+                Self { dir, runtime_dir }
             }
 
             /// A pool whose Go server is the fake, answering `initialize`
             /// per `behavior` after `delay_secs`.
             fn manager(&self, behavior: &str, delay_secs: u32) -> Arc<LspManager> {
-                self.manager_watching(behavior, delay_secs, daemon())
+                self.manager_watching(behavior, delay_secs, self.daemon(&ServerLimit::new(1)))
+            }
+
+            /// The owner of a pool that shares `limit`.
+            fn daemon(&self, limit: &Arc<ServerLimit>) -> PoolOwner {
+                PoolOwner::Daemon {
+                    limit: Arc::clone(limit),
+                    runtime_dir: self.runtime_dir.path().to_path_buf(),
+                }
             }
 
             fn manager_watching(
@@ -823,8 +867,7 @@ exec sleep 600
 
             /// A daemon's pool that shares `limit`.
             fn sharing(&self, limit: &Arc<ServerLimit>) -> Arc<LspManager> {
-                let owner = PoolOwner::Daemon(Arc::clone(limit));
-                self.manager_watching("serve", 0, owner)
+                self.manager_watching("serve", 0, self.daemon(limit))
             }
 
             pub(crate) fn server(
@@ -971,11 +1014,6 @@ exec sleep 600
                      even under the full start budget"
                 );
             }
-        }
-
-        /// The owner of a pool that shares its limit with no other.
-        fn daemon() -> PoolOwner {
-            PoolOwner::Daemon(ServerLimit::new(1))
         }
 
         /// A command that asked `manager` for its server and runs until it is
@@ -1136,7 +1174,7 @@ exec sleep 600
             let manager = Arc::new(LspManager::new(
                 fake.dir.path().to_path_buf(),
                 Arc::new(crate::config::LspRuntimeConfig::from(&config)),
-                daemon(),
+                fake.daemon(&ServerLimit::new(1)),
             ));
             let linked = Batch::Changes(vec![FileChange {
                 path: fake.dir.path().join("node_modules/core"),
@@ -1268,7 +1306,7 @@ exec sleep 600
         async fn an_abandoned_start_neither_leaks_nor_blocks_the_next_caller() {
             waited_out(async |budget| {
                 let fake = FakeServer::new();
-                let manager = fake.budgeted("hang", 0, daemon(), budget);
+                let manager = fake.budgeted("hang", 0, fake.daemon(&ServerLimit::new(1)), budget);
                 // Abandoned once the server has run, so the leak check below is
                 // about a process that existed rather than one the start budget
                 // killed before it could record itself.

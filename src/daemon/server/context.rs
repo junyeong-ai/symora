@@ -18,13 +18,15 @@ type Contexts = HashMap<PathBuf, Arc<ProjectContext>>;
 pub(super) struct Projects {
     contexts: RwLock<Contexts>,
     pub(super) servers: Arc<ServerLimit>,
+    runtime_dir: PathBuf,
 }
 
 impl Projects {
-    pub(super) fn new(max_servers: usize) -> Arc<Self> {
+    pub(super) fn new(max_servers: usize, runtime_dir: &Path) -> Arc<Self> {
         Arc::new(Self {
             contexts: RwLock::default(),
             servers: ServerLimit::new(max_servers),
+            runtime_dir: runtime_dir.to_path_buf(),
         })
     }
 
@@ -66,15 +68,11 @@ impl ProjectContext {
     fn new(
         path: &Path,
         config: Arc<crate::config::LspRuntimeConfig>,
-        servers: Arc<ServerLimit>,
+        owner: PoolOwner,
         predecessor: Option<Arc<ProjectContext>>,
     ) -> Self {
         Self {
-            lsp: Arc::new(DefaultLspService::new(
-                path,
-                Arc::clone(&config),
-                PoolOwner::Daemon(servers),
-            )),
+            lsp: Arc::new(DefaultLspService::new(path, Arc::clone(&config), owner)),
             config,
             last_used: AtomicU64::new(epoch_millis()),
             request_count: AtomicU64::new(0),
@@ -132,7 +130,10 @@ impl ProjectContext {
         Self::new(
             path,
             DaemonRuntimeConfig::load_lsp_config(path),
-            ServerLimit::new(1),
+            PoolOwner::Daemon {
+                limit: ServerLimit::new(1),
+                runtime_dir: path.to_path_buf(),
+            },
             None,
         )
     }
@@ -208,7 +209,10 @@ async fn lease_under(
     let ctx = Arc::new(ProjectContext::new(
         &path,
         config,
-        Arc::clone(&projects.servers),
+        PoolOwner::Daemon {
+            limit: Arc::clone(&projects.servers),
+            runtime_dir: projects.runtime_dir.clone(),
+        },
         previous,
     ));
     guard.insert(path, Arc::clone(&ctx));
@@ -271,7 +275,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(root.path().join("main.py"), "value = 1\n").unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let request = tokio::spawn({
             let projects = Arc::clone(&projects);
             let path = root.path().to_path_buf();
@@ -331,7 +335,7 @@ mod tests {
     async fn restart_preserves_busy_requests_other_projects_and_reloads_config() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, first.path());
         let path = first.path().to_str().unwrap();
         assert_eq!(
             restart_project(&projects, path).await,
@@ -387,7 +391,7 @@ mod tests {
         let configure = |text: &str| {
             std::fs::write(root.path().join(".symora/config.toml"), text).unwrap();
         };
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
 
         configure("[lsp]\ntimeout_secs = 17\n");
         let held = get_context(&projects, path).await.unwrap();
@@ -421,7 +425,7 @@ mod tests {
     #[tokio::test]
     async fn live_lease_defers_idle_time_until_release() {
         let root = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let lease = get_context(&projects, root.path().to_str().unwrap())
             .await
             .unwrap();
@@ -469,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn overlapping_leases_stay_busy_until_both_release() {
         let root = tempfile::tempdir().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let first = get_context(&projects, root.path().to_str().unwrap())
             .await
             .unwrap();

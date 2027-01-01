@@ -12,6 +12,9 @@ pub(super) fn go_init_options(filter: &FileFilter) -> Value {
         "staticcheck": true,
         "gofumpt": false,
         "semanticTokens": true,
+        // By default it holds a reported change back for 50 ms, and answers what
+        // it is asked meanwhile from before it.
+        "watchedFileDelay": "0s",
         // Derived from the project's ignore policy so gopls and symora's walk
         // agree on which files exist (see init_options/exclude.rs). gopls skips
         // dotted dirs and testdata itself, so the policy need not name them.
