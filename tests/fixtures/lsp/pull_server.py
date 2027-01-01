@@ -9,13 +9,27 @@ def send(message):
     sys.stdout.buffer.flush()
 
 
+def publish(uri, items):
+    send({"jsonrpc": "2.0", "method": "textDocument/publishDiagnostics",
+          "params": {"uri": uri, "diagnostics": items}})
+
+
+def error_at(line):
+    return {
+        "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}},
+        "severity": 1, "message": "error",
+    }
+
+
 def status(quiescent, health="ok"):
     send({"jsonrpc": "2.0", "method": "experimental/serverStatus",
           "params": {"health": health, "quiescent": quiescent}})
 
 
 # Answers diagnostic pulls with an error for each line of a document's
-# current text that reads `error`, and never publishes. By argument:
+# current text that reads `error`, and publishes of no other than one that
+# reads `excluded`: nothing at first, and why it refuses its pull once it has,
+# as gopls does. By argument:
 #   registered: registers its provider once told `initialized`, as ty does
 #   workspace: declares its provider at initialize and reports workspace
 #     status, as rust-analyzer does. Its workspace loads until a document
@@ -67,6 +81,8 @@ while True:
         lines = text.splitlines()
         texts[document["uri"]] = lines
         pending[document["uri"]] = [word for word in ("reload", "cancel") if word in lines]
+        if "excluded" in lines:
+            publish(document["uri"], [])
         for word, health in (("ready", "ok"), ("degraded", "warning"), ("failed", "error")):
             if mode == "workspace" and word in lines:
                 analyzed = health != "error"
@@ -76,6 +92,11 @@ while True:
         lines = texts.get(uri, [])
         if "slow" in lines:
             time.sleep(0.5)
+        if "excluded" in lines:
+            send({"jsonrpc": "2.0", "id": message["id"], "error": {"code": 0, "message": "in no build"}})
+            time.sleep(0.3)
+            publish(uri, [error_at(lines.index("excluded"))])
+            continue
         if "cancel" in pending.get(uri, []):
             pending[uri].remove("cancel")
             send({"jsonrpc": "2.0", "id": message["id"], "error": {
@@ -89,10 +110,7 @@ while True:
             lines = []
         if mode == "workspace" and not analyzed:
             lines = []
-        items = [{
-            "range": {"start": {"line": line, "character": 0}, "end": {"line": line, "character": 5}},
-            "severity": 1, "message": "error",
-        } for line, content in enumerate(lines) if content == "error"]
+        items = [error_at(line) for line, content in enumerate(lines) if content == "error"]
         send({"jsonrpc": "2.0", "id": message["id"], "result": {"kind": "full", "items": items}})
     elif method == "experimental/openCargoToml":
         lines = texts.get(params["textDocument"]["uri"], [])

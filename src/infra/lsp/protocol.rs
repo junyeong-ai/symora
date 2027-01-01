@@ -671,11 +671,15 @@ pub struct DocumentFilter {
 }
 
 /// The answer to a `textDocument/diagnostic` pull. `Unchanged` is only an
-/// answer to a pull that named a previous result.
+/// answer to a pull that named a previous result. gopls (0.25.0) leaves the kind
+/// of its full ones empty.
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum DocumentDiagnosticReport {
-    Full { items: Vec<LspDiagnostic> },
+    #[serde(alias = "")]
+    Full {
+        items: Vec<LspDiagnostic>,
+    },
     Unchanged,
 }
 
