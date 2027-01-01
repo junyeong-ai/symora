@@ -424,6 +424,8 @@ pub struct LspClient {
     pull_providers: std::sync::Mutex<PullProviders>,
     /// What the server is answered when it asks for its configuration.
     settings: RwLock<Option<serde_json::Value>>,
+    /// What the server was started with.
+    configuration: Mutex<Option<ServerConfiguration>>,
 }
 
 /// Walk a dotted configuration section path ("ty.configuration") through
@@ -482,6 +484,7 @@ impl LspClient {
             package_imports: package_imports::PackageImports::default(),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
+            configuration: Mutex::new(None),
         })
     }
 
@@ -577,6 +580,29 @@ impl LspClient {
         self.intake.untaken_since(since)
     }
 
+    /// Whether the server was started under ignore rules that are others now, so
+    /// that it leaves out files symora reads, which no answer of its own shows.
+    pub async fn is_under_old_ignore_rules(&self) -> bool {
+        let mut started_with = self.configuration.lock().await;
+        let Some(started) = started_with.as_ref() else {
+            return false;
+        };
+        if !started.may_be_outdated() {
+            return false;
+        }
+        let (language, root, config) = (self.language, self.root.clone(), self.config.clone());
+        let now = tokio::task::spawn_blocking(move || {
+            ServerConfiguration::resolve(language, &root, &config)
+        })
+        .await
+        .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+        let is_same = now.says_the_same_as(started);
+        if is_same {
+            *started_with = Some(now);
+        }
+        !is_same
+    }
+
     /// Check if server is running
     pub async fn is_running(&self) -> bool {
         if self.terminated.load(Ordering::Acquire) || !self.input_open() {
@@ -634,7 +660,7 @@ impl LspClient {
                 name: "symora".to_string(),
                 version: Some(env!("CARGO_PKG_VERSION").to_string()),
             }),
-            initialization_options: configuration.initialization_options,
+            initialization_options: configuration.initialization_options.clone(),
         };
 
         tracing::debug!(
@@ -688,6 +714,7 @@ impl LspClient {
                 Some(serde_json::json!({"settings": configuration.settings})),
             ));
         }
+        *self.configuration.lock().await = Some(configuration);
         let stdin_guard = Arc::clone(&self.stdin).lock_owned().await;
         if stdin_guard.is_none() {
             return Err(self.handshake_failure(LspError::NotConnected));

@@ -3,6 +3,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::config::LspRuntimeConfig;
+use crate::infra::file_filter::{FileFilter, PolicySources};
 use crate::models::symbol::Language;
 
 use super::init_options;
@@ -15,12 +16,14 @@ pub const RUST_ANALYZER: &str = "rust-analyzer";
 pub struct ServerConfiguration {
     pub initialization_options: Option<Value>,
     pub settings: Value,
+    ignore_sources: PolicySources,
 }
 
 impl ServerConfiguration {
     pub fn resolve(language: Language, root: &Path, config: &LspRuntimeConfig) -> Self {
-        let mut initialization_options = init_options::init_options(language, root);
-        let mut settings = init_options::settings(language, root).unwrap_or_else(|| json!({}));
+        let filter = FileFilter::new(root);
+        let mut initialization_options = init_options::init_options(language, &filter);
+        let mut settings = init_options::settings(language, &filter).unwrap_or_else(|| json!({}));
         if let Some(overrides) = config.servers.get(language.lsp_id()) {
             if let Some(options) = &overrides.initialization_options {
                 merge(
@@ -44,7 +47,18 @@ impl ServerConfiguration {
         Self {
             initialization_options,
             settings,
+            ignore_sources: filter.sources(),
         }
+    }
+
+    /// Whether the ignore rules it was resolved under may be others now.
+    pub fn may_be_outdated(&self) -> bool {
+        self.ignore_sources.have_changed()
+    }
+
+    pub fn says_the_same_as(&self, other: &Self) -> bool {
+        self.settings == other.settings
+            && self.initialization_options == other.initialization_options
     }
 }
 

@@ -1,14 +1,13 @@
-use std::path::Path;
-
 use serde_json::{Value, json};
 
 use super::exclude::lsp_exclude_subtree_globs;
+use crate::infra::file_filter::FileFilter;
 
-pub(super) fn php_init_options(root: &Path) -> Value {
+pub(super) fn php_init_options(filter: &FileFilter) -> Value {
     // Policy-derived dependency dirs (so intelephense and symora's walk agree) ∪
     // Laravel runtime dirs that hold generated PHP — compiled Blade views,
     // framework cache — server-specific, not an ignore-policy concern.
-    let mut exclude = lsp_exclude_subtree_globs(root);
+    let mut exclude = lsp_exclude_subtree_globs(filter);
     exclude.extend(
         ["**/storage/**", "**/cache/**"]
             .into_iter()

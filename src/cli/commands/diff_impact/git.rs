@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 
 use crate::cli::errors::{ErrorCode, OutputError};
 use crate::cli::utils::shell_arg;
+use crate::infra::git::path_from_git;
 
 pub(super) struct DiffHunk {
     pub(super) file: PathBuf,
@@ -297,21 +298,6 @@ fn diff_names(
         .filter(|name| !name.is_empty())
         .map(|name| root.join(path_from_git(name)))
         .collect())
-}
-
-/// A path from the bytes git prints for it: exact on Unix, where a file
-/// name is any bytes, and decoded as UTF-8 elsewhere, where names are
-/// Unicode.
-fn path_from_git(bytes: &[u8]) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        PathBuf::from(std::ffi::OsStr::from_bytes(bytes))
-    }
-    #[cfg(not(unix))]
-    {
-        PathBuf::from(String::from_utf8_lossy(bytes).into_owned())
-    }
 }
 
 /// Paths are relative to `root` and limited to it (`--relative`), which need

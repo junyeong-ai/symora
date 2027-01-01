@@ -265,7 +265,9 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 
 ## 검색 대상
 
-`search symbols`는 `.gitignore`를 따르고, `.symora/ignore`로 더 뺄 수 있습니다. 숨김 파일은 빠지지만 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. `.gitignore`와 `.symora/ignore`로 뺀 파일에 있는 참조와 호출은 세지 않습니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다.
+git이 추적하는 파일을 읽습니다. 추적하지 않는 파일은 `.gitignore`에 걸리거나 숨김이면 빠집니다. 실행한 폴더에 `.gitignore`가 없으면 `node_modules`, `build`, `tmp`처럼 흔히 소스가 아닌 이름의 폴더도 빠집니다. 추적하지 않는 숨김 파일은 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. 추적하는 파일을 빼려면 `.symora/ignore`에 적으세요.
+
+빠진 파일에 있는 참조와 호출은 세지 않습니다. 숨김 폴더에 있는 것은 Python, TypeScript, JavaScript에서만 셉니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다.
 
 내장 문법이 있는 언어는 그 문법으로 읽습니다. 그 밖의 언어는 이름이 적힌 파일만 language server에 묻고, 서버가 없으면 `coverage_gaps`에 적습니다.
 

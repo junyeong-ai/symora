@@ -1088,6 +1088,44 @@ fn a_project_that_narrows_what_ty_checks_is_searched_whole() {
     );
 }
 
+/// What git tracks is source to ty under a name it is told to skip, as what lies
+/// beside it is not, from the moment git tracks it.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_use_is_counted_and_renamed_wherever_git_tracks_it() {
+    if !ty_on_path() {
+        return;
+    }
+    let using = "from m import target\n";
+    let repo = repository(&[
+        ("src/m.py", "def target():\n    return 1\n"),
+        ("src/build/job.py", using),
+        ("build/job.py", using),
+        (".ci/scripts/nightly.py", using),
+        (".ci/trees/other/job.py", using),
+    ]);
+    let session = Session::new(
+        "a_use_is_counted_and_renamed_wherever_git_tracks_it",
+        repo.path(),
+    );
+    let refs = || files(&session.ask(&["refs", "src/m.py:1"]), "items");
+    assert_eq!(refs(), [""; 0]);
+    let added = Command::new("git")
+        .args(["add", "src", ".ci/scripts"])
+        .current_dir(repo.path())
+        .status();
+    assert!(added.unwrap().success());
+    assert_eq!(refs(), [".ci/scripts/nightly.py", "src/build/job.py"]);
+
+    let rename = |at| session.ask(&["rename", at, "renamed", "--dry-run"]);
+    assert_eq!(
+        files(&rename("src/m.py:1"), "changes"),
+        [".ci/scripts/nightly.py", "src/build/job.py", "src/m.py"]
+    );
+    // A line of its body does not ask for the function to be renamed.
+    assert_eq!(rename("src/m.py:2")["error"]["code"], "invalid_argument");
+}
+
 /// tsc searches the projects it has loaded alone, so each answer here is of a
 /// workspace whose projects no other references: the first one asked for, and
 /// the one after a project joined.
