@@ -19,7 +19,9 @@ use std::path::{Path, PathBuf};
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::names_in;
+use crate::infra::ast::{
+    GoInterface, WrittenName, identifier_at, interface_at, methods_named, names_in,
+};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Position};
@@ -29,7 +31,11 @@ use crate::services::source_scan::spells_identifier;
 
 use super::beyond::Declared;
 use super::helpers::{parse_location_response, to_lsp_position};
-use super::projects::{CONCURRENT_QUESTIONS, definitions, files_matching, references};
+use super::patterns::written_at;
+use super::projects::{
+    CONCURRENT_QUESTIONS, DEFINITION, IMPLEMENTATIONS, definitions, files_matching,
+    named_by_server, references,
+};
 
 const PARENT_MODULE: &str = "experimental/parentModule";
 
@@ -81,6 +87,54 @@ pub(super) async fn elsewhere(
                 position,
                 uses,
             });
+        }
+    }
+    Ok(found)
+}
+
+/// What implements the Go interface, or the method of one, that `declared` declares
+/// in the files that not every build takes in. gopls (0.25.0) answers for the
+/// machine's own, and asked at one of those it says what that implements.
+pub(super) async fn implementing_in_other_builds(
+    client: &LspClient,
+    declared: &Declared,
+) -> Result<Vec<LspLocation>, LspError> {
+    let mut found = Vec::new();
+    if !client.answers_for_one_build().await {
+        return Ok(found);
+    }
+    let content = tokio::fs::read_to_string(&declared.at.file).await?;
+    let (method, is_type) = match interface_at(&content, (declared.at.line, declared.at.column)) {
+        Some(GoInterface::Type { method }) => (method, true),
+        Some(GoInterface::Method(method)) => (method, false),
+        None => return Ok(found),
+    };
+    for file in in_builds(client, &method).await {
+        let Ok(content) = tokio::fs::read_to_string(&file).await else {
+            continue;
+        };
+        for declaring in methods_named(&content, &method) {
+            client.sync_document(&path_to_uri(&file), &content).await?;
+            let at = match is_type {
+                true => declaring.receiver,
+                false => declaring.at,
+            };
+            let named = named_by_server(client, IMPLEMENTATIONS, &file, &content, at).await?;
+            if !named.iter().any(|of| declared.is_at(of)) {
+                continue;
+            }
+            for at in named_by_server(client, DEFINITION, &file, &content, at).await? {
+                let content = tokio::fs::read_to_string(&at.file).await?;
+                let Some(name) = identifier_at(&content, (at.line, at.column)) else {
+                    continue;
+                };
+                let name = WrittenName {
+                    name: name.to_string(),
+                    line: at.line,
+                    column: at.column,
+                };
+                found.push(written_at(client, &at.file, &content, &name).await);
+            }
         }
     }
     Ok(found)

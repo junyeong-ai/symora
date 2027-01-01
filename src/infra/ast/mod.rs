@@ -19,7 +19,7 @@ pub use call_sites::called_names;
 pub use class_patterns::{
     attribute_of, class_of_attribute, keywords_in_case_clauses, pattern_keywords,
 };
-pub use go_declarations::declared_in_package_too;
+pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, methods_named};
 pub use grammar::grammar;
 pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
