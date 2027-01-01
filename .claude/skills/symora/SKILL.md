@@ -2,7 +2,7 @@
 name: symora
 metadata:
   version: 0.50.2
-description: Finds declarations, references and callers, measures what a change reaches, and edits or renames code by declaration, through the symora CLI. Use when locating code, tracing who uses it, reviewing a diff, or editing or renaming a known declaration.
+description: Use before Grep or rg to find where a function, class or method is declared, used or called, what changing it breaks or what a diff reaches, and to edit or rename it by declaration. The symora CLI tells which declaration each use belongs to, which a text search cannot where names repeat.
 allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora def *), Bash(symora refs *), Bash(symora typedef *), Bash(symora implementations *), Bash(symora callers *), Bash(symora callees *), Bash(symora hover *), Bash(symora context *), Bash(symora impact *), Bash(symora diff-impact *), Bash(symora diagnostics *), Bash(symora edit *), Bash(symora rename *), Bash(symora doctor *), Bash(symora daemon restart --project*)
 ---
 
@@ -35,7 +35,7 @@ symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch r
 - `replace-body` takes the whole definition, decorators and doc comment included. Read it with `--body` first; a body marked `body_omitted` is not replacement text.
 - Between edits to one file, address by `--symbol`: line numbers move.
 - Where a rename's preview says `indexing: unconfirmed`, compare each file's `edit_count` with `refs`, which leaves out the declaration itself and the files its `hints` name, before applying with `--accept-unconfirmed`.
-- Afterwards run `symora diagnostics <file>` and the project's own checks. A list with a `status` is unknown, not clean, and rust-analyzer's leaves out borrow-check and clippy errors.
+- Afterwards run `symora diagnostics <file>` and the project's own checks. A list with a `status` is unknown, not clean, and rust-analyzer's leaves out borrow-check and clippy errors. After a rename, search the old name as below too: diagnostics pass over one left on a value of unknown type.
 
 ## Read a count
 
@@ -52,7 +52,7 @@ An absent marker is false.
 | `degraded_column` | Check the position in the source before editing there. |
 | `member_shadowed`, `member_unresolved` | The Python environment does not resolve this package to this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
 
-A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg -nwF --hidden --glob '!.git' -- <name> .` for registration, reflection, serialization, attributes of a mock, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
+A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg -nwF --hidden --glob '!.git' -- <name> .` for a value of unknown type (an unannotated parameter, a mock), registration, reflection, serialization, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
 
 ## Environment
 
