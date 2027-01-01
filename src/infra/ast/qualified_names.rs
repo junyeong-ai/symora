@@ -49,6 +49,9 @@ pub fn holder_of(content: &str, line: u32, column: u32) -> Option<Holder> {
 /// Where `content` names `name` in `x.name` and in `f(name=…)`, each as a
 /// 1-indexed line and Unicode-scalar column.
 pub fn qualified_names(content: &str, name: &str) -> Vec<(u32, u32)> {
+    if !may_qualify(content, name) {
+        return Vec::new();
+    }
     let Some(tree) = parse(content, Language::Python) else {
         return Vec::new();
     };
@@ -67,6 +70,21 @@ pub fn qualified_names(content: &str, name: &str) -> Vec<(u32, u32)> {
     }
     found.sort();
     found
+}
+
+/// Whether [`qualified_names`] may find `name` in `content`, told without parsing
+/// it: where a dot comes before it or a `=` after. Lines may end between the two,
+/// and a comment that ends one hides what it is, so next to one it may be either.
+fn may_qualify(content: &str, name: &str) -> bool {
+    let is_space = |c: char| c.is_whitespace() || c == '\\';
+    content.match_indices(name).any(|(at, _)| {
+        let line = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let before = content[..at].trim_end_matches(is_space);
+        let after = content[at + name.len()..].trim_start_matches(is_space);
+        let is_after_comment = before.len() < line
+            && (before.rsplit('\n').next()).is_some_and(|above| above.contains('#'));
+        before.ends_with('.') || after.starts_with(['=', '#']) || is_after_comment
+    })
 }
 
 #[cfg(test)]
@@ -108,6 +126,23 @@ def total(first):
         for (line, column, holder) in declared {
             assert_eq!(held(line, column), holder, "{line}:{column}");
         }
+    }
+
+    #[test]
+    fn a_file_is_parsed_wherever_a_name_may_be_qualified() {
+        for (source, places) in [
+            ("print(x.price)\n", vec![(1, 9)]),
+            ("f(x.\\\n  price)\n", vec![(2, 3)]),
+            ("f(x.  # why\n  price)\n", vec![(2, 3)]),
+            ("f(price  # why\n  =1)\n", vec![(1, 3)]),
+            ("f(price\n  =1)\n", vec![(1, 3)]),
+        ] {
+            assert_eq!(qualified_names(source, "price"), places, "{source}");
+        }
+        assert!(!may_qualify(
+            "price()\nf(price, 1)\n# x\nf(price)\n",
+            "price"
+        ));
     }
 
     #[test]

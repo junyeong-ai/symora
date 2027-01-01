@@ -3,10 +3,14 @@
 //! `export default` and `export =` give the name of what they export to
 //! nobody: a file that imports it need not spell that name anywhere.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
 use tree_sitter::{Node, Parser, Tree};
 
 use super::call_sites::scalar_start;
 use super::{LineStarts, grammar};
+use crate::infra::hash_content;
 use crate::models::symbol::Language;
 
 /// Whether other modules can import what a name stands for, and how.
@@ -99,10 +103,46 @@ fn default_keyword(export: Node) -> Option<Node> {
     keyword.filter(|_| export.kind() == "export_statement" && !is_named)
 }
 
+/// How many bytes of source to keep the trees of, each several times as large.
+const KEPT_BYTES: usize = 1 << 20;
+
+struct Kept {
+    of: (Language, usize, u64),
+    tree: Tree,
+}
+
+/// The tree of `content`. One question reads a file again for each thing it has
+/// to know of it, and the next one often the same files, so the trees of those
+/// read last are kept.
 pub(super) fn parse_module(content: &str, language: Language) -> Option<Tree> {
-    let mut parser = Parser::new();
-    parser.set_language(&grammar(language)?).ok()?;
-    parser.parse(content, None)
+    static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
+    let kept = || KEPT.lock().expect("kept trees lock poisoned");
+
+    let of = (language, content.len(), hash_content(content));
+    let found = {
+        let mut kept = kept();
+        let at = kept.iter().position(|kept| kept.of == of);
+        at.and_then(|at| kept.remove(at))
+    };
+    let tree = match found {
+        Some(found) => found.tree,
+        None => {
+            let mut parser = Parser::new();
+            parser.set_language(&grammar(language)?).ok()?;
+            parser.parse(content, None)?
+        }
+    };
+    let mut kept = kept();
+    kept.push_front(Kept {
+        of,
+        tree: tree.clone(),
+    });
+    let mut bytes = 0;
+    kept.retain(|kept| {
+        bytes += kept.of.1;
+        bytes <= KEPT_BYTES
+    });
+    Some(tree)
 }
 
 fn is_exported(name: Node) -> bool {
