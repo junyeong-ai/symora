@@ -1087,6 +1087,26 @@ fn pattern_batches_refuse_overlapping_original_ranges_before_preview_or_write() 
     }
 }
 
+#[test]
+fn a_pattern_that_matches_more_than_once_is_refused_until_one_is_chosen() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("a.py");
+    std::fs::write(&file, "x = 1\ny = 1\n").unwrap();
+    let edit = |chosen: &[&str]| {
+        let pattern = ["edit", "pattern", "a.py", "-l", "python", "-t", "2"];
+        let out = run_in(
+            dir.path(),
+            &[&pattern[..], &["-p", "(integer) @n"], chosen].concat(),
+        );
+        common::parse_response(&out.stdout).unwrap()
+    };
+    let refused = edit(&[]);
+    assert_eq!(refused["error"]["code"], "invalid_argument", "{refused}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 1\ny = 1\n");
+    assert!(edit(&["--index", "1"]).get("error").is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x = 1\ny = 2\n");
+}
+
 /// Another language's grammar still parses a file, into errors a pattern finds
 /// nothing in, so a file whose extension names another language is refused
 /// rather than answered with no matches. A file whose name names none is read

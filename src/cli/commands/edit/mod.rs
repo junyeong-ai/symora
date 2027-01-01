@@ -193,9 +193,10 @@ pub enum EditCommand {
         #[arg(short, long)]
         text: String,
 
-        /// Match index to replace (0-indexed); use "all" to replace all matches
-        #[arg(short, long, default_value = "0")]
-        index: String,
+        /// Which match to replace, counted from 0, or "all"; required where the
+        /// pattern matches more than once
+        #[arg(short, long)]
+        index: Option<String>,
 
         #[command(flatten)]
         preview: EditPreview,
@@ -319,7 +320,18 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
             text,
             index,
             preview,
-        } => pattern_edit(app, &file, &pattern, &lang, &text, &index, &preview).await,
+        } => {
+            pattern_edit(
+                app,
+                &file,
+                &pattern,
+                &lang,
+                &text,
+                index.as_deref(),
+                &preview,
+            )
+            .await
+        }
     }
 }
 

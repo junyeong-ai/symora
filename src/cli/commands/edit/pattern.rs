@@ -4,6 +4,7 @@ use anyhow::Result;
 
 use crate::app::App;
 use crate::cli::OutputError;
+use crate::cli::response::disclosure::name_some;
 use crate::cli::response::{EditOutput, LineRange, Section};
 use crate::infra::ast::grammar;
 use crate::infra::ast::pattern::{PatternError, PatternMatch, matches_of};
@@ -25,7 +26,7 @@ pub(super) async fn pattern_edit(
     pattern: &str,
     lang: &str,
     text: &str,
-    index: &str,
+    index: Option<&str>,
     guard: &EditPreview,
 ) -> Result<()> {
     let dry_run = guard.dry_run;
@@ -59,15 +60,28 @@ pub(super) async fn pattern_edit(
         PatternError::Invalid(said) => OutputError::invalid(said),
     })?;
 
-    let replace_all = index.eq_ignore_ascii_case("all");
-    let target_index: Option<usize> = if replace_all {
-        None
-    } else {
-        Some(index.parse().map_err(|_| {
+    let replace_all = index.is_some_and(|index| index.eq_ignore_ascii_case("all"));
+    let target_index: Option<usize> = match index {
+        _ if replace_all => None,
+        Some(index) => Some(index.parse().map_err(|_| {
             OutputError::invalid(format!(
                 "Invalid index '{index}': must be a number or 'all'"
             ))
-        })?)
+        })?),
+        None if matches.len() > 1 => {
+            let lines: Vec<String> = (matches.iter().enumerate())
+                .map(|(index, found)| format!("{index} at line {}", found.start_line))
+                .collect();
+            anyhow::bail!(
+                OutputError::invalid(format!(
+                    "The pattern matches {} places in {file}: {}",
+                    matches.len(),
+                    name_some(&lines)
+                ))
+                .with_hint("Pass `--index N` for one of them, `--index all` for every one")
+            );
+        }
+        None => Some(0),
     };
     if let Some(idx) = target_index
         && !matches.is_empty()
