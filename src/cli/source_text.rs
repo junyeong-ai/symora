@@ -19,6 +19,18 @@ pub fn render(response: &Value) -> String {
     lines.join("\n")
 }
 
+/// Whether `line` is one a declaration opens with here, which no source holds.
+pub fn is_heading(line: &str) -> bool {
+    let heading = line.strip_prefix("==> ");
+    let is_position = |word: &str| {
+        let mut parts = word.rsplitn(3, ':');
+        let mut is_number = || parts.next().is_some_and(|part| part.parse::<u32>().is_ok());
+        is_number() && is_number()
+    };
+    (heading.and_then(|rest| rest.strip_suffix(" <==")))
+        .is_some_and(|rest| rest.split(' ').any(is_position))
+}
+
 /// What a list states of itself, then each declaration it holds. A list
 /// shown whole states no count, and what read it says nothing of the source.
 fn section(list: &Map<String, Value>, lines: &mut Vec<String>) {
@@ -114,6 +126,16 @@ mod tests {
             "==> a.py:3:9 Shape/area (method) <==\n    def area(self):\n        return \"\\n\"\n\n\
              ==> b.py:1:7 Shape (class) <==\nclass Shape:\n    n = 1"
         );
+        let printed = render(&response);
+        let headings: Vec<&str> = printed.lines().filter(|line| is_heading(line)).collect();
+        assert_eq!(
+            headings,
+            [
+                "==> a.py:3:9 Shape/area (method) <==",
+                "==> b.py:1:7 Shape (class) <=="
+            ]
+        );
+        assert!(!is_heading("==> a.py <=="), "what `head` prints");
     }
 
     /// What JSON states of an answer that is short, text states too, and

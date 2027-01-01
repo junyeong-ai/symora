@@ -19,6 +19,7 @@ use crate::cli::left_out::left_out_hints;
 use crate::cli::python_members::qualifier;
 use crate::cli::response::disclosure::{Cap, name_some, with_cap};
 use crate::cli::response::{LineRange, Section};
+use crate::cli::source_text::is_heading;
 use crate::cli::supertypes::{Given, Supertypes};
 use crate::cli::utils::{shell_arg, text_search};
 use crate::infra::ast::is_identifier_char;
@@ -339,8 +340,21 @@ async fn run(command: EditCommand, app: &App) -> Result<()> {
 /// Refuse source that would not do what the edit names. A definition
 /// replaced with blank lines is a delete, which `edit delete` makes while
 /// reporting the references it leaves dangling, and inserting an empty
-/// string changes nothing.
+/// string changes nothing. A heading `symbols --body` printed above what it
+/// read is no source, and would be written into the file.
 fn ensure_source(command: &EditCommand) -> Result<()> {
+    let given = match command {
+        EditCommand::ReplaceBody { body, .. } => body,
+        EditCommand::InsertBefore { code, .. } | EditCommand::InsertAfter { code, .. } => code,
+        EditCommand::Pattern { text, .. } => text,
+        EditCommand::Delete { .. } => return Ok(()),
+    };
+    if let Some(heading) = given.lines().find(|line| is_heading(line)) {
+        anyhow::bail!(
+            crate::cli::OutputError::invalid(format!("Not source but a heading: {heading}"))
+                .with_hint("Nothing was changed. Pass the lines below the heading alone")
+        );
+    }
     match command {
         EditCommand::ReplaceBody { body, .. } if body.trim().is_empty() => {
             anyhow::bail!(

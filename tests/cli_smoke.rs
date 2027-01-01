@@ -938,11 +938,11 @@ fn a_body_line_the_grammar_reads_addresses_its_method() {
 
 /// A symbol edit is refused before it writes when its source would not do
 /// what the edit names: a blank definition would delete the declaration
-/// without the report of dangling references `edit delete` makes, and an
-/// empty insertion changes nothing. A blank line is still something to
-/// insert.
+/// without the report of dangling references `edit delete` makes, the heading
+/// `symbols --body` prints would be written as code, and an empty insertion
+/// changes nothing. A blank line is still something to insert.
 #[test]
-fn a_symbol_edit_without_code_is_refused() {
+fn a_symbol_edit_given_no_source_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let source = "def total(a):\n    return a + 1\n";
     std::fs::write(dir.path().join("shop.py"), source).unwrap();
@@ -969,11 +969,18 @@ fn a_symbol_edit_without_code_is_refused() {
         )
     };
 
-    for (operation, flag, code) in [
-        ("replace-body", "--body", ""),
-        ("replace-body", "--body", " \n\t"),
-        ("insert-before", "--code", ""),
-        ("insert-after", "--code", ""),
+    let printed = run_in(
+        dir.path(),
+        &["symbols", "shop.py", "--symbol", "total", "--body"],
+    );
+    let printed = String::from_utf8(printed.stdout).unwrap();
+    for (operation, flag, code, next) in [
+        ("replace-body", "--body", "", "edit delete"),
+        ("replace-body", "--body", " \n\t", "edit delete"),
+        ("replace-body", "--body", &printed, "below the heading"),
+        ("insert-before", "--code", "", ""),
+        ("insert-after", "--code", "", ""),
+        ("insert-after", "--code", &printed, "below the heading"),
     ] {
         let out = edit(operation, flag, code);
         assert!(
@@ -982,16 +989,12 @@ fn a_symbol_edit_without_code_is_refused() {
         );
         let response = common::parse_response(&out.stdout).unwrap();
         assert_eq!(response["error"]["code"], "invalid_argument", "{response}");
-        if operation == "replace-body" {
-            assert!(
-                response["error"]["hint"]
-                    .as_str()
-                    .is_some_and(|hint| hint.contains("edit delete")),
-                "{response}"
-            );
-        }
+        let hint = response["error"]["hint"].as_str().unwrap_or_default();
+        assert!(hint.contains(next), "{response}");
     }
     assert!(edit("insert-before", "--code", "\n").status.success());
+    let (_, body) = printed.split_once('\n').unwrap();
+    assert!(edit("replace-body", "--body", body).status.success());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("shop.py")).unwrap(),
         source
