@@ -31,6 +31,7 @@ pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u
             | Language::JavaScript
             | Language::Cpp
             | Language::Rust
+            | Language::Go
     );
     if !is_read {
         return None;
@@ -74,13 +75,13 @@ fn before_arguments<'a>(content: &str, arguments: Node<'a>) -> Option<Node<'a>> 
     (is_call && !declares).then_some(name)
 }
 
-/// The name a TypeScript, JavaScript, C++ or Rust expression calls: itself, or the
-/// last one of an access or a qualified name.
+/// The name an expression of another language calls: itself, or the last one of an
+/// access or a qualified name.
 fn last_callee(function: Node) -> Option<Node> {
     let last = match function.kind() {
         "identifier" | "field_identifier" | "property_identifier" => return Some(function),
         "member_expression" => function.child_by_field_name("property"),
-        "field_expression" => function.child_by_field_name("field"),
+        "field_expression" | "selector_expression" => function.child_by_field_name("field"),
         "qualified_identifier" | "scoped_identifier" | "template_function" | "template_method" => {
             function.child_by_field_name("name")
         }
@@ -196,6 +197,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_go_name_is_called_by_itself_and_as_a_field() {
+        let content =
+            "package a\n\nfunc f(c C) { run(run); c.Hook(1); (c.run)(); _ = C{Hook: run} }\n";
+        assert_eq!(
+            called_in(content, Language::Go),
+            [(3, 15), (3, 27), (3, 39)],
+            "run, c.Hook and c.run"
+        );
+    }
+
     /// The column is counted in Unicode scalars, as a server's position is
     /// decoded, not in the bytes before the name.
     #[test]
@@ -205,6 +217,6 @@ mod tests {
 
     #[test]
     fn a_language_without_a_rule_is_not_read() {
-        assert!(called_names("func main() { f() }\n", Language::Go).is_none());
+        assert!(called_names("fun main() { f() }\n", Language::Kotlin).is_none());
     }
 }

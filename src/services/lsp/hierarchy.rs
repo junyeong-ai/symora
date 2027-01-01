@@ -92,10 +92,19 @@ async fn call_hierarchy(
                     "position": position
                 });
 
-                let items: Option<Vec<LspCallHierarchyItem>> = client
-                    .request(PREPARE, Some(prepare_params))
-                    .await
-                    .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, feature))?;
+                let items: Result<Option<Vec<LspCallHierarchyItem>>, LspError> =
+                    client.request(PREPARE, Some(prepare_params)).await;
+                let language = Language::from_path(&file);
+                // gopls refuses what is no function, where others name nothing: a
+                // variable or a field may hold one all the same.
+                let refused =
+                    language == Language::Go && matches!(items, Err(LspError::ServerError { .. }));
+                let items = match refused {
+                    true => None,
+                    false => items.map_err(|err| {
+                        unsupported_if_unimplemented(err, &manager, &file, feature)
+                    })?,
+                };
 
                 let items = items.unwrap_or_default();
                 // An empty answer from a server that does not advertise the
@@ -148,9 +157,9 @@ async fn call_hierarchy(
                     // A hierarchy leaves functions out with nothing to say so: tsc's
                     // (7.1.2) one without a name, as `{ start: () => 1 }` holds, and
                     // one asked about at an overload, and clangd's every macro.
-                    if callers.is_empty() && counts_calls_alone(Language::from_path(&file)) {
+                    if callers.is_empty() && (refused || counts_calls_alone(language)) {
                         let answered = references(&client, &file, position, false).await?;
-                        add_callers(&mut callers, &answered, &mut conv);
+                        add_callers(&mut callers, &answered, true, &mut conv);
                     }
                     let at = (line, column);
                     if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
@@ -158,10 +167,11 @@ async fn call_hierarchy(
                         let more = beyond(&client, &declared, &answered).await?;
                         // rust-analyzer's references count the functions a
                         // `#[cfg]` keeps out of its build, and its hierarchy none.
-                        if declared.language() == Language::Rust {
-                            add_callers(&mut callers, &answered, &mut conv);
+                        if language == Language::Rust {
+                            add_callers(&mut callers, &answered, false, &mut conv);
                         }
-                        add_callers(&mut callers, &more.uses, &mut conv);
+                        let calls_alone = refused || counts_calls_alone(language);
+                        add_callers(&mut callers, &more.uses, calls_alone, &mut conv);
                         given.left_out.extend(more.left_out);
                     }
                     given
@@ -335,11 +345,12 @@ fn counts_calls_alone(language: Language) -> bool {
     )
 }
 
-/// Add to `callers` the functions `uses` lie in. ty and tsc count a call that
-/// lies in no function as its module's.
+/// Add to `callers` the functions `uses` lie in, those of calls if `calls_alone`. ty
+/// and tsc count a call that lies in no function as its module's.
 fn add_callers(
     callers: &mut Vec<CallHierarchyItem>,
     uses: &[LspLocation],
+    calls_alone: bool,
     conv: &mut PositionConverter,
 ) {
     struct Source {
@@ -354,7 +365,7 @@ fn add_callers(
             let content = std::fs::read_to_string(&call.file).unwrap_or_default();
             Source {
                 symbols: SymbolExtractor::shared().extract(&call.file, &content, language),
-                calls: counts_calls_alone(language)
+                calls: calls_alone
                     .then(|| called_names(&content, language))
                     .flatten(),
             }
