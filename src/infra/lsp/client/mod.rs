@@ -379,11 +379,19 @@ impl Drop for DocumentSyncGuard<'_> {
     }
 }
 
+/// How the error begins that gopls (0.25.0) shows once it failed to load the
+/// workspace as it started, as where `go` is not to be found. It does not try
+/// again: it refuses every request, and has each file be of no build.
+const LOADED_NOTHING: &str = "Error loading workspace folders";
+
 pub struct LspClient {
     language: Language,
     purpose: Purpose,
+    created: Instant,
     /// What the server was started in.
     environment: OnceLock<Environment>,
+    /// Why it has nothing to answer from ([`LOADED_NOTHING`]).
+    loaded_nothing: OnceLock<String>,
     /// Stopped when this client is dropped, so the server and what it started
     /// live exactly as long as this client. Nothing the client starts may
     /// hold it strongly — a task or handler that did would keep an abandoned
@@ -458,7 +466,9 @@ impl LspClient {
         Arc::new(Self {
             language: server.language,
             purpose: server.purpose,
+            created: Instant::now(),
             environment: OnceLock::new(),
+            loaded_nothing: OnceLock::new(),
             process: Mutex::new(None),
             stdin: Arc::new(Mutex::new(None)),
             intake: Intake::default(),
@@ -929,7 +939,7 @@ impl LspClient {
                         established: self.capabilities.read().await.is_some(),
                     })
                 }
-                Err(err) => Err(err.into()),
+                Err(err) => self.has_loaded().and(Err(err.into())),
             },
             Err(_) => Err(LspError::RequestCancelled),
         }
@@ -1115,6 +1125,9 @@ impl LspClient {
                                 true => LogLevel::Debug,
                                 false => Self::classify_log_level(self.language, msg, msg_type),
                             };
+                            if msg.starts_with(LOADED_NOTHING) {
+                                let _ = self.loaded_nothing.set(msg.trim_end().to_string());
+                            }
                             match level {
                                 LogLevel::Error => {
                                     tracing::error!("LSP {}: {}", self.language, msg)
@@ -1799,6 +1812,21 @@ impl LspClient {
 
     pub fn language(&self) -> Language {
         self.language
+    }
+
+    /// An error where the server refuses whatever it is asked.
+    fn has_loaded(&self) -> Result<(), LspError> {
+        match self.loaded_nothing.get() {
+            None => Ok(()),
+            Some(reason) => Err(LspError::ServerStart(format!(
+                "{} language server: {reason}",
+                self.language
+            ))),
+        }
+    }
+
+    pub fn created(&self) -> Instant {
+        self.created
     }
 
     /// The environment the server runs in, which is what it is configured by.

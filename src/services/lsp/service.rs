@@ -66,14 +66,6 @@ impl DefaultLspService {
         Ok(language)
     }
 
-    pub(super) async fn get_client_for_file(
-        &self,
-        file: &Path,
-    ) -> Result<Arc<LspClient>, LspError> {
-        let language = Self::language_for_file(file)?;
-        self.manager.get_client(language).await
-    }
-
     pub(super) async fn execute_with_retry<F, T, Fut>(
         &self,
         file: &Path,

@@ -175,14 +175,6 @@ impl LspManager {
         self.clients.lock().expect("client pool lock poisoned")
     }
 
-    /// The client to ask about `language`'s symbols ([`Self::client_of`]).
-    pub async fn get_client(
-        self: &Arc<Self>,
-        language: Language,
-    ) -> Result<Arc<LspClient>, LspError> {
-        self.client_of(ServerId::symbols(language)).await
-    }
-
     /// The pooled client of a server, starting one when there is none.
     ///
     /// A client whose process has exited, or whose server was started under
@@ -571,8 +563,21 @@ impl LspManager {
         let outcome = crate::infra::deadline::run(
             self.runtime_config.request_timeout(),
             with_retry(&RetryConfig::default(), || async {
-                let client = self.client_of(server).await?;
-                match op(Arc::clone(&client)).await {
+                let answer = loop {
+                    let client = self.client_of(server).await?;
+                    let answer = op(Arc::clone(&client)).await;
+                    if !matches!(answer, Err(LspError::ServerStart(_))) {
+                        break answer;
+                    }
+                    // It runs and serves nothing, for a reason that another may
+                    // not meet: one started before this is replaced now, and the
+                    // next command replaces one started for it.
+                    self.withdraw(server, &client);
+                    if client.created() > began {
+                        break answer;
+                    }
+                };
+                match answer {
                     Ok(result) => Ok(result),
                     Err(e) if e.needs_restart() && self.runtime_config.auto_restart => {
                         tracing::warn!("{server} error, restarting: {e}");
@@ -656,6 +661,15 @@ async fn forward_file_changes(
 pub(crate) mod tests {
     use super::*;
 
+    impl LspManager {
+        async fn of_symbols(
+            self: &Arc<Self>,
+            language: Language,
+        ) -> Result<Arc<LspClient>, LspError> {
+            self.client_of(ServerId::symbols(language)).await
+        }
+    }
+
     /// An idle limit no pause between two steps of a test reaches, however
     /// loaded the machine. A test that needs a client, project or daemon
     /// idle past it moves the last use back (`LspClient::age_use`) rather
@@ -696,8 +710,8 @@ pub(crate) mod tests {
             Arc::new(config),
             PoolOwner::OneCommand,
         ));
-        let python = manager.get_client(Language::Python).await.unwrap();
-        let go = manager.get_client(Language::Go).await.unwrap();
+        let python = manager.of_symbols(Language::Python).await.unwrap();
+        let go = manager.of_symbols(Language::Go).await.unwrap();
         let stopping = tokio::spawn({
             let manager = Arc::clone(&manager);
             async move { manager.shutdown_all().await }
@@ -1040,7 +1054,7 @@ exec sleep 600
             let (limit, manager) = (Arc::clone(limit), Arc::clone(manager));
             let command = tokio::spawn(async move {
                 let asked = async {
-                    let client = manager.get_client(Language::Go).await.unwrap();
+                    let client = manager.of_symbols(Language::Go).await.unwrap();
                     given.send(client).ok().unwrap();
                     std::future::pending().await
                 };
@@ -1079,7 +1093,7 @@ exec sleep 600
                 Arc::clone(&runtime),
                 PoolOwner::OneCommand,
             ));
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             let expected = format!(
                 "--max-old-space-size=2048\n{}\n/server-home\n",
                 std::env::var("PATH").unwrap()
@@ -1153,10 +1167,10 @@ exec sleep 600
         async fn idle_cleanup_stops_and_replaces_an_unused_server() {
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert_eq!(bounded(manager.cleanup_idle(Duration::ZERO)).await, 1);
             assert!(!client.is_running().await);
-            let replacement = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let replacement = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert!(!Arc::ptr_eq(&client, &replacement));
             assert!(replacement.is_running().await);
             assert_eq!(fake.pids().len(), 2);
@@ -1170,7 +1184,7 @@ exec sleep 600
             let limit = ServerLimit::new(2);
             let managers = fakes.each_ref().map(|fake| fake.sharing(&limit));
             for asked in [0, 1, 0, 2] {
-                bounded(managers[asked].get_client(Language::Go))
+                bounded(managers[asked].of_symbols(Language::Go))
                     .await
                     .unwrap();
             }
@@ -1197,11 +1211,11 @@ exec sleep 600
                 change: FileChangeType::Created,
                 kind: PathKind::File,
             }]);
-            let asked = bounded(manager.get_client(Language::TypeScript))
+            let asked = bounded(manager.of_symbols(Language::TypeScript))
                 .await
                 .unwrap();
             manager.apply_file_changes(linked).await;
-            let next = bounded(manager.get_client(Language::TypeScript))
+            let next = bounded(manager.of_symbols(Language::TypeScript))
                 .await
                 .unwrap();
             assert!(!Arc::ptr_eq(&asked, &next));
@@ -1240,7 +1254,7 @@ exec sleep 600
             }
             std::fs::write(root.join("pkg/build/job.go"), "package build\n").unwrap();
             let manager = fake.manager("serve", 0);
-            let asked = async || bounded(manager.get_client(Language::Go)).await.unwrap();
+            let asked = async || bounded(manager.of_symbols(Language::Go)).await.unwrap();
 
             let first = asked().await;
             assert!(Arc::ptr_eq(&first, &asked().await));
@@ -1263,13 +1277,13 @@ exec sleep 600
             let fake = FakeServer::new();
             let limit = ServerLimit::new(1);
             let manager = fake.sharing(&limit);
-            bounded(manager.get_client(Language::Go)).await.unwrap();
+            bounded(manager.of_symbols(Language::Go)).await.unwrap();
 
             let absent = FakeServer::new();
             let other = absent.sharing(&limit);
             std::fs::remove_file(absent.dir.path().join("fake-ls")).unwrap();
             assert!(matches!(
-                bounded(other.get_client(Language::Go)).await,
+                bounded(other.of_symbols(Language::Go)).await,
                 Err(LspError::ServerNotInstalled { .. })
             ));
             assert!(fake.serving());
@@ -1289,7 +1303,7 @@ exec sleep 600
             let start = tokio::spawn({
                 let (limit, other) = (Arc::clone(&limit), Arc::clone(&other));
                 async move {
-                    let asked = async { drop(other.get_client(Language::Go).await) };
+                    let asked = async { drop(other.of_symbols(Language::Go).await) };
                     limit.one_command(asked).await
                 }
             });
@@ -1312,7 +1326,7 @@ exec sleep 600
             let fake = FakeServer::new();
             let manager = fake.manager("reject", 0);
             for _ in 0..3 {
-                assert!(bounded(manager.get_client(Language::Go)).await.is_err());
+                assert!(bounded(manager.of_symbols(Language::Go)).await.is_err());
             }
             assert_eq!(fake.pids().len(), 3);
             fake.assert_all_gone().await;
@@ -1327,7 +1341,7 @@ exec sleep 600
                 // about a process that existed rather than one the start budget
                 // killed before it could record itself.
                 let finished = bounded(async {
-                    let start = manager.get_client(Language::Go);
+                    let start = manager.of_symbols(Language::Go);
                     tokio::pin!(start);
                     loop {
                         tokio::select! {
@@ -1349,7 +1363,7 @@ exec sleep 600
                     "a hanging start finished before it was abandoned"
                 );
 
-                assert!(bounded(manager.get_client(Language::Go)).await.is_err());
+                assert!(bounded(manager.of_symbols(Language::Go)).await.is_err());
                 fake.assert_all_gone().await;
                 true
             })
@@ -1361,11 +1375,11 @@ exec sleep 600
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 1);
             let abandoned =
-                tokio::time::timeout(Duration::from_millis(200), manager.get_client(Language::Go))
+                tokio::time::timeout(Duration::from_millis(200), manager.of_symbols(Language::Go))
                     .await;
             assert!(abandoned.is_err());
 
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert!(client.is_running().await);
             assert_eq!(
                 fake.pids().len(),
@@ -1381,14 +1395,14 @@ exec sleep 600
         async fn lost_events_restart_started_servers_but_not_one_still_starting() {
             let fake = FakeServer::new();
             let manager = fake.manager("exits", 0);
-            let started = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let started = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             manager.apply_file_changes(Batch::Rescan).await;
             assert!(!started.is_running().await, "a started server is stopped");
 
             fake.hold();
             let starting = tokio::spawn({
                 let manager = Arc::clone(&manager);
-                async move { manager.get_client(Language::Go).await }
+                async move { manager.of_symbols(Language::Go).await }
             });
             bounded(async {
                 while fake.pids().len() < 2 {
@@ -1400,7 +1414,7 @@ exec sleep 600
             fake.release();
             let finished = bounded(starting).await.unwrap().unwrap();
 
-            let next = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let next = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert!(
                 Arc::ptr_eq(&finished, &next),
                 "the start in flight joined the pool"
@@ -1449,7 +1463,7 @@ exec sleep 600
         async fn a_handshake_that_fails_after_admission_leaves_no_client_pooled() {
             let fake = FakeServer::new();
             let manager = fake.manager("deaf", 0);
-            assert!(bounded(manager.get_client(Language::Go)).await.is_err());
+            assert!(bounded(manager.of_symbols(Language::Go)).await.is_err());
             assert!(
                 manager
                     .peek_client(ServerId::symbols(Language::Go))
@@ -1492,10 +1506,10 @@ exec sleep 600
         async fn a_dead_server_is_replaced() {
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 0);
-            bounded(manager.get_client(Language::Go)).await.unwrap();
+            bounded(manager.of_symbols(Language::Go)).await.unwrap();
             FakeServer::kill(fake.pids()[0]).await;
 
-            let replacement = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let replacement = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert!(replacement.is_running().await);
             assert_eq!(fake.pids().len(), 2);
 
@@ -1507,7 +1521,7 @@ exec sleep 600
         async fn a_change_on_disk_reaches_the_server_watching_for_it() {
             let fake = FakeServer::new();
             let manager = fake.manager("watch", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             bounded(fake.until_received("\"id\":\"w1\"")).await;
 
             std::fs::write(fake.dir.path().join("notes.txt"), "").unwrap();
@@ -1536,7 +1550,7 @@ exec sleep 600
         async fn a_server_that_reads_late_is_kept_and_hears_every_change() {
             let fake = FakeServer::new();
             let manager = fake.manager("stall", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
 
             // Several times what a pipe holds (64 KiB on Linux and macOS),
             // so its caller gives up with most of it unwritten.
@@ -1553,7 +1567,7 @@ exec sleep 600
             tokio::time::sleep(Duration::from_millis(500)).await;
             fake.resume();
 
-            let again = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let again = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             assert!(Arc::ptr_eq(&client, &again), "the server was replaced");
             bounded(fake.until_received("frame-end\"}}")).await;
             bounded(fake.until_received("changed.go")).await;
@@ -1591,7 +1605,7 @@ exec sleep 600
         async fn a_timeout_where_the_server_stopped_reading_names_the_restart() {
             let fake = FakeServer::new();
             let manager = fake.manager("stall", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             // Several times what a pipe holds, so the watch fills it.
             let name = "n".repeat(200);
             for index in 0..400 {
@@ -1623,7 +1637,7 @@ exec sleep 600
         async fn a_timeout_where_the_server_took_its_input_advises_a_retry() {
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
 
             let hint = hover_hint(&manager).await;
             assert!(hint.contains("retry once it has warmed up"), "{hint}");
@@ -1640,7 +1654,7 @@ exec sleep 600
             // Ids: initialize 1, find-references 2, hover 3.
             let fake = FakeServer::new();
             let manager = fake.manager_watching("record", 0, PoolOwner::OneCommand);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             for method in ["textDocument/references", "textDocument/hover"] {
                 let sent = format!("\"method\":\"{method}\"");
                 let request = client.request::<serde_json::Value>(method, None);
@@ -1674,7 +1688,7 @@ exec sleep 600
                 Arc::new(crate::config::LspRuntimeConfig::from(&config)),
                 PoolOwner::OneCommand,
             ));
-            let client = bounded(manager.get_client(Language::TypeScript))
+            let client = bounded(manager.of_symbols(Language::TypeScript))
                 .await
                 .unwrap();
             let file = fake.dir.path().join("badge.tsx");
@@ -1694,7 +1708,7 @@ exec sleep 600
         async fn a_one_shot_pool_offers_file_watching_without_watching() {
             let fake = FakeServer::new();
             let manager = fake.manager_watching("watch", 0, PoolOwner::OneCommand);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             bounded(fake.until_received("\"didChangeWatchedFiles\":{\"dynamicRegistration\":true"))
                 .await;
             bounded(fake.until_received("\"id\":\"w1\"")).await;
@@ -1709,7 +1723,7 @@ exec sleep 600
         async fn a_directory_moved_in_reaches_the_server_file_by_file() {
             let fake = FakeServer::new();
             let manager = fake.manager("watch", 0);
-            let client = bounded(manager.get_client(Language::Go)).await.unwrap();
+            let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
             bounded(fake.until_received("\"id\":\"w1\"")).await;
 
             let outside = tempfile::tempdir().unwrap();
@@ -1726,7 +1740,7 @@ exec sleep 600
         async fn dropping_the_pool_terminates_its_servers() {
             let fake = FakeServer::new();
             let manager = fake.manager("serve", 0);
-            bounded(manager.get_client(Language::Go)).await.unwrap();
+            bounded(manager.of_symbols(Language::Go)).await.unwrap();
 
             drop(manager);
             fake.assert_all_gone().await;
