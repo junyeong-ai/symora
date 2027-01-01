@@ -1,8 +1,11 @@
 //! Where a file spells a name and its language server may find no use of it.
 
+use std::collections::BTreeSet;
+
 use tree_sitter::Node;
 
 use super::call_sites::scalar_start;
+use super::module_imports::names_in;
 use super::supertypes::parse;
 use crate::models::symbol::Language;
 
@@ -16,8 +19,9 @@ pub struct UnreadNames {
     /// a server finds the use where the macro is called, if at all.
     pub in_macros: Vec<(u32, u32)>,
     /// In code a build may leave out, where a server reads the rest: between
-    /// `#if` and `#endif`, or under a `#[cfg(…)]`, `#[cfg(test)]` apart, which
-    /// rust-analyzer reads.
+    /// `#if` and `#endif`, under a `#[cfg(…)]`, `#[cfg(test)]` apart, which
+    /// rust-analyzer reads, and anywhere in a Go file, which a build takes in or
+    /// leaves out whole.
     pub in_conditions: Vec<(u32, u32)>,
 }
 
@@ -42,6 +46,10 @@ pub fn may_leave_names_unread(content: &str, language: Language) -> bool {
 /// The places of `content` that spell `name` so.
 pub fn unread_names(content: &str, language: Language, name: &str) -> UnreadNames {
     let mut found = UnreadNames::default();
+    if language == Language::Go {
+        found.in_conditions = names_in(content, language, &BTreeSet::from([name.to_string()]));
+        return found;
+    }
     let Some(tree) = parse(content, language) else {
         return found;
     };

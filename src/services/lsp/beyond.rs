@@ -5,14 +5,15 @@
 //! a Python class pattern ([`uses_in_patterns`]). Where it reads no use, the
 //! files that spell the name are told ([`LeftOutCause::Unread`]).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
-use crate::infra::ast::{LineStarts, is_identifier_char, unread_names};
+use crate::infra::ast::{LineStarts, is_identifier_char, names_in, unread_names};
+use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
-use crate::models::lsp::{LeftOut, LeftOutCause};
+use crate::models::lsp::{LeftOut, LeftOutCause, path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::{scan, spells_identifier};
 
@@ -21,7 +22,7 @@ use super::converters::convert_location;
 use super::elsewhere::elsewhere;
 use super::patterns::uses_in_patterns;
 use super::position::PositionConverter;
-use super::projects::definitions;
+use super::projects::{definitions, files_matching};
 use super::unreachable::spelling_in_unreachable_code;
 
 /// A symbol as it is declared.
@@ -115,7 +116,14 @@ pub(super) async fn unread(
 ) -> Result<Option<LeftOut>, LspError> {
     let files = match declared.language() {
         Language::Python => spelling_in_unreachable_code(client, declared, known).await?,
-        Language::Rust | Language::Cpp => spelling_unbuilt(client, declared, known).await?,
+        Language::Rust => {
+            let mut files = spelling_unbuilt(client, declared, known).await?;
+            files.extend(spelling_in_no_crate(client, declared, known).await?);
+            files.sort();
+            files.dedup();
+            files
+        }
+        Language::Go | Language::Cpp => spelling_unbuilt(client, declared, known).await?,
         _ => Vec::new(),
     };
     Ok((!files.is_empty()).then_some(LeftOut {
@@ -162,6 +170,10 @@ async fn spelling_unbuilt(
             && let Some(first) = places.next()
             && let Ok(content) = tokio::fs::read_to_string(&file).await
         {
+            // gopls reads a file of another build where it is open alone.
+            if language == Language::Go {
+                client.sync_document(&path_to_uri(&file), &content).await?;
+            }
             for at in std::iter::once(first).chain(places) {
                 let named = definitions(client, &file, &content, at).await?;
                 is_unread = named.is_empty()
@@ -178,5 +190,38 @@ async fn spelling_unbuilt(
         }
     }
     files.sort();
+    Ok(files)
+}
+
+/// Those that spell it in a file of no crate: a module left out by a `#[cfg(…)]`,
+/// whoever declares it, or a program that a test hands to the compiler.
+async fn spelling_in_no_crate(
+    client: &LspClient,
+    declared: &Declared,
+    known: &[LspLocation],
+) -> Result<Vec<PathBuf>, LspError> {
+    let using = HashSet::from([declared.at.file.clone()]);
+    let packages = client.packages_using(&using).await?;
+    let read: HashSet<PathBuf> = known.iter().map(|at| uri_to_path(&at.uri)).collect();
+    let mut sources = FileFilter::for_paths(client.root(), packages)
+        .discover_files(Language::Rust.extensions())
+        .files;
+    sources.retain(|file| !read.contains(file) && *file != declared.at.file);
+    let name = declared.name.clone();
+    let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await;
+    let names = BTreeSet::from([declared.name.clone()]);
+    let mut files = Vec::new();
+    for file in client.in_no_crate(spelling).await? {
+        let Ok(content) = tokio::fs::read_to_string(&file).await else {
+            continue;
+        };
+        if let Some(first) = names_in(&content, Language::Rust, &names).first()
+            && definitions(client, &file, &content, *first)
+                .await?
+                .is_empty()
+        {
+            files.push(file);
+        }
+    }
     Ok(files)
 }

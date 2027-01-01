@@ -33,6 +33,8 @@ const MAX_LINKED_WORKSPACES: usize = 20;
 
 const LINKED_PROJECTS: &str = "linkedProjects";
 
+const CRATES_ASKED_AT_ONCE: usize = 64;
+
 /// How long the server is given to load a linked workspace before it is asked
 /// again whether it has.
 const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
@@ -188,6 +190,27 @@ impl LspClient {
         })
     }
 
+    /// Those of `files` that are in no crate the server reads.
+    pub async fn in_no_crate(&self, files: Vec<PathBuf>) -> Result<Vec<PathBuf>, LspError> {
+        if !self.answers_for_one_crate().await {
+            return Ok(Vec::new());
+        }
+        let mut crateless = Vec::new();
+        for asked in files.chunks(CRATES_ASKED_AT_ONCE) {
+            let projects = asked.iter().map(|file| self.manifest_of(file));
+            let projects = futures::future::try_join_all(projects).await?;
+            let without = asked.iter().zip(projects).filter(|(_, own)| own.is_none());
+            crateless.extend(without.map(|(file, _)| file.clone()));
+        }
+        Ok(crateless)
+    }
+
+    /// The manifest of the package `file` is in, as the server names it.
+    async fn manifest_of(&self, file: &Path) -> Result<Option<Value>, LspError> {
+        let document = serde_json::json!({ "textDocument": { "uri": path_to_uri(file) } });
+        self.request(PROJECT_METHOD, Some(document)).await
+    }
+
     /// The tree's workspaces and what is linked of them, read again after a
     /// change to a manifest; `None` where nothing is to be linked.
     async fn read_links<'a>(
@@ -292,9 +315,7 @@ impl LspClient {
             if let Some(degradation) = self.await_indexing_signal().await {
                 return Ok(Some(degradation));
             }
-            let document = serde_json::json!({ "textDocument": { "uri": path_to_uri(source) } });
-            let project: Option<Value> = self.request(PROJECT_METHOD, Some(document)).await?;
-            if project.is_some() {
+            if self.manifest_of(source).await?.is_some() {
                 links.loading.pop();
             } else if tokio::time::Instant::now() >= end {
                 return Ok(Some(IndexingDegradation::TimedOut));
