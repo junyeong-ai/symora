@@ -11,7 +11,7 @@ use crate::models::symbol::Location;
 
 use super::beyond::{Declared, add_locations, beyond};
 use super::converters::*;
-use super::elsewhere::{Elsewhere, elsewhere};
+use super::elsewhere::{Elsewhere, elsewhere, implementing_in_other_builds};
 use super::helpers::*;
 use super::objects::definitions_by_object;
 use super::position::PositionConverter;
@@ -294,6 +294,11 @@ pub(super) async fn find_implementations(
                         .request(IMPLEMENTATIONS, Some(serde_json::to_value(params)?))
                         .await?;
                     add_locations(&mut locs, parse_location_response(answer)?);
+                }
+                let at = (line, column);
+                if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
+                    let more = implementing_in_other_builds(&client, &declared).await?;
+                    add_locations(&mut locs, more);
                 }
                 let derived = derived_by_using(&client, &file, &content, (line, column)).await?;
                 add_locations(&mut locs, derived);

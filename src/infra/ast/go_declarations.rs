@@ -32,6 +32,64 @@ pub fn declared_in_package_too(content: &str, at: (u32, u32), other: &str) -> Op
         .map(|(_, node)| scalar_start(other, node))
 }
 
+/// An interface asked about, or a method of one, with the name of a method that
+/// what implements it declares.
+#[derive(Debug, PartialEq, Eq)]
+pub enum GoInterface {
+    Type { method: String },
+    Method(String),
+}
+
+/// The interface, or the method of one, declared at a position. One that only takes
+/// in the methods of others has none of its own to tell it by, and is none here.
+pub fn interface_at(content: &str, at: (u32, u32)) -> Option<GoInterface> {
+    let tree = parse_module(content, Language::Go)?;
+    let byte = LineStarts::new(content).byte(at.0, at.1)?;
+    let name = (tree.root_node()).named_descendant_for_byte_range(byte, byte + 1)?;
+    let declaration = name.parent()?;
+    let text = |name: Node| content[name.byte_range()].to_string();
+    match declaration.kind() {
+        "method_elem" => Some(GoInterface::Method(text(name))),
+        "type_spec" => {
+            let interface = declaration.child_by_field_name("type")?;
+            let mut cursor = interface.walk();
+            let method = (interface.named_children(&mut cursor))
+                .filter(|_| interface.kind() == "interface_type")
+                .find(|element| element.kind() == "method_elem")?;
+            let method = text(method.child_by_field_name("name")?);
+            Some(GoInterface::Type { method })
+        }
+        _ => None,
+    }
+}
+
+/// Where a file declares a method and where it writes the type that has it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GoMethod {
+    pub at: (u32, u32),
+    pub receiver: (u32, u32),
+}
+
+pub fn methods_named(content: &str, name: &str) -> Vec<GoMethod> {
+    let Some(tree) = parse_module(content, Language::Go) else {
+        return Vec::new();
+    };
+    let mut cursor = tree.walk();
+    let declared = tree.root_node().named_children(&mut cursor);
+    let methods = declared.filter(|node| node.kind() == "method_declaration");
+    let named = methods.filter_map(|method| {
+        let named = method.child_by_field_name("name")?;
+        let receiver = method
+            .child_by_field_name("receiver")
+            .and_then(received_type)?;
+        (&content[named.byte_range()] == name).then(|| GoMethod {
+            at: scalar_start(content, named),
+            receiver: scalar_start(content, receiver),
+        })
+    });
+    named.collect()
+}
+
 fn package<'a>(content: &'a str, file: Node) -> Option<&'a str> {
     let mut cursor = file.walk();
     let clause = (file.named_children(&mut cursor)).find(|node| node.kind() == "package_clause")?;
@@ -109,6 +167,31 @@ func (f *File) Close() { var local int; _ = local }
 
 func Close() {}
 ";
+
+    #[test]
+    fn an_interface_is_told_by_a_method_and_found_by_who_declares_it() {
+        let content = "package a\n\ntype I interface {\n\tfmt.Stringer\n\tRun(n int)\n}\n\n\
+                       type S struct{}\n\nfunc (s *S) Run(n int) {}\n\nfunc Run() {}\n";
+        let method = "Run".to_string();
+        assert_eq!(
+            interface_at(content, (3, 6)),
+            Some(GoInterface::Type {
+                method: method.clone()
+            })
+        );
+        assert_eq!(
+            interface_at(content, (5, 2)),
+            Some(GoInterface::Method(method))
+        );
+        assert_eq!(interface_at(content, (8, 6)), None);
+        assert_eq!(
+            methods_named(content, "Run"),
+            [GoMethod {
+                at: (10, 13),
+                receiver: (10, 10)
+            }]
+        );
+    }
 
     #[test]
     fn a_declaration_is_found_again_by_its_name_and_the_type_that_holds_it() {
