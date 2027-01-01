@@ -25,63 +25,63 @@ pub(super) async fn find_symbols(
     let file_path = file.to_path_buf();
     let cache = Arc::clone(&service.symbol_cache);
 
-    let base_options = FindSymbolsOptions {
-        include_body: false,
-        depth: u32::MAX,
-    };
-
     let cached_symbols = cache
         .get_or_compute(file, &content, || {
-            let client_fut = service.get_client_for_file(&file_path);
-            let content_clone = content.clone();
-            let file_clone = file_path.clone();
-            let manager = Arc::clone(&service.manager);
-            async move {
-                let client = client_fut.await?;
-                let uri = path_to_uri(&file_clone);
-                client.sync_document(&uri, &content_clone).await?;
+            service.execute_with_retry(file, |client| {
+                let content_clone = content.clone();
+                let file_clone = file_path.clone();
+                let manager = Arc::clone(&service.manager);
+                async move {
+                    let uri = path_to_uri(&file_clone);
+                    client.sync_document(&uri, &content_clone).await?;
 
-                let params = serde_json::json!({
-                    "textDocument": { "uri": uri }
-                });
-                let unimplemented = |err| {
-                    unsupported_if_unimplemented(err, &manager, &file_clone, LspFeature::FindSymbol)
-                };
+                    let params = serde_json::json!({
+                        "textDocument": { "uri": uri }
+                    });
+                    let unimplemented = |err| {
+                        unsupported_if_unimplemented(
+                            err,
+                            &manager,
+                            &file_clone,
+                            LspFeature::FindSymbol,
+                        )
+                    };
 
-                let mut result: serde_json::Value = client
-                    .request("textDocument/documentSymbol", Some(params.clone()))
-                    .await
-                    .map_err(unimplemented)?;
-
-                // `null` from a server that hasn't reached readiness is a
-                // non-answer, not "no symbols". Give the workspace its
-                // bounded indexing wait and ask once more before judging.
-                if result.is_null() && client.indexing_state() != IndexingState::Ready {
-                    let _ = ensure_indexed(&client, &file_clone, manager.root()).await?;
-                    result = client
-                        .request("textDocument/documentSymbol", Some(params))
+                    let mut result: serde_json::Value = client
+                        .request("textDocument/documentSymbol", Some(params.clone()))
                         .await
                         .map_err(unimplemented)?;
-                }
 
-                let mut conv = PositionConverter::new(client.position_encoding().await)
-                    .with_content(&file_clone, &content_clone);
-                let mut symbols = parse_document_symbols(
-                    result,
-                    &file_clone,
-                    &base_options,
-                    client.indexing_state(),
-                    client.language(),
-                    &mut conv,
-                )?;
-                SymbolExtractor::shared().complete_from_declarations(
-                    &mut symbols,
-                    &file_clone,
-                    &content_clone,
-                    Language::from_path(&file_clone),
-                );
-                Ok(symbols)
-            }
+                    // `null` from a server that hasn't reached readiness is a
+                    // non-answer, not "no symbols". Give the workspace its
+                    // bounded indexing wait and ask once more before judging.
+                    if result.is_null() && client.indexing_state() != IndexingState::Ready {
+                        let _ = ensure_indexed(&client, &file_clone, manager.root()).await?;
+                        result = client
+                            .request("textDocument/documentSymbol", Some(params))
+                            .await
+                            .map_err(unimplemented)?;
+                    }
+
+                    let mut conv = PositionConverter::new(client.position_encoding().await)
+                        .with_content(&file_clone, &content_clone);
+                    let mut symbols = parse_document_symbols(
+                        result,
+                        &file_clone,
+                        &FindSymbolsOptions::default(),
+                        client.indexing_state(),
+                        client.language(),
+                        &mut conv,
+                    )?;
+                    SymbolExtractor::shared().complete_from_declarations(
+                        &mut symbols,
+                        &file_clone,
+                        &content_clone,
+                        Language::from_path(&file_clone),
+                    );
+                    Ok(symbols)
+                }
+            })
         })
         .await?;
 
@@ -175,59 +175,59 @@ pub(super) async fn workspace_symbols(
 
     let symbols = cache
         .get_or_compute(language, query, generation, || {
-            let manager = Arc::clone(&manager);
-            let query = query.to_string();
-            async move {
-                let client = manager.get_client(language).await?;
+            service.ask(ServerId::symbols(language), |client| {
+                let manager = Arc::clone(&manager);
+                let query = query.to_string();
+                async move {
+                    let root = manager.root();
+                    let waited = if let Some(file) = find_first_file(root, language) {
+                        tracing::debug!("Opening file for workspace indexing: {:?}", file);
+                        let content = read_file_validated(&file, max_file_size).await?;
+                        let uri = path_to_uri(&file);
+                        client.sync_document(&uri, &content).await?;
+                        client.await_indexing_signal().await
+                    } else {
+                        tracing::warn!("No {} files found in workspace for indexing", language);
+                        Some(crate::models::lsp::IndexingDegradation::Unconfirmed)
+                    };
+                    let loaded = hold_declarations(&client, max_file_size, &query).await?;
+                    let indexing = client.indexing_query(waited.max(loaded));
 
-                let root = manager.root();
-                let waited = if let Some(file) = find_first_file(root, language) {
-                    tracing::debug!("Opening file for workspace indexing: {:?}", file);
-                    let content = read_file_validated(&file, max_file_size).await?;
-                    let uri = path_to_uri(&file);
-                    client.sync_document(&uri, &content).await?;
-                    client.await_indexing_signal().await
-                } else {
-                    tracing::warn!("No {} files found in workspace for indexing", language);
-                    Some(crate::models::lsp::IndexingDegradation::Unconfirmed)
-                };
-                let loaded = hold_declarations(&client, max_file_size, &query).await?;
-                let indexing = client.indexing_query(waited.max(loaded));
+                    let params = serde_json::json!({ "query": query });
+                    tracing::debug!(
+                        "Sending workspace/symbol request for {} with query: '{}'",
+                        language,
+                        query
+                    );
 
-                let params = serde_json::json!({ "query": query });
-                tracing::debug!(
-                    "Sending workspace/symbol request for {} with query: '{}'",
-                    language,
-                    query
-                );
+                    let symbols: Option<Vec<SymbolInformation>> =
+                        client.request("workspace/symbol", Some(params)).await?;
 
-                let symbols: Option<Vec<SymbolInformation>> =
-                    client.request("workspace/symbol", Some(params)).await?;
+                    tracing::debug!(
+                        "Received workspace/symbol response: {} symbols",
+                        symbols.as_ref().map(|s| s.len()).unwrap_or(0)
+                    );
 
-                tracing::debug!(
-                    "Received workspace/symbol response: {} symbols",
-                    symbols.as_ref().map(|s| s.len()).unwrap_or(0)
-                );
+                    let mut conv = PositionConverter::new(client.position_encoding().await);
+                    let all_symbols: Vec<Symbol> = symbols
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|s| {
+                            let location = convert_location(&s.location, &mut conv);
+                            let kind = convert_symbol_kind(s.kind, &location.file);
+                            let mut sym = Symbol::new(s.name, kind, location);
+                            if let Some(container) = s.container_name
+                                && !container.is_empty()
+                            {
+                                sym = sym.with_container(container);
+                            }
+                            sym
+                        })
+                        .collect();
 
-                let mut conv = PositionConverter::new(client.position_encoding().await);
-                let all_symbols: Vec<Symbol> = symbols
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|s| {
-                        let location = convert_location(&s.location, &mut conv);
-                        let kind = convert_symbol_kind(s.kind, &location.file);
-                        let mut sym = Symbol::new(s.name, kind, location);
-                        if let Some(container) = s.container_name
-                            && !container.is_empty()
-                        {
-                            sym = sym.with_container(container);
-                        }
-                        sym
-                    })
-                    .collect();
-
-                Ok(indexing.finish(dedup_symbols(all_symbols)))
-            }
+                    Ok(indexing.finish(dedup_symbols(all_symbols)))
+                }
+            })
         })
         .await?;
 

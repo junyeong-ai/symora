@@ -954,6 +954,38 @@ fn a_rename_onto_a_name_of_a_class_above_or_below_is_told() {
     }
 }
 
+/// gopls started where `go` is not to be found answers nothing from then on. The
+/// command is told why, and the next one, run where it is, has another started.
+#[test]
+#[cfg(unix)]
+#[ignore = "requires gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_gopls_that_loaded_no_workspace_says_why_and_is_replaced() {
+    require("gopls");
+    let repo = repository(&[
+        ("go.mod", "module example.com/x\n\ngo 1.24\n"),
+        (
+            "main.go",
+            "package main\n\nfunc run() {}\n\nfunc main() { run() }\n",
+        ),
+    ]);
+    let found = Command::new("which").arg("gopls").output().unwrap();
+    let gopls = String::from_utf8(found.stdout).unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(gopls.trim(), tools.path().join("gopls")).unwrap();
+    let session = Session::new("a_gopls_that_loaded_no_workspace", repo.path());
+    let mut without_go = session.daemon.command(repo.path());
+    without_go.args(["refs", "main.go:3:6", "--format", "compact"]);
+    let refused = without_go.env("PATH", tools.path()).output().unwrap();
+    let refused = common::parse_response(&refused.stdout).unwrap();
+    assert_eq!(refused["error"]["code"], "lsp_unavailable", "{refused}");
+    let message = refused["error"]["message"].as_str().unwrap();
+    assert!(message.contains("go command required"), "{message}");
+
+    let answered = session.ask(&["refs", "main.go:3:6"]);
+    assert_eq!(answered["count"], 1, "{answered}");
+    session.daemon.assert_serving();
+}
+
 /// An entry of `__all__` is left dangling by the delete of what it names,
 /// though ty counts it as no reference: the guard refuses over it and says
 /// where it is, and a delete without the guard lists it.
