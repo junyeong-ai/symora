@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
-use crate::infra::ast::called_names;
+use crate::infra::ast::{called_names, reads_calls};
 use crate::infra::lsp::LspFeature;
 use crate::infra::lsp::protocol::{
     CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
@@ -90,19 +90,11 @@ async fn call_hierarchy(
                     .map_err(|err| unsupported_if_unimplemented(err, &manager, &file, feature))?;
 
                 let items = items.unwrap_or_default();
-                if items.is_empty() {
-                    // Post-flight: an empty prepare from a server that does NOT
-                    // advertise the provider is a null-gap, not a real "no
-                    // callers" — surface unsupported so callers fall back to
-                    // references-derived. If it IS advertised, the empty is
-                    // genuine and returned as-is.
-                    if !client.feature_advertised(feature).await {
-                        return Err(unsupported_error(&manager, &file, feature));
-                    }
-                    return Ok(indexing.finish(vec![]).leaving_out(given.left_out));
+                // An empty answer from a server that does not advertise the
+                // provider is a gap, for which callers are read off references.
+                if items.is_empty() && !client.feature_advertised(feature).await {
+                    return Err(unsupported_error(&manager, &file, feature));
                 }
-
-                let follow_params = serde_json::json!({ "item": items.first().unwrap() });
 
                 // Caller/callee positions arrive in the negotiated wire
                 // encoding; decode them to native scalar columns, caching each
@@ -111,12 +103,18 @@ async fn call_hierarchy(
                     .with_content(&file, &content);
 
                 if incoming {
-                    let calls: Option<Vec<CallHierarchyIncomingCall>> = client
-                        .request("callHierarchy/incomingCalls", Some(follow_params))
-                        .await
-                        .map_err(|err| {
-                            unsupported_if_unimplemented(err, &manager, &file, feature)
-                        })?;
+                    let calls: Option<Vec<CallHierarchyIncomingCall>> = match items.first() {
+                        Some(item) => client
+                            .request(
+                                "callHierarchy/incomingCalls",
+                                Some(serde_json::json!({ "item": item })),
+                            )
+                            .await
+                            .map_err(|err| {
+                                unsupported_if_unimplemented(err, &manager, &file, feature)
+                            })?,
+                        None => None,
+                    };
 
                     let mut callers: Vec<CallHierarchyItem> = calls
                         .unwrap_or_default()
@@ -139,6 +137,13 @@ async fn call_hierarchy(
                             }
                         })
                         .collect();
+                    // A hierarchy leaves functions out with nothing to say so: tsc's
+                    // (7.1.2) one without a name, as `{ start: () => 1 }` holds, and
+                    // one asked about at an overload, and clangd's every macro.
+                    if callers.is_empty() && reads_calls(Language::from_path(&file)) {
+                        let answered = references(&client, &file, position, false).await?;
+                        add_callers(&mut callers, &answered, &mut conv);
+                    }
                     let at = (line, column);
                     if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
                         let answered = references(&client, &file, position, false).await?;
@@ -160,12 +165,18 @@ async fn call_hierarchy(
                         ));
                     Ok(indexing.finish(callers).leaving_out(given.left_out))
                 } else {
-                    let calls: Option<Vec<CallHierarchyOutgoingCall>> = client
-                        .request("callHierarchy/outgoingCalls", Some(follow_params))
-                        .await
-                        .map_err(|err| {
-                            unsupported_if_unimplemented(err, &manager, &file, feature)
-                        })?;
+                    let calls: Option<Vec<CallHierarchyOutgoingCall>> = match items.first() {
+                        Some(item) => client
+                            .request(
+                                "callHierarchy/outgoingCalls",
+                                Some(serde_json::json!({ "item": item })),
+                            )
+                            .await
+                            .map_err(|err| {
+                                unsupported_if_unimplemented(err, &manager, &file, feature)
+                            })?,
+                        None => None,
+                    };
 
                     Ok(indexing.finish(
                         calls
@@ -196,8 +207,8 @@ async fn call_hierarchy(
 }
 
 /// Add to `callers` the functions `uses` lie in. rust-analyzer and gopls count
-/// any use in a function as a call from it. ty counts calls alone, and one that
-/// lies in no function as its module's.
+/// any use in a function as a call from it. ty and tsc count calls alone, and
+/// one that lies in no function as its module's.
 fn add_callers(
     callers: &mut Vec<CallHierarchyItem>,
     uses: &[LspLocation],
@@ -223,15 +234,18 @@ fn add_callers(
         }
         let caller = match enclosing_callable(&source.symbols, call.line, Some(call.column)) {
             Some(caller) => (caller.name.clone(), caller.kind, caller.location.clone()),
-            None if language == Language::Python => {
-                let module = python_module_name(&call.file);
-                (
-                    module,
-                    SymbolKind::Module,
-                    Location::point(call.file.clone(), 1, 1),
-                )
+            None => {
+                let module = match language {
+                    Language::Python => python_module_name(&call.file),
+                    Language::TypeScript | Language::JavaScript => {
+                        let name = call.file.file_name().unwrap_or_default();
+                        name.to_string_lossy().into_owned()
+                    }
+                    _ => continue,
+                };
+                let location = Location::point(call.file.clone(), 1, 1);
+                (module, SymbolKind::Module, location)
             }
-            None => continue,
         };
         let (name, kind, location) = caller;
         if !callers.iter().any(|known| known.location.is_at(&location)) {

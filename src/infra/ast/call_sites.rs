@@ -13,39 +13,61 @@
 
 use std::collections::HashSet;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::Node;
 
+use super::module_exports::parse_module;
 use crate::models::symbol::Language;
 
-/// The 1-indexed line and Unicode-scalar column of every name `content`
-/// calls: `f` in `f(x)`, `Circle` in `shapes.Circle(2.0)` and in
-/// `Box[int](x)`. `None` where no rule for `language` is written, or the
-/// file does not parse.
-pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u32)>> {
-    match language {
-        Language::Python => python_called_names(content),
-        _ => None,
-    }
+/// Whether [`called_names`] has a rule for `language`.
+pub fn reads_calls(language: Language) -> bool {
+    matches!(
+        language,
+        Language::Python | Language::TypeScript | Language::JavaScript | Language::Cpp
+    )
 }
 
-fn python_called_names(content: &str) -> Option<HashSet<(u32, u32)>> {
-    let mut parser = Parser::new();
-    parser
-        .set_language(&tree_sitter_python::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(content, None)?;
+/// The 1-indexed line and Unicode-scalar column of every name `content`
+/// calls: `f` in `f(x)`, `Circle` in `shapes.Circle(2.0)`, in `Box[int](x)`, in
+/// `new shapes.Circle()` and in `<shapes.Circle />`. `None` where no rule for
+/// `language` is written, or the file does not parse.
+pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u32)>> {
+    if !reads_calls(language) {
+        return None;
+    }
+    let tree = parse_module(content, language)?;
     let mut called = HashSet::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
-        if node.kind() == "call"
-            && let Some(name) = node.child_by_field_name("function").and_then(python_callee)
-        {
-            called.insert(scalar_start(content, name));
-        }
+        let name = match node.kind() {
+            "call" => (node.child_by_field_name("function")).and_then(python_callee),
+            "call_expression" => node.child_by_field_name("function").and_then(last_callee),
+            "new_expression" => (node.child_by_field_name("constructor")).and_then(last_callee),
+            "jsx_opening_element" | "jsx_self_closing_element" => {
+                node.child_by_field_name("name").and_then(last_callee)
+            }
+            _ => None,
+        };
+        called.extend(name.map(|name| scalar_start(content, name)));
         let mut cursor = node.walk();
         pending.extend(node.named_children(&mut cursor));
     }
     Some(called)
+}
+
+/// The name a TypeScript, JavaScript or C++ expression calls: itself, or the
+/// last one of an access or a qualified name.
+fn last_callee(function: Node) -> Option<Node> {
+    let last = match function.kind() {
+        "identifier" | "field_identifier" | "property_identifier" => return Some(function),
+        "member_expression" => function.child_by_field_name("property"),
+        "field_expression" => function.child_by_field_name("field"),
+        "qualified_identifier" | "template_function" | "template_method" => {
+            function.child_by_field_name("name")
+        }
+        "non_null_expression" | "parenthesized_expression" => function.named_child(0),
+        _ => None,
+    };
+    last.and_then(last_callee)
 }
 
 /// The name a Python call's `function` calls: itself where it is a name, the
@@ -83,8 +105,12 @@ mod tests {
     use super::*;
 
     fn called(content: &str) -> Vec<(u32, u32)> {
-        let mut names: Vec<(u32, u32)> = called_names(content, Language::Python)
-            .expect("python has a rule")
+        called_in(content, Language::Python)
+    }
+
+    fn called_in(content: &str, language: Language) -> Vec<(u32, u32)> {
+        let mut names: Vec<(u32, u32)> = called_names(content, language)
+            .expect("the language has a rule")
             .into_iter()
             .collect();
         names.sort();
@@ -109,6 +135,32 @@ mod tests {
             called(content),
             [(4, 5), (6, 12), (7, 12), (8, 5), (9, 5)],
             "register, Circle, shapes.Circle, Box and make"
+        );
+    }
+
+    #[test]
+    fn a_typescript_name_is_called_by_a_call_a_construction_and_an_element() {
+        let content = "import { run } from \"./a\";\n\
+                       run(run);\n\
+                       const a = new shapes.Circle(2);\n\
+                       a.grow!(1);\n\
+                       const b = <Panel><a.Item value={run} /></Panel>;\n\
+                       type T = Circle;\n";
+        assert_eq!(
+            called_in(content, Language::TypeScript),
+            [(2, 1), (3, 22), (4, 3), (5, 12), (5, 21)],
+            "run, shapes.Circle, a.grow, Panel and a.Item"
+        );
+    }
+
+    #[test]
+    fn a_cpp_name_is_called_by_a_call_and_a_macro_s_use_alike() {
+        let content =
+            "void f(S& s, S* p) { run(1); ns::run<int>(2); s.go(); p->go<int>(); CHECK(s); }\n";
+        assert_eq!(
+            called_in(content, Language::Cpp),
+            [(1, 22), (1, 34), (1, 49), (1, 58), (1, 69)],
+            "run, ns::run, s.go, p->go and CHECK"
         );
     }
 
