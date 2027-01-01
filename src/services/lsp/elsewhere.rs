@@ -21,7 +21,6 @@ use futures::future::try_join_all;
 use crate::error::LspError;
 use crate::infra::ast::names_in;
 use crate::infra::file_filter::FileFilter;
-use crate::infra::go_builds::is_constrained;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Position};
 use crate::models::lsp::{path_to_uri, uri_to_path};
@@ -100,19 +99,14 @@ async fn in_crates(
         .discover_files(Language::Rust.extensions())
         .files;
     let name = name.to_string();
-    Ok(files_matching(&sources, move |_, text| spells_identifier(text, &name)).await)
+    Ok(files_matching(&sources, move |text| spells_identifier(text, &name)).await)
 }
 
 /// The files that spell `name` and that not every build takes in.
 async fn in_builds(client: &LspClient, name: &str) -> Vec<PathBuf> {
-    let sources = FileFilter::new(client.root())
-        .discover_files(Language::Go.extensions())
-        .files;
+    let constrained = client.blind_spots(name).await;
     let name = name.to_string();
-    files_matching(&sources, move |file, text| {
-        spells_identifier(text, &name) && is_constrained(file, text)
-    })
-    .await
+    files_matching(&constrained, move |text| spells_identifier(text, &name)).await
 }
 
 /// `file` and the files that declare it or a module above it, where more than

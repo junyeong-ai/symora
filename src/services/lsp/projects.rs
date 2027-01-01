@@ -21,14 +21,14 @@ use std::path::{Path, PathBuf};
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::{LineStarts, module_export, names_in};
+use crate::infra::ast::{LineStarts, is_identifier_char, module_export, names_in};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::client::MAX_OPEN_DOCUMENTS;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding};
 use crate::infra::lsp::{LspClient, PackageImport, ProjectScope, WorkspacePackage};
 use crate::models::lsp::{IndexingDegradation, LeftOut, LeftOutCause, path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::{is_identifier_char, scan, spells_identifier};
+use crate::services::source_scan::{scan, spells_identifier};
 use crate::services::symbols::NameWords;
 
 use super::converters::convert_location;
@@ -98,7 +98,7 @@ pub(super) async fn give_uses(
             let sources = FileFilter::for_paths(client.root(), given.left_out)
                 .discover_files(client.language().extensions())
                 .files;
-            files = files_matching(&sources, move |_, text| names.may_be_in(text)).await;
+            files = files_matching(&sources, move |text| names.may_be_in(text)).await;
         }
         return Ok(GivenUses {
             waited: given.waited,
@@ -123,8 +123,7 @@ pub(super) async fn give_uses(
         if unseen.is_empty() {
             break;
         }
-        let spells =
-            move |_: &Path, text: &str| unseen.iter().any(|name| spells_identifier(text, name));
+        let spells = move |text: &str| unseen.iter().any(|name| spells_identifier(text, name));
         let spelling = files_matching(&beyond, spells).await;
         if !loader.load(spelling).await? {
             break;
@@ -152,7 +151,7 @@ pub(super) async fn hold_declarations(
     query: &str,
 ) -> Result<Option<IndexingDegradation>, LspError> {
     let words = NameWords::of(query);
-    let spells = move |_: &Path, text: &str| words.are_spelled_in(text);
+    let spells = move |text: &str| words.are_spelled_in(text);
     if !client.searches_loaded_projects().await {
         let indexed = client.index_builds().await?.waited;
         let unlinked = client.unlinked_packages().await?;
@@ -181,18 +180,18 @@ fn not_given(files: Vec<PathBuf>) -> Vec<LeftOut> {
     }
 }
 
-/// Those of `files` that `matches`, given each and its text. The size cap is left
-/// to the [`Loader`]: a file over it is a gap in the answer only where it does.
+/// Those of `files` whose text `matches`. The size cap is left to the
+/// [`Loader`]: a file over it is a gap in the answer only where it matches.
 pub(super) async fn files_matching(
     files: &[PathBuf],
-    matches: impl Fn(&Path, &str) -> bool + Send + Sync + 'static,
+    matches: impl Fn(&str) -> bool + Send + Sync + 'static,
 ) -> Vec<PathBuf> {
     let scan = scan(
         files.to_vec(),
         u64::MAX,
         crate::infra::deadline::current(),
         move |matching: &mut Vec<PathBuf>, file, text| {
-            if matches(file, text) {
+            if matches(text) {
                 matching.push(file.to_path_buf());
             }
         },

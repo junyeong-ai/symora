@@ -13,7 +13,9 @@ pub mod test_regions;
 pub mod unread_names;
 
 pub use call_sites::called_names;
-pub use class_patterns::{class_of_attribute, declares_attribute, pattern_keywords};
+pub use class_patterns::{
+    class_of_attribute, declares_attribute, keywords_in_case_clauses, pattern_keywords,
+};
 pub use grammar::grammar;
 pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
@@ -26,4 +28,8 @@ pub use supertypes::{
     supertypes_of_member, supertypes_of_type,
 };
 pub use test_regions::{has_test_regions, test_regions};
-pub use unread_names::unread_names;
+pub use unread_names::{may_leave_names_unread, unread_names};
+
+pub fn is_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}

@@ -23,6 +23,7 @@ use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::path_to_uri;
 use crate::models::symbol::Language;
 
+mod blind_spots;
 mod capabilities;
 mod cargo_projects;
 mod clang_builds;
@@ -422,6 +423,7 @@ pub struct LspClient {
     joined_modules: go_workspace::JoinedModules,
     linked_projects: cargo_projects::LinkedProjects,
     package_imports: package_imports::PackageImports,
+    blind_spots: blind_spots::BlindSpots,
     /// Kept only for a language whose server is offered pull diagnostics.
     pull_providers: std::sync::Mutex<PullProviders>,
     /// What the server is answered when it asks for its configuration.
@@ -484,6 +486,7 @@ impl LspClient {
             joined_modules: go_workspace::JoinedModules::default(),
             linked_projects: cargo_projects::LinkedProjects::default(),
             package_imports: package_imports::PackageImports::default(),
+            blind_spots: blind_spots::BlindSpots::default(),
             pull_providers: std::sync::Mutex::new(PullProviders::default()),
             settings: RwLock::new(None),
             configuration: Mutex::new(None),
@@ -1742,6 +1745,7 @@ impl LspClient {
         self.joined_modules.note(changes);
         self.linked_projects.note(changes);
         self.package_imports.note(changes);
+        self.blind_spots.note(changes, self.language);
         let events = self
             .watched_files
             .lock()

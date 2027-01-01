@@ -2,8 +2,8 @@
 
 use tree_sitter::Node;
 
-use super::LineStarts;
 use super::supertypes::{WrittenName, parse};
+use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
 
 /// The name each import gives the symbol it names at one of `positions`
@@ -35,15 +35,22 @@ pub fn import_aliases(
         .collect()
 }
 
-/// Whether what follows the name `text` starts with lets an alias follow it:
-/// the word, or the end of its line. Anything else spares parsing the file.
+/// Whether the word `as` comes after the name `text` starts with, past comments
+/// and line ends. Most names are imported without, which spares parsing a file.
 fn may_be_renamed(text: &str) -> bool {
-    let after = text.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_');
-    let line = after.lines().next().unwrap_or_default().trim_start();
-    line.is_empty()
-        || ["as", "#", "//", "/*", "\\"]
-            .iter()
-            .any(|next| line.starts_with(next))
+    let mut rest = text.trim_start_matches(is_identifier_char).trim_start();
+    while ["#", "//", "/*", "\\"]
+        .iter()
+        .any(|mark| rest.starts_with(mark))
+    {
+        let after = match rest.strip_prefix("/*") {
+            Some(comment) => comment.split_once("*/"),
+            None => rest.split_once('\n'),
+        };
+        rest = after.map_or("", |(_, after)| after.trim_start());
+    }
+    let after = rest.strip_prefix("as");
+    after.is_some_and(|after| !after.starts_with(is_identifier_char))
 }
 
 fn alias_of(mut name: Node) -> Option<Node> {

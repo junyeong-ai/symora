@@ -16,16 +16,14 @@ use crate::error::LspError;
 use crate::infra::ast::{
     WrittenName, class_of_attribute, declares_attribute, pattern_keywords, supertypes_of_type,
 };
-use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Range};
 use crate::models::lsp::path_to_uri;
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::spells_identifier;
 
 use super::beyond::Declared;
 use super::helpers::to_lsp_position;
-use super::projects::{CONCURRENT_QUESTIONS, definitions, files_matching};
+use super::projects::{CONCURRENT_QUESTIONS, definitions};
 
 pub(super) async fn uses_in_patterns(
     client: &LspClient,
@@ -34,19 +32,15 @@ pub(super) async fn uses_in_patterns(
     if declared.language() != Language::Python {
         return Ok(Vec::new());
     }
+    let spelling = client.blind_spots(&declared.name).await;
+    if spelling.is_empty() {
+        return Ok(Vec::new());
+    }
     let content = tokio::fs::read_to_string(&declared.at.file).await?;
     let Some(class) = class_of_attribute(&content, declared.at.line, declared.at.column) else {
         return Ok(Vec::new());
     };
     let owner = Location::point(declared.at.file.clone(), class.line, class.column);
-    let sources = FileFilter::new(client.root())
-        .discover_files(Language::Python.extensions())
-        .files;
-    let name = declared.name.clone();
-    let spelling = files_matching(&sources, move |_, text| {
-        text.contains("case ") && spells_identifier(text, &name)
-    })
-    .await;
     let mut found = Vec::new();
     for asked in spelling.chunks(CONCURRENT_QUESTIONS) {
         let uses = (asked.iter()).map(|file| keywords_in(client, file, &declared.name, &owner));

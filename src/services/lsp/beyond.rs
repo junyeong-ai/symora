@@ -9,13 +9,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
-use crate::infra::ast::{LineStarts, unread_names};
-use crate::infra::file_filter::FileFilter;
+use crate::infra::ast::{LineStarts, is_identifier_char, unread_names};
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::{LeftOut, LeftOutCause};
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::{is_identifier_char, scan, spells_identifier};
+use crate::services::source_scan::{scan, spells_identifier};
 
 use super::aliases::uses_by_alias;
 use super::converters::convert_location;
@@ -118,12 +117,9 @@ pub(super) async fn unread(
     if !matches!(language, Language::Rust | Language::Cpp) {
         return Ok(None);
     }
-    let sources = FileFilter::new(client.root())
-        .discover_files(language.extensions())
-        .files;
     let name = declared.name.clone();
     let scan = scan(
-        sources,
+        client.blind_spots(&name).await,
         u64::MAX,
         crate::infra::deadline::current(),
         move |found: &mut Vec<_>, file, text| {

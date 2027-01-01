@@ -6,6 +6,9 @@ use super::call_sites::scalar_start;
 use super::supertypes::parse;
 use crate::models::symbol::Language;
 
+const CONDITION: &str = "#[cfg(";
+const TEST_CONDITION: &str = "#[cfg(test)]";
+
 /// Each place as a 1-indexed line and Unicode-scalar column.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct UnreadNames {
@@ -18,18 +21,27 @@ pub struct UnreadNames {
     pub in_conditions: Vec<(u32, u32)>,
 }
 
-/// The places of `content` that spell `name` so; none in a language that has
-/// neither macros nor conditions, or whose server was not checked.
+/// Whether `content` has a macro or a condition for [`unread_names`] to find a
+/// name in, told without parsing it. None has in another language: it has
+/// neither, or its server was not checked.
+pub fn may_leave_names_unread(content: &str, language: Language) -> bool {
+    match language {
+        Language::Rust => {
+            let mut conditions = content.match_indices(CONDITION);
+            content.contains("macro_rules!")
+                || conditions.any(|(at, _)| !content[at..].starts_with(TEST_CONDITION))
+        }
+        Language::Cpp => content.lines().any(|line| {
+            let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+            directive.is_some_and(|name| name.starts_with("define") || name.starts_with("if"))
+        }),
+        _ => false,
+    }
+}
+
+/// The places of `content` that spell `name` so.
 pub fn unread_names(content: &str, language: Language, name: &str) -> UnreadNames {
     let mut found = UnreadNames::default();
-    let marks: &[&str] = match language {
-        Language::Rust => &["macro_rules!", "#[cfg("],
-        Language::Cpp => &["#"],
-        _ => return found,
-    };
-    if !marks.iter().any(|mark| content.contains(mark)) {
-        return found;
-    }
     let Some(tree) = parse(content, language) else {
         return found;
     };
@@ -65,7 +77,7 @@ pub fn unread_names(content: &str, language: Language, name: &str) -> UnreadName
             match child.kind() {
                 "attribute_item" => {
                     let text = &content[child.byte_range()];
-                    is_conditional |= text.starts_with("#[cfg(") && text != "#[cfg(test)]";
+                    is_conditional |= text.starts_with(CONDITION) && text != TEST_CONDITION;
                 }
                 _ if child.is_extra() => {}
                 _ => is_conditional = false,
