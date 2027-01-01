@@ -89,7 +89,7 @@ pub struct LspConfig {
 
     /// [lsp.servers.<lang>] launch overrides, keyed by Language::lsp_id().
     /// Only validated (canonical-key) entries live here.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[serde(default)]
     pub servers: std::collections::BTreeMap<String, ServerOverride>,
 
     /// Rejected [lsp.servers] stanzas from the last resolve (non-canonical

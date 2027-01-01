@@ -49,7 +49,7 @@ struct ConfigInitOutput {
 #[derive(Serialize)]
 struct ConfigShowOutput {
     level: &'static str,
-    config: serde_json::Value,
+    config: SymoraConfig,
     /// Config problems affecting this view: rejected [lsp.servers]
     /// stanzas — non-canonical keys, unknown fields, mistyped values —
     /// recorded at load and never applied. Same field name and presence
@@ -63,37 +63,6 @@ struct ConfigPathOutput {
     level: &'static str,
     path: String,
     exists: bool,
-}
-
-fn config_to_json(config: &SymoraConfig) -> serde_json::Value {
-    serde_json::json!({
-        "project": {
-            "entry_files": config.project.entry_files,
-        },
-        "lsp": {
-            "timeout_secs": config.lsp.timeout_secs,
-            "auto_restart": config.lsp.auto_restart,
-            "refs_limit": config.lsp.refs_limit,
-            "impl_limit": config.lsp.impl_limit,
-            "typedef_limit": config.lsp.typedef_limit,
-            "symbol_limit": config.lsp.symbol_limit,
-            "calls_limit": config.lsp.calls_limit,
-            "tests_limit": config.lsp.tests_limit,
-            "servers": config.lsp.servers,
-        },
-        "search": {
-            "limit": config.search.limit,
-            "max_file_size_mb": config.search.max_file_size_mb,
-        },
-        "daemon": {
-            "max_concurrent": config.daemon.max_concurrent,
-            "idle_timeout_mins": config.daemon.idle_timeout_mins,
-            "max_servers": config.daemon.max_servers,
-        },
-        "output": {
-            "max_response_chars": config.output.max_response_chars,
-        },
-    })
 }
 
 pub async fn execute(args: ConfigArgs, app: &App) -> Result<()> {
@@ -126,7 +95,7 @@ pub async fn execute(args: ConfigArgs, app: &App) -> Result<()> {
                     let response = ConfigShowOutput {
                         level,
                         config_errors: config.problems(),
-                        config: config_to_json(&config),
+                        config,
                     };
                     ctx.print_success(response);
                 }
@@ -163,7 +132,7 @@ mod tests {
     fn config_show_output_omits_config_errors_when_clean() {
         let clean = ConfigShowOutput {
             level: "merged",
-            config: serde_json::json!({}),
+            config: SymoraConfig::default(),
             config_errors: Vec::new(),
         };
         let value = serde_json::to_value(&clean).unwrap();
@@ -171,7 +140,7 @@ mod tests {
 
         let rejected = ConfigShowOutput {
             level: "merged",
-            config: serde_json::json!({}),
+            config: SymoraConfig::default(),
             config_errors: vec![
                 "Invalid value for 'lsp.servers.klingon': unknown language — \
                  use the `language` id shown by `symora doctor`"
