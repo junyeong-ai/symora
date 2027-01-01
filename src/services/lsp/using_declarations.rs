@@ -106,7 +106,7 @@ async fn uses_in(
     };
     client.sync_document(&path_to_uri(file), &content).await?;
     let known: HashSet<(u32, u32)> = (known.iter())
-        .chain([&declared.at])
+        .chain(declared.places())
         .filter(|at| at.file == file)
         .map(|at| (at.line, at.column))
         .collect();
@@ -121,7 +121,7 @@ async fn uses_in(
             .map(|at| definitions(client, file, &content, *at));
         let leads = try_join_all(leads).await?;
         for (&at, leads) in asked.iter().zip(leads) {
-            let is_use = leads.iter().any(|to| to.is_at(&declared.at));
+            let is_use = leads.iter().any(|to| declared.is_at(to));
             if !is_use
                 || conditional.contains(&at) && !is_compiled(client, file, &content, at).await?
             {
@@ -170,7 +170,7 @@ pub(super) async fn uses_by_typedef(
     let mut converter = PositionConverter::new(encoding);
     let mut named: BTreeMap<PathBuf, HashSet<(u32, u32)>> = BTreeMap::new();
     let places = known.iter().map(|at| convert_location(at, &mut converter));
-    for at in places.chain([declared.at.clone()]) {
+    for at in places.chain(declared.places().cloned()) {
         let in_file = named.entry(at.file).or_default();
         in_file.insert((at.line, at.column));
     }

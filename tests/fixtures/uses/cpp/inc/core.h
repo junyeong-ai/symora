@@ -1,5 +1,6 @@
 #pragma once
 #include <string>
+#include "early.h"
 #define LIMIT 10 // ^LIMIT
 #define TWICE(x) (shop::total(x) * 2) // ^TWICE ~total
 namespace shop {

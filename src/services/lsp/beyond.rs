@@ -35,6 +35,10 @@ use super::using_declarations::{uses_by_typedef, uses_by_using};
 /// A symbol as it is declared.
 pub(super) struct Declared {
     pub at: Location,
+    /// Its other declaration in C and C++, as a class declared ahead of its
+    /// definition has. clangd leads from either to the other, and from a use to the
+    /// definition.
+    other: Option<Location>,
     pub name: String,
 }
 
@@ -59,18 +63,39 @@ impl Declared {
         let Some(at) = named.into_iter().next() else {
             return Ok(None);
         };
-        Ok(name_at(&at).await.map(|name| Self { at, name }))
+        let Ok(content) = tokio::fs::read_to_string(&at.file).await else {
+            return Ok(None);
+        };
+        let place = (at.line, at.column);
+        let Some(name) = identifier_at(&content, place).map(str::to_string) else {
+            return Ok(None);
+        };
+        let other = match Language::from_path(&at.file) {
+            Language::Cpp => {
+                // clangd answers of a file that is open alone.
+                client
+                    .sync_document(&path_to_uri(&at.file), &content)
+                    .await?;
+                definitions(client, &at.file, &content, place).await?
+            }
+            _ => Vec::new(),
+        };
+        let other = other.into_iter().find(|other| !other.is_at(&at));
+        Ok(Some(Self { at, other, name }))
+    }
+
+    /// Whether a name that leads to `to` is of what this declares.
+    pub(super) fn is_at(&self, to: &Location) -> bool {
+        self.places().any(|at| at.is_at(to))
+    }
+
+    pub(super) fn places(&self) -> impl Iterator<Item = &Location> {
+        std::iter::once(&self.at).chain(&self.other)
     }
 
     pub(super) fn language(&self) -> Language {
         Language::from_path(&self.at.file)
     }
-}
-
-/// The identifier at a declaration.
-async fn name_at(declared: &Location) -> Option<String> {
-    let content = tokio::fs::read_to_string(&declared.file).await.ok()?;
-    identifier_at(&content, (declared.line, declared.column)).map(str::to_string)
 }
 
 /// Uses the server leaves out, and files that may hold one that is not found.
@@ -208,10 +233,8 @@ async fn spelling_unbuilt(
             }
             for at in std::iter::once(first).chain(places) {
                 let named = definitions(client, &file, &content, at).await?;
-                is_unread = named.is_empty()
-                    || named
-                        .iter()
-                        .any(|to| to.is_at(&declared.at) || is_known(to));
+                is_unread =
+                    named.is_empty() || named.iter().any(|to| declared.is_at(to) || is_known(to));
                 if is_unread {
                     break;
                 }

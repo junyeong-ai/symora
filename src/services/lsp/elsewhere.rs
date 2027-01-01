@@ -49,7 +49,9 @@ pub(super) async fn elsewhere(
     symbol: &Declared,
     answered: &[LspLocation],
 ) -> Result<Vec<Elsewhere>, LspError> {
-    let Declared { at: declared, name } = symbol;
+    let Declared {
+        at: declared, name, ..
+    } = symbol;
     let by_crate = client.answers_for_one_crate().await;
     let spelling = match by_crate {
         true => in_crates(client, &declared.file, name).await?,
