@@ -247,6 +247,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
 | A syntax pattern matches more than once | `edit pattern` refuses, writes nothing and lists the lines. Choose one or all with `--index` |
 | Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays. In Go, a method that implements a renamed interface method may be left, and `hints` names it |
+| Renaming a name declared once for each system or build | In Go and Python, `rename` also changes the declarations that the same uses run, and `hints` name one that keeps its name. In Rust and C/C++ it changes the declaration the current build takes in, and `hints` name the files that hold the others |
 | The new name cannot be used, or is in use | A name the language cannot hold is refused. Where the same place already has one of that name, `hints` says where |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
 | You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. Search the old name with `rg --hidden` |
