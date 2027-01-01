@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::error::LspError;
 use crate::infra::file_filter::FileFilter;
@@ -308,7 +308,8 @@ pub(super) fn find_first_file(root: &Path, language: Language) -> Option<PathBuf
 /// A definition-shaped answer — `Location`, `Location[]`, `LocationLink[]`
 /// or `null` — read as the locations it names, none for `null`. An answer of
 /// no such shape is the server's protocol failure, as an undecodable answer
-/// to any other request is, never an answer that names nothing.
+/// to any other request is, never an answer that names nothing. What lies in a
+/// file that is gone is left out ([`is_gone`]).
 pub(super) fn parse_location_response(
     result: serde_json::Value,
 ) -> Result<Vec<LspLocation>, LspError> {
@@ -328,7 +329,20 @@ pub(super) fn parse_location_response(
         }
         _ => from_value::<LspLocation>(result).map(|location| vec![location]),
     };
-    read.map_err(|error| LspError::Protocol(error.to_string()))
+    let mut named = read.map_err(|error| LspError::Protocol(error.to_string()))?;
+    let mut known = HashMap::new();
+    named.retain(|at| {
+        !*known
+            .entry(at.uri.clone())
+            .or_insert_with(|| is_gone(&at.uri))
+    });
+    Ok(named)
+}
+
+/// Whether `uri` names a file that is not on disk. clangd goes on naming one
+/// for as long as a compilation database lists it.
+pub(super) fn is_gone(uri: &str) -> bool {
+    uri.starts_with("file:") && !uri_to_path(uri).exists()
 }
 
 pub(super) fn create_file_level_symbol(file: &Path) -> Symbol {
@@ -454,17 +468,19 @@ mod tests {
     /// Each shape a definition request may be answered with names its
     /// locations, `null` none; an answer of no such shape fails as the
     /// server's protocol failure, since read as none it would say the symbol
-    /// has no definition.
+    /// has no definition. A file that is gone holds none.
     #[test]
     fn a_location_answer_of_no_location_shape_is_a_protocol_failure() {
         use serde_json::json;
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let here = crate::models::lsp::path_to_uri(file.path());
         let range =
             json!({"start": {"line": 1, "character": 4}, "end": {"line": 1, "character": 9}});
         let origin =
             json!({"start": {"line": 5, "character": 11}, "end": {"line": 5, "character": 16}});
-        let location = json!({"uri": "file:///a.py", "range": range});
+        let location = json!({"uri": here, "range": range});
         let link = json!({
-            "targetUri": "file:///a.py",
+            "targetUri": here,
             "targetRange": {"start": {"line": 0, "character": 0}, "end": {"line": 2, "character": 0}},
             "targetSelectionRange": range,
             "originSelectionRange": origin,
@@ -484,21 +500,23 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
-        let named = vec![("file:///a.py".to_string(), 1, 4, false)];
-        let linked = vec![("file:///a.py".to_string(), 1, 4, true)];
+        let named = vec![(here.clone(), 1, 4, false)];
+        let linked = vec![(here.clone(), 1, 4, true)];
         assert_eq!(read(json!(null)).unwrap(), []);
         assert_eq!(read(json!([])).unwrap(), []);
         assert_eq!(read(location.clone()).unwrap(), named);
-        assert_eq!(read(json!([location])).unwrap(), named);
+        assert_eq!(read(json!([location.clone()])).unwrap(), named);
         assert_eq!(read(link.clone()).unwrap(), linked);
         assert_eq!(read(json!([link])).unwrap(), linked);
+        let gone = json!({"uri": "file:///gone/a.py", "range": range});
+        assert_eq!(read(json!([gone, location])).unwrap(), named);
 
         for malformed in [
-            json!([{"targetUri": "file:///a.py"}]),
-            json!({"targetUri": "file:///a.py"}),
+            json!([{"targetUri": here}]),
+            json!({"targetUri": here}),
             json!([{"range": range}]),
             json!([1]),
-            json!("file:///a.py"),
+            json!(here),
             json!(true),
         ] {
             assert!(

@@ -156,7 +156,7 @@ fn is_package_place(path: &Path) -> bool {
 /// taken one from there. What is no directory in such a place is a link. So is
 /// what left it, unless it is said to have been a directory, or a directory took
 /// its place, as an update renames the old one away.
-fn touches_package_link(changes: &[FileChange]) -> bool {
+pub(super) fn touches_package_link(changes: &[FileChange]) -> bool {
     let is_directory_now = |path: &Path| {
         changes.iter().any(|change| {
             change.change == FileChangeType::Created
@@ -209,14 +209,6 @@ fn read_imports(root: &Path, package: &WorkspacePackage) -> Vec<PackageImport> {
 }
 
 impl LspClient {
-    /// Whether the server would go on with a package as it was before
-    /// `changes`. tsc (7.1.2) keeps what a link led to until it is told of the
-    /// very files it read through it, and a watch reports the link alone.
-    pub fn is_outdated_by(&self, changes: &[FileChange]) -> bool {
-        matches!(self.language, Language::TypeScript | Language::JavaScript)
-            && touches_package_link(changes)
-    }
-
     /// The package `file` belongs to and the imports of it that are not known
     /// to lead to its source; `None` for a file of no named package.
     pub async fn package_imports(

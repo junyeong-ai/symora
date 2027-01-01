@@ -261,8 +261,8 @@ mod tests {
     /// reads it, never by another project's or by an earlier reading.
     #[tokio::test]
     async fn request_bounds_use_each_project_config_as_the_request_reads_it() {
-        let projects = Projects::new(1);
         let first = project(10);
+        let projects = Projects::new(1, first.path());
         let second = project(100);
         for (root, seconds) in [(&first, 10), (&second, 100)] {
             let ctx = get_context(&projects, root.path().to_str().unwrap())
@@ -332,7 +332,7 @@ mod tests {
     async fn project_request_is_counted_once_in_status() {
         let root = project(60);
         let config = DaemonRuntimeConfig::load().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let params = serde_json::json!({"project": root.path(), "files": []});
         let start = Instance::new();
         for count in 1..=2 {
@@ -379,7 +379,7 @@ mod tests {
                 )
                 .unwrap();
                 let config = DaemonRuntimeConfig::load().unwrap();
-                let projects = Projects::new(1);
+                let projects = Projects::new(1, root.path());
                 let (release, wait) = std::sync::mpsc::channel();
                 let (started, ready) = std::sync::mpsc::channel();
                 let blocker = tokio::task::spawn_blocking(move || {
@@ -432,7 +432,7 @@ mod tests {
     async fn system_requests_create_no_project_context() {
         let root = project(60);
         let config = DaemonRuntimeConfig::load().unwrap();
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         for method in [methods::PING, methods::STATUS, methods::SHUTDOWN] {
             for params in [None, Some(serde_json::json!({"project": root.path()}))] {
                 dispatch(
@@ -450,7 +450,7 @@ mod tests {
     #[tokio::test]
     async fn an_expired_caller_budget_returns_a_typed_timeout() {
         let root = project(60);
-        let projects = Projects::new(1);
+        let projects = Projects::new(1, root.path());
         let mut request = Request::new(
             1,
             methods::HOVER,

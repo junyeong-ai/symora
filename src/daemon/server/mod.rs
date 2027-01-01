@@ -115,7 +115,7 @@ impl DaemonServer {
         let (shutdown, _) = watch::channel(false);
         let semaphore = Arc::new(Semaphore::new(config.max_concurrent));
         Self {
-            projects: Projects::new(config.max_servers),
+            projects: Projects::new(config.max_servers, config.runtime_dir()),
             config: Arc::new(config),
             semaphore,
             instance: Instance::new(),

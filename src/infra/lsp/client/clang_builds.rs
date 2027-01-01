@@ -15,12 +15,16 @@ use serde_json::Value;
 use super::{GivenProjects, LspClient};
 use crate::error::LspError;
 use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::lsp::protocol::FileChangeType;
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::lsp::{IndexingDegradation, path_to_uri};
 use crate::models::symbol::Language;
 
 /// Where clangd looks for a build in a directory and in each one above it.
 const DATABASES: [&str; 2] = ["compile_commands.json", "build/compile_commands.json"];
+
+/// The files that say how clangd reads a source.
+const SETTINGS: [&str; 3] = ["compile_commands.json", "compile_flags.txt", ".clangd"];
 
 /// The name clangd gives itself.
 pub(super) const CLANGD: &str = "clangd";
@@ -46,7 +50,7 @@ pub(super) struct BackgroundIndex {
 
 #[derive(Default)]
 pub(super) struct ClangBuilds {
-    /// Counts the changes that can add a source file.
+    /// Counts the changes to which files are the project's source.
     changes: AtomicU64,
     index: tokio::sync::watch::Sender<BackgroundIndex>,
     opened: tokio::sync::Mutex<Opened>,
@@ -66,15 +70,6 @@ impl ClangBuilds {
         self.changes.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(super) fn note(&self, changes: &[FileChange]) {
-        let concerns = |change: &FileChange| {
-            change.kind != PathKind::File || has_extension(&change.path, Language::Cpp.extensions())
-        };
-        if changes.iter().any(concerns) {
-            self.outdate();
-        }
-    }
-
     pub(super) fn observe_progress(&self, params: &Value) {
         if params.get("token").and_then(Value::as_str) != Some(PROGRESS_TOKEN) {
             return;
@@ -89,6 +84,25 @@ impl ClangBuilds {
             is_running,
         });
     }
+}
+
+/// Whether any of `changes` is to a source file or to how one is read, or took
+/// a directory that may have held one. What went away unsaid to be a file or a
+/// directory is taken for a file where its name has an extension: a build
+/// renames what it writes into place.
+pub(super) fn concern_sources(changes: &[FileChange]) -> bool {
+    changes.iter().any(|change| {
+        let is_setting = (change.path.file_name())
+            .is_some_and(|name| SETTINGS.iter().any(|setting| name == *setting));
+        let is_directory = match change.kind {
+            PathKind::File => false,
+            PathKind::Directory => true,
+            PathKind::Unknown => change.path.extension().is_none(),
+        };
+        is_setting
+            || has_extension(&change.path, Language::Cpp.extensions())
+            || (is_directory && change.change == FileChangeType::Deleted)
+    })
 }
 
 /// The database clangd reads the build of a file in `directory` from.

@@ -1,6 +1,8 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use tokio::sync::OnceCell;
+
 use super::client::{ClientHold, LspClient};
 use super::manager::{Pool, stop_servers};
 
@@ -88,6 +90,8 @@ impl ServerLimit {
 pub(super) struct Command {
     limit: Arc<ServerLimit>,
     using: Mutex<Vec<ClientHold>>,
+    /// Set once the watch of its project has reported what changed before it.
+    pub(super) caught_up: OnceCell<()>,
 }
 
 impl Command {
@@ -95,6 +99,7 @@ impl Command {
         Self {
             limit: Arc::clone(limit),
             using: Mutex::default(),
+            caught_up: OnceCell::new(),
         }
     }
 
