@@ -13,8 +13,11 @@ use super::beyond::{Declared, add_locations, beyond};
 use super::converters::*;
 use super::elsewhere::{Elsewhere, elsewhere};
 use super::helpers::*;
+use super::objects::definitions_by_object;
 use super::position::PositionConverter;
-use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses, references};
+use super::projects::{
+    DEFINITION, IMPLEMENTATIONS, REFERENCES, TYPE_DEFINITION, UsesOf, give_uses, references,
+};
 use super::service::{DefaultLspService, ensure_indexed};
 use super::using_declarations::derived_by_using;
 
@@ -103,7 +106,7 @@ pub(super) async fn goto_definition(
         file,
         line,
         column,
-        "textDocument/definition",
+        DEFINITION,
         LspFeature::GotoDefinition,
     )
     .await?;
@@ -150,7 +153,7 @@ pub(super) async fn goto_type_definition(
         file,
         line,
         column,
-        "textDocument/typeDefinition",
+        TYPE_DEFINITION,
         LspFeature::GotoTypeDefinition,
     )
     .await?;
@@ -210,14 +213,16 @@ async fn goto_locations(
                 // Each target is decoded from the wire encoding here, where the
                 // client (and so the encoding) is in scope.
                 let mut conv = PositionConverter::new(client.position_encoding().await);
-                let named = parse_definitions(result, &mut conv)?
-                    .into_iter()
-                    .map(|loc| {
-                        let decoded = convert_location(&loc, &mut conv);
-                        (loc, decoded)
-                    })
-                    .collect();
-                Ok(indexing.finish(named))
+                let mut named = parse_definitions(result, &mut conv)?;
+                if named.is_empty() && method == DEFINITION {
+                    let at = (line, column);
+                    named = definitions_by_object(&client, &file, &content, at).await?;
+                }
+                let named = named.into_iter().map(|loc| {
+                    let decoded = convert_location(&loc, &mut conv);
+                    (loc, decoded)
+                });
+                Ok(indexing.finish(named.collect()))
             }
         })
         .await

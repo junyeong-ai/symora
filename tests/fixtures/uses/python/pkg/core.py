@@ -3,7 +3,16 @@ import enum
 import sys
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Iterator, NamedTuple, Protocol, TypedDict, overload
+from typing import (
+    Generic,
+    Iterator,
+    NamedTuple,
+    Protocol,
+    TypedDict,
+    TypeVar,
+    final,
+    overload,
+)
 
 LIMIT = 10  # !LIMIT
 
@@ -88,6 +97,31 @@ def pick(a: int) -> int: ...  # !pick
 def pick(a: str) -> str: ...  # !pick
 def pick(a):  # !pick
     return a
+
+
+Rate = int  # !Rate
+T = TypeVar("T")
+
+
+class Crate(Generic[T]):
+    def weigh(self) -> Rate:  # !weigh =Rate
+        return Rate(1)  # =Rate
+
+
+@final
+class Box(Crate[T]):  # !Box
+    filling: T  # !filling
+
+    def unseal(self) -> T:  # !unseal
+        return self.filling  # =filling
+
+    @property
+    def lid(self) -> int:  # !lid
+        return 1
+
+
+def boxed() -> Box[int]:  # !boxed =Box
+    return Box()  # =Box
 
 
 class Meter:

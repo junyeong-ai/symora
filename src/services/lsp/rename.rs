@@ -10,16 +10,14 @@ use crate::models::lsp::{
 };
 use crate::models::symbol::{Language, Location};
 
-use super::beyond::{Declared, add_locations, unread};
+use super::beyond::{Declared, add_by_name, add_locations};
 use super::converters::*;
 use super::elsewhere::{Elsewhere, elsewhere};
 use super::helpers::*;
-use super::patterns::uses_in_patterns;
-use super::position::encoded_offset_to_byte;
+use super::position::{PositionConverter, encoded_offset_to_byte};
 use super::projects::{UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
 use super::specializations::uses_of_specializations;
-use super::using_declarations::{uses_by_typedef, uses_by_using};
 
 pub(super) async fn prepare_rename(
     service: &DefaultLspService,
@@ -166,22 +164,28 @@ pub(super) async fn rename(
                 if let Some(declared) = Declared::at(&client, &file, &content, at).await?
                     && renamed.edits(&declared.at)
                 {
-                    let answered = references(&client, &file, position, true).await?;
-                    for other in elsewhere(&client, &declared, &answered).await? {
+                    let mut known = references(&client, &file, position, true).await?;
+                    for other in elsewhere(&client, &declared, &known).await? {
                         let more = rename_elsewhere(&client, &other, &declared.at, &new_name);
                         renamed.add(more.await?);
                     }
-                    let mut beside = uses_in_patterns(&client, &declared).await?;
-                    let by_using = uses_by_using(&client, &declared, &answered).await?;
-                    add_locations(&mut beside, by_using.uses);
-                    let by_typedef = uses_by_typedef(&client, &declared, &answered).await?;
-                    add_locations(&mut beside, by_typedef);
+                    // What the server renames of these is as it has it, but for ty,
+                    // which leaves some that spell the name.
+                    let answered = match declared.language() {
+                        Language::Python => 0,
+                        _ => known.len(),
+                    };
                     let specialized = uses_of_specializations(&client, &declared).await?;
-                    add_locations(&mut beside, specialized);
+                    add_locations(&mut known, specialized);
+                    let left_out = add_by_name(&client, &declared, &mut known).await?;
+                    given.left_out.extend(left_out);
+                    let mut converter = PositionConverter::new(encoding);
+                    let mut beside = known.split_off(answered);
+                    beside.retain(|at| {
+                        let text = converter.text(&uri_to_path(&at.uri), &at.range);
+                        text == Some(declared.name.as_str())
+                    });
                     renamed.add(rename_as_written(&client, &beside, &new_name).await?);
-                    let known = [answered, beside].concat();
-                    let unasked = by_using.unasked;
-                    (given.left_out).extend(unread(&client, &declared, &known, unasked).await?);
                 }
                 Ok(indexing.finish(Some(renamed)).leaving_out(given.left_out))
             }

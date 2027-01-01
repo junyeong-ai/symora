@@ -4,7 +4,7 @@
 use tree_sitter::Node;
 
 use super::LineStarts;
-use super::call_sites::scalar_start;
+use super::call_sites::{python_callee, scalar_start};
 use super::supertypes::{WrittenName, parse};
 use crate::models::symbol::Language;
 
@@ -44,6 +44,45 @@ pub fn holder_of(content: &str, line: u32, column: u32) -> Option<Holder> {
         }
     }
     Some(Holder::Module)
+}
+
+/// What an attribute is read of, by a place where a server says what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Object {
+    /// A name or an item, at whose type's declaration its attributes are.
+    Value((u32, u32)),
+    /// What calling the one named here gives, which is of that class if it is one.
+    Made((u32, u32)),
+    /// What another expression gives.
+    Unnamed,
+}
+
+/// What the name at a position is an attribute of; `None` where it is of nothing.
+pub fn object_of(content: &str, (line, column): (u32, u32)) -> Option<Object> {
+    let tree = parse(content, Language::Python)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let name = (tree.root_node()).named_descendant_for_byte_range(at, at + 1)?;
+    let attribute = name.parent().filter(|parent| {
+        parent.kind() == "attribute" && parent.child_by_field_name("attribute") == Some(name)
+    })?;
+    let object = attribute.child_by_field_name("object")?;
+    let value = match object.kind() {
+        "identifier" => Some(object),
+        "attribute" => object.child_by_field_name("attribute"),
+        // ty (1.5.0) has the type of an item at the bracket that closes it.
+        "subscript" => object.child(object.child_count().checked_sub(1)?),
+        _ => None,
+    };
+    let made = (object.kind() == "call")
+        .then(|| object.child_by_field_name("function"))
+        .flatten()
+        .and_then(python_callee);
+    let at = |node| scalar_start(content, node);
+    Some(match (value, made) {
+        (Some(value), _) => Object::Value(at(value)),
+        (None, Some(made)) => Object::Made(at(made)),
+        (None, None) => Object::Unnamed,
+    })
 }
 
 /// Where `content` names `name` in `x.name` and in `f(name=…)`, each as a
@@ -126,6 +165,19 @@ def total(first):
         for (line, column, holder) in declared {
             assert_eq!(held(line, column), holder, "{line}:{column}");
         }
+    }
+
+    #[test]
+    fn an_object_is_told_by_where_a_server_says_what_it_is() {
+        let source = "a.x\na.b.x\na[0].x\nm.C[int](1).x\n(a or b).x\nf(x=1)\nx\n";
+        let object = |line, column| object_of(source, (line, column));
+        assert_eq!(object(1, 3), Some(Object::Value((1, 1))));
+        assert_eq!(object(2, 5), Some(Object::Value((2, 3))));
+        assert_eq!(object(3, 6), Some(Object::Value((3, 4))));
+        assert_eq!(object(4, 13), Some(Object::Made((4, 3))));
+        assert_eq!(object(5, 10), Some(Object::Unnamed));
+        assert_eq!(object(6, 3), None);
+        assert_eq!(object(7, 1), None);
     }
 
     #[test]

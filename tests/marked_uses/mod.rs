@@ -174,6 +174,13 @@ impl Sample {
         format!("{file}:{line}:{}", super::word_column(text, word_of(name)))
     }
 
+    /// Whether the server names nothing where a line uses `name`: as the keyword of
+    /// a Python class pattern, or in a string, as TypeScript may a member.
+    fn is_unnamed(&self, (file, line): &(String, u32), name: &str) -> bool {
+        let text = self.files[file].lines().nth(*line as usize - 1).unwrap();
+        text.trim_start().starts_with("case ") || text.contains(&format!("\"{}\"", word_of(name)))
+    }
+
     /// How the lines an answer gives differ from the marked ones.
     fn differences(&self, answered: &Lines, marked: &Lines) -> Vec<String> {
         let text = |(file, line): &(String, u32)| {
@@ -269,8 +276,8 @@ fn compare_at_uses(session: &Session, sample: &Sample) -> Vec<String> {
                 answered.retain(|line| !marked.declared.contains(line));
                 let differences = sample.differences(&answered, &uses).into_iter();
                 wrong.extend(differences.map(|how| format!("refs at {at} of `{name}` {how}")));
-            } else if target["anchor_status"] != "not_a_symbol"
-                && !target["name"].as_str().unwrap().ends_with(word_of(&name))
+            } else if !target["name"].as_str().unwrap().ends_with(word_of(&name))
+                && !(target["anchor_status"] == "not_a_symbol" && sample.is_unnamed(used, &name))
             {
                 wrong.push(format!("refs at {at} of `{name}` are of {target}"));
             }
@@ -359,7 +366,7 @@ fn compare(
 fn unread_differences(page: &Value, marked: &Lines) -> Vec<String> {
     let hints = page["hints"].as_array().into_iter().flatten();
     let mut hints = hints.filter_map(|hint| hint.as_str());
-    let hint = hints.find(|hint| hint.contains("finds no use"));
+    let hint = hints.find(|hint| hint.contains("names nothing"));
     let files: BTreeSet<&str> = marked.iter().map(|(file, _)| file.as_str()).collect();
     let is_told = match hint {
         Some(hint) => !files.is_empty() && files.iter().all(|file| hint.contains(file)),

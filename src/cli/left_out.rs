@@ -101,9 +101,9 @@ fn hint_of<'a>(
             )
         }
         LeftOutCause::Unread => format!(
-            "{count} file(s) spell the name where the language server finds no use, in a macro's \
-             body or in code it takes not to be built or run, so none there is counted: {named}. \
-             Search the name in them with `rg`"
+            "{count} file(s) spell the name where the language server names nothing, in a macro's \
+             body, in code it takes not to be built or run, or on a value whose type it does not \
+             say, so uses there are not counted: {named}. Search the name in them with `rg`"
         ),
         LeftOutCause::NotSource => format!(
             "{count} file(s) that are not the project's source, left out by its ignore rules or \

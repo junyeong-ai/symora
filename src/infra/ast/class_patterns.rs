@@ -108,9 +108,8 @@ fn string_length(text: &str, quote: char) -> usize {
     text.len()
 }
 
-/// The class whose attribute is declared at a position: in its body, or through
-/// `self` in one of its methods. A method is none unless it is decorated, as a
-/// property is.
+/// The class whose attribute is declared at a position: in its body, as a method
+/// is, or through `self` in one of its methods.
 pub fn class_of_attribute(content: &str, line: u32, column: u32) -> Option<WrittenName> {
     let tree = parse(content, Language::Python)?;
     let at = LineStarts::new(content).byte(line, column)?;
@@ -137,25 +136,18 @@ pub fn attribute_of(content: &str, (line, column): (u32, u32), name: &str) -> Op
         .map(|attribute| WrittenName::of(content, attribute))
 }
 
-/// The names of the attributes `class` declares, under a condition of its body
-/// too, as a stub declares those of one Python version.
+/// The names of the attributes `class` declares, as they are written, under a
+/// condition of its body too, as a stub declares those of one Python version.
 fn attributes<'t>(content: &str, class: Node<'t>) -> Vec<Node<'t>> {
     let mut names = Vec::new();
     let mut pending: Vec<Node> = class.child_by_field_name("body").into_iter().collect();
     while let Some(node) = pending.pop() {
         match node.kind() {
             "class_definition" => {}
-            "decorated_definition" => {
-                let method = node.child_by_field_name("definition");
-                let method = method.filter(|method| method.kind() == "function_definition");
-                names.extend(method.and_then(|method| method.child_by_field_name("name")));
-                names.extend(
-                    method
-                        .into_iter()
-                        .flat_map(|method| through_self(content, method)),
-                );
+            "function_definition" => {
+                names.extend(node.child_by_field_name("name"));
+                names.extend(through_self(content, node));
             }
-            "function_definition" => names.extend(through_self(content, node)),
             "assignment" => {
                 let assigned = node.child_by_field_name("left");
                 names.extend(assigned.filter(|name| name.kind() == "identifier"));
@@ -166,6 +158,7 @@ fn attributes<'t>(content: &str, class: Node<'t>) -> Vec<Node<'t>> {
             }
         }
     }
+    names.sort_by_key(Node::start_byte);
     names
 }
 
@@ -270,7 +263,7 @@ cases(other=1); case(same_line=1)
             ("rate", 5, 14, true),
             ("size", 6, 15, false),
             ("cost", 8, 9, true),
-            ("save", 9, 9, false),
+            ("save", 9, 9, true),
         ] {
             assert_eq!(holds(name), is_attribute, "{name}");
             let class = class_of_attribute(SOURCE, line, column).map(|class| class.name);

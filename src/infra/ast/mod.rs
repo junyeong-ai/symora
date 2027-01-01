@@ -25,10 +25,11 @@ pub use module_exports::{module_export, name_given_to};
 pub use module_imports::{ModuleImport, module_imports, names_in};
 pub use names::can_hold_name;
 pub use python_exports::PythonModule;
-pub use qualified_names::{Holder, holder_of, qualified_names};
+pub use qualified_names::{Holder, Object, holder_of, object_of, qualified_names};
 pub use supertypes::{
-    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, is_brought_in_at, python_protocols,
-    subtype_at, super_uses, supertypes_of_member, supertypes_of_type, tags_with_typedef,
+    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, final_generic_classes,
+    is_brought_in_at, python_protocols, subtype_at, super_uses, supertypes_of_member,
+    supertypes_of_type, tags_with_typedef,
 };
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};
@@ -36,4 +37,14 @@ pub use unread_names::{may_leave_names_unread, unread_names};
 
 pub fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+/// The identifier that begins at a 1-indexed line and Unicode-scalar column.
+pub fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> {
+    let start = LineStarts::new(content).byte(line, column)?;
+    let rest = &content[start..];
+    let end = rest
+        .find(|character| !is_identifier_char(character))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| &rest[..end])
 }

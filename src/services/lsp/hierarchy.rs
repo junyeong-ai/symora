@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::{called_names, module_imports};
+use crate::infra::ast::{called_names, identifier_at, module_imports};
 use crate::infra::lsp::protocol::{
     CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
 };
@@ -16,7 +16,7 @@ use crate::models::symbol::{
 };
 use crate::services::symbols::SymbolExtractor;
 
-use super::beyond::{Declared, beyond, identifier_at};
+use super::beyond::{Declared, beyond};
 use super::converters::*;
 use super::helpers::*;
 use super::position::PositionConverter;
