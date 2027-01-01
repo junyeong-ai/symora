@@ -876,6 +876,33 @@ fn a_python_member_is_renamed_with_every_override() {
     assert_eq!(read("pay.py"), expected);
 }
 
+/// What a value of either of two classes is asked for, either may answer. ty
+/// renames the use with the one asked about, and the other is told.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
+    require("ty");
+    let source = "import io\n\n\nclass One:\n    def close(self): ...\n\n\n\
+                  class Two:\n    def close(self): ...\n    def open(self): ...\n\n\n\
+                  def shut(one: One, either: One | Two, file: Two | io.StringIO):\n    \
+                  one.close()\n    either.close()\n    file.close()\n    either.open()\n";
+    let repo = repository(&[("a.py", source)]);
+    let session = Session::new("a_python_member_a_renamed_use_may_run", repo.path());
+    let hints = |at: &str| {
+        let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
+        assert_eq!(page["count"], 1, "{page}");
+        page["hints"].to_string()
+    };
+    let one = hints("a.py:5:9");
+    assert!(
+        one.contains("a.py:9:9, as at a.py:15:12") && one.contains("symora rename -- 'a.py:9:9'"),
+        "{one}"
+    );
+    let two = hints("a.py:9:9");
+    assert!(two.contains("a.py:5:9, one outside the project"), "{two}");
+    assert_eq!(hints("a.py:10:9"), "null");
+}
+
 /// ty assumes no operating system where it is asked about symbols, so a use on
 /// another one is counted. A name declared for each system is then any of them
 /// at once, which a check of the project does not say and a diagnosis must not.
