@@ -92,6 +92,11 @@ impl Location {
         self
     }
 
+    /// Whether both start at one place.
+    pub fn is_at(&self, other: &Self) -> bool {
+        (&self.file, self.line, self.column) == (&other.file, other.line, other.column)
+    }
+
     /// Effective start position (range_start if available, else name position).
     pub fn effective_start(&self) -> (u32, u32) {
         (

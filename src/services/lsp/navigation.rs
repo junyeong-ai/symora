@@ -2,18 +2,19 @@ use std::path::Path;
 use std::sync::Arc;
 
 use crate::error::LspError;
-use crate::infra::lsp::LspFeature;
 use crate::infra::lsp::protocol::{
     LspLocation, TextDocumentIdentifier, TextDocumentPositionParams,
 };
+use crate::infra::lsp::{LspClient, LspFeature};
 use crate::models::lsp::{Definition, Indexed, path_to_uri};
 use crate::models::symbol::Location;
 
+use super::beyond::{Declared, add_locations, beyond};
 use super::converters::*;
-use super::crates::elsewhere;
+use super::elsewhere::{Elsewhere, elsewhere};
 use super::helpers::*;
 use super::position::PositionConverter;
-use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses};
+use super::projects::{IMPLEMENTATIONS, REFERENCES, UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn find_references(
@@ -63,10 +64,12 @@ pub(super) async fn find_references(
                     return Ok(indexing.finish(Vec::new()).leaving_out(given.left_out));
                 }
 
-                let mut locations: Vec<LspLocation> = serde_json::from_value(result)
-                    .map_err(|e| LspError::Protocol(e.to_string()))?;
-                for other in elsewhere(&client, &file, &content, (line, column)).await? {
-                    add_locations(&mut locations, other.uses);
+                let mut locations = parse_location_response(result)?;
+                let at = (line, column);
+                if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
+                    let more = beyond(&client, &declared, &locations).await?;
+                    locations.extend(more.uses);
+                    given.left_out.extend(more.left_out);
                 }
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
@@ -276,7 +279,7 @@ pub(super) async fn find_implementations(
                     })?;
 
                 let mut locs = parse_location_response(result)?;
-                for other in elsewhere(&client, &file, &content, (line, column)).await? {
+                for other in elsewhere_of(&client, &file, &content, (line, column)).await? {
                     let params = TextDocumentPositionParams {
                         text_document: TextDocumentIdentifier::new(path_to_uri(&other.file)),
                         position: other.position,
@@ -313,13 +316,17 @@ pub(super) async fn find_implementations(
         .await
 }
 
-/// Add to `locations` those of `more` it does not hold.
-fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocation>) {
-    for location in more {
-        let is_known =
-            |known: &LspLocation| (&known.uri, &known.range) == (&location.uri, &location.range);
-        if !locations.iter().any(is_known) {
-            locations.push(location);
-        }
-    }
+/// [`elsewhere`] of what is at a position whose references were not asked for.
+async fn elsewhere_of(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    at: (u32, u32),
+) -> Result<Vec<Elsewhere>, LspError> {
+    let Some(declared) = Declared::at(client, file, content, at).await? else {
+        return Ok(Vec::new());
+    };
+    let position = to_lsp_position(at.0, at.1, content, client.position_encoding().await);
+    let answered = references(client, file, position, true).await?;
+    elsewhere(client, &declared, &answered).await
 }

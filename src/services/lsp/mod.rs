@@ -1,12 +1,15 @@
+mod aliases;
+mod beyond;
 mod cache;
 mod converters;
-mod crates;
 mod deterministic;
+mod elsewhere;
 pub(crate) mod helpers;
 mod hierarchy;
 mod info;
 mod lifecycle;
 mod navigation;
+mod patterns;
 mod position;
 mod projects;
 mod rename;

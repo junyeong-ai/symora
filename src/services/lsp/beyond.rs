@@ -1,0 +1,173 @@
+//! What a server's own answer about a symbol's uses leaves out.
+//!
+//! The uses it can be brought to name are added: those in another crate or
+//! build ([`elsewhere`]), by a name an import gives ([`uses_by_alias`]) and in
+//! a Python class pattern ([`uses_in_patterns`]). Where it reads no use, the
+//! files that spell the name are told ([`LeftOutCause::Unread`]).
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+use crate::error::LspError;
+use crate::infra::ast::{LineStarts, unread_names};
+use crate::infra::file_filter::FileFilter;
+use crate::infra::lsp::LspClient;
+use crate::infra::lsp::protocol::LspLocation;
+use crate::models::lsp::{LeftOut, LeftOutCause};
+use crate::models::symbol::{Language, Location};
+use crate::services::source_scan::{is_identifier_char, scan, spells_identifier};
+
+use super::aliases::uses_by_alias;
+use super::converters::convert_location;
+use super::elsewhere::elsewhere;
+use super::patterns::uses_in_patterns;
+use super::position::PositionConverter;
+use super::projects::definitions;
+
+/// A symbol as it is declared.
+pub(super) struct Declared {
+    pub at: Location,
+    pub name: String,
+}
+
+impl Declared {
+    /// What is at a 1-indexed line and Unicode-scalar column of `file`; `None`
+    /// where the server names nothing there, where that has no name to spell,
+    /// and in a language whose server's answer was not found to leave out uses.
+    pub(super) async fn at(
+        client: &LspClient,
+        file: &Path,
+        content: &str,
+        at: (u32, u32),
+    ) -> Result<Option<Self>, LspError> {
+        let is_checked = matches!(
+            Language::from_path(file),
+            Language::Python | Language::Rust | Language::Go | Language::Cpp
+        );
+        if !is_checked {
+            return Ok(None);
+        }
+        let named = definitions(client, file, content, at).await?;
+        let Some(at) = named.into_iter().next() else {
+            return Ok(None);
+        };
+        Ok(name_at(&at).await.map(|name| Self { at, name }))
+    }
+
+    pub(super) fn language(&self) -> Language {
+        Language::from_path(&self.at.file)
+    }
+}
+
+/// The identifier at a declaration.
+async fn name_at(declared: &Location) -> Option<String> {
+    let content = tokio::fs::read_to_string(&declared.file).await.ok()?;
+    let start = LineStarts::new(&content).byte(declared.line, declared.column)?;
+    let rest = &content[start..];
+    let end = rest
+        .find(|character| !is_identifier_char(character))
+        .unwrap_or(rest.len());
+    (end > 0).then(|| rest[..end].to_string())
+}
+
+pub(super) struct Beyond {
+    pub uses: Vec<LspLocation>,
+    pub left_out: Option<LeftOut>,
+}
+
+/// What the references `answered` leave out of the uses of a symbol.
+pub(super) async fn beyond(
+    client: &LspClient,
+    declared: &Declared,
+    answered: &[LspLocation],
+) -> Result<Beyond, LspError> {
+    let mut known = answered.to_vec();
+    for other in elsewhere(client, declared, answered).await? {
+        add_locations(&mut known, other.uses);
+    }
+    let by_alias = uses_by_alias(client, declared, &known).await?;
+    add_locations(&mut known, by_alias);
+    add_locations(&mut known, uses_in_patterns(client, declared).await?);
+    Ok(Beyond {
+        left_out: unread(client, declared, &known).await?,
+        uses: known.split_off(answered.len()),
+    })
+}
+
+/// Add to `locations` those of `more` it does not hold.
+pub(super) fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocation>) {
+    for location in more {
+        let is_known = |known: &LspLocation| {
+            (&known.uri, known.range.start) == (&location.uri, location.range.start)
+        };
+        if !locations.iter().any(is_known) {
+            locations.push(location);
+        }
+    }
+}
+
+/// The files that spell the name where the server reads no use, beside the
+/// `known` ones. What it names there is asked of it: a build may take the code
+/// in, and clangd finds a name's declaration by its spelling where none does.
+pub(super) async fn unread(
+    client: &LspClient,
+    declared: &Declared,
+    known: &[LspLocation],
+) -> Result<Option<LeftOut>, LspError> {
+    let language = declared.language();
+    if !matches!(language, Language::Rust | Language::Cpp) {
+        return Ok(None);
+    }
+    let sources = FileFilter::new(client.root())
+        .discover_files(language.extensions())
+        .files;
+    let name = declared.name.clone();
+    let scan = scan(
+        sources,
+        u64::MAX,
+        crate::infra::deadline::current(),
+        move |found: &mut Vec<_>, file, text| {
+            if spells_identifier(text, &name) {
+                found.push((file.to_path_buf(), unread_names(text, language, &name)));
+            }
+        },
+    )
+    .await;
+    let mut converter = PositionConverter::new(client.position_encoding().await);
+    let known: HashSet<(PathBuf, u32, u32)> = known
+        .iter()
+        .map(|found| convert_location(found, &mut converter))
+        .map(|at| (at.file, at.line, at.column))
+        .collect();
+    let is_known = |at: &Location| known.contains(&(at.file.clone(), at.line, at.column));
+    let mut files = Vec::new();
+    for (file, names) in scan.gathered.into_iter().flatten() {
+        let mut is_unread = !names.in_macros.is_empty();
+        let places = names.in_conditions.into_iter();
+        let mut places =
+            places.filter(|(line, column)| !known.contains(&(file.clone(), *line, *column)));
+        if !is_unread
+            && let Some(first) = places.next()
+            && let Ok(content) = tokio::fs::read_to_string(&file).await
+        {
+            for at in std::iter::once(first).chain(places) {
+                let named = definitions(client, &file, &content, at).await?;
+                is_unread = named.is_empty()
+                    || named
+                        .iter()
+                        .any(|to| to.is_at(&declared.at) || is_known(to));
+                if is_unread {
+                    break;
+                }
+            }
+        }
+        if is_unread {
+            files.push(file);
+        }
+    }
+    files.sort();
+    Ok((!files.is_empty()).then_some(LeftOut {
+        files,
+        cause: LeftOutCause::Unread,
+    }))
+}

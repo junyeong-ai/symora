@@ -11,21 +11,28 @@ use crate::models::lsp::{LeftOut, LeftOutCause};
 use crate::services::lsp::helpers::ProjectSource;
 
 /// A hint for each cause that keeps files out of an answer. An answer about
-/// several symbols names the files that are not the project's source once.
+/// several symbols names once the files that no marker tells of ([`unmarked`]).
 pub fn left_out_hints<'a>(
     left_out: impl IntoIterator<Item = &'a LeftOut>,
     root: &Path,
 ) -> Vec<String> {
     let mut hints = Vec::new();
+    let mut unread: BTreeSet<&PathBuf> = BTreeSet::new();
     let mut beyond: BTreeSet<&PathBuf> = BTreeSet::new();
     for part in left_out {
         match part.cause {
+            LeftOutCause::Unread => unread.extend(&part.files),
             LeftOutCause::NotSource => beyond.extend(&part.files),
             _ => hints.push(hint_of(&part.cause, &part.files, root)),
         }
     }
-    if !beyond.is_empty() {
-        hints.push(hint_of(&LeftOutCause::NotSource, beyond, root));
+    for (cause, files) in [
+        (LeftOutCause::Unread, unread),
+        (LeftOutCause::NotSource, beyond),
+    ] {
+        if !files.is_empty() {
+            hints.push(hint_of(&cause, files, root));
+        }
     }
     hints
 }
@@ -35,7 +42,7 @@ pub fn left_out_hints<'a>(
 pub fn unmarked(left_out: Vec<LeftOut>) -> impl Iterator<Item = LeftOut> {
     left_out
         .into_iter()
-        .filter(|part| part.cause == LeftOutCause::NotSource)
+        .filter(|part| matches!(part.cause, LeftOutCause::Unread | LeftOutCause::NotSource))
 }
 
 impl Anchor {
@@ -93,6 +100,11 @@ fn hint_of<'a>(
                 shell_arg(&at)
             )
         }
+        LeftOutCause::Unread => format!(
+            "{count} file(s) spell the name in a macro's body, or in code the build may leave \
+             out, where the language server finds no use, so none there is counted: {named}. \
+             Search the name in them with `rg`"
+        ),
         LeftOutCause::NotSource => format!(
             "{count} file(s) that are not the project's source, left out by its ignore rules or \
              outside its root, hold uses that are not counted: {named}"

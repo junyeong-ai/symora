@@ -98,6 +98,12 @@ impl Workspace {
 }
 
 impl LspClient {
+    /// Whether the server, asked about a symbol, answers for the files of one
+    /// build.
+    pub async fn answers_for_one_build(&self) -> bool {
+        self.server_name().await.as_deref() == Some(GOPLS)
+    }
+
     /// Have gopls join the module of `file` with those that use it.
     pub(super) async fn join_modules(&self, file: &Path) -> Result<GivenProjects, LspError> {
         let mut workspace = self.joined_modules.workspace.lock().await;

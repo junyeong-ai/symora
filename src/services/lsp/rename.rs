@@ -3,17 +3,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
-use crate::infra::lsp::protocol::{Position, PositionEncoding};
+use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding};
 use crate::infra::lsp::{LspClient, LspFeature};
 use crate::models::lsp::{
     FileChangeWithEdits, Indexed, PrepareRenameResult, RenameResult, path_to_uri, uri_to_path,
 };
+use crate::models::symbol::{Language, Location};
 
+use super::beyond::{Declared, unread};
 use super::converters::*;
-use super::crates::{Elsewhere, elsewhere};
+use super::elsewhere::{Elsewhere, elsewhere};
 use super::helpers::*;
+use super::patterns::uses_in_patterns;
 use super::position::encoded_offset_to_byte;
-use super::projects::{UsesOf, give_uses};
+use super::projects::{UsesOf, give_uses, references};
 use super::service::{DefaultLspService, ensure_indexed};
 
 pub(super) async fn prepare_rename(
@@ -138,7 +141,7 @@ pub(super) async fn rename(
                 client.sync_document(&uri, &content).await?;
                 let position =
                     to_lsp_position(line, column, &content, client.position_encoding().await);
-                let given =
+                let mut given =
                     give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(given.degradation()));
@@ -156,12 +159,19 @@ pub(super) async fn rename(
                 let mut renamed = RenameResult {
                     changes: changes_of(&result, encoding, &snapshots)?,
                 };
-                for other in elsewhere(&client, &file, &content, (line, column)).await? {
-                    // An alias is renamed where it is written alone.
-                    if !renamed.edits(&other.declared) {
-                        break;
+                let at = (line, column);
+                // An alias is renamed where it is written alone.
+                if let Some(declared) = Declared::at(&client, &file, &content, at).await?
+                    && renamed.edits(&declared.at)
+                {
+                    let answered = references(&client, &file, position, true).await?;
+                    for other in elsewhere(&client, &declared, &answered).await? {
+                        let more = rename_elsewhere(&client, &other, &declared.at, &new_name);
+                        renamed.add(more.await?);
                     }
-                    renamed.add(rename_elsewhere(&client, &other, &new_name).await?);
+                    let keywords = uses_in_patterns(&client, &declared).await?;
+                    renamed.add(rename_as_written(&client, &keywords, &new_name).await?);
+                    (given.left_out).extend(unread(&client, &declared, &answered).await?);
                 }
                 Ok(indexing.finish(Some(renamed)).leaving_out(given.left_out))
             }
@@ -169,6 +179,7 @@ pub(super) async fn rename(
         .await
 }
 
+/// The server's own edit, without those of a file that is gone ([`is_gone`]).
 async fn request_rename(
     client: &LspClient,
     file: &Path,
@@ -180,7 +191,16 @@ async fn request_rename(
         "position": position,
         "newName": new_name
     });
-    client.request("textDocument/rename", Some(params)).await
+    let mut edit: serde_json::Value = client.request("textDocument/rename", Some(params)).await?;
+    if let Some(changes) = edit.get_mut("changes").and_then(|all| all.as_object_mut()) {
+        changes.retain(|uri, _| !is_gone(uri));
+    }
+    if let Some(changes) = (edit.get_mut("documentChanges")).and_then(|all| all.as_array_mut()) {
+        let of =
+            |change: &serde_json::Value| change.pointer("/textDocument/uri")?.as_str().map(is_gone);
+        changes.retain(|change| of(change) != Some(true));
+    }
+    Ok(edit)
 }
 
 fn changes_of(
@@ -198,39 +218,50 @@ fn changes_of(
     parse_workspace_edit_snapshot(result, encoding, snapshots)
 }
 
-/// The edits that rename a symbol in the crates `other` stands for. Asked at
-/// an import, rust-analyzer gives it an alias there and leaves the declaration,
-/// so the uses are asked about in turn until an answer renames that. Where they
-/// are imports alone, each takes the new name as it is.
+/// The edits that rename a symbol in the crates or the build `other` stands
+/// for. Asked at an import, rust-analyzer gives it an alias there and leaves the
+/// declaration, so the uses are asked about in turn until an answer renames
+/// that. Where they are imports alone, each takes the new name as it is.
 async fn rename_elsewhere(
     client: &LspClient,
     other: &Elsewhere,
+    declared: &Location,
     new_name: &str,
 ) -> Result<RenameResult, LspError> {
     let encoding = client.position_encoding().await;
-    let uses = other.uses.iter();
+    let is_rust = Language::from_path(&other.file) == Language::Rust;
+    let uses = other.uses.iter().filter(|_| is_rust);
     let places = uses.map(|found| (uri_to_path(&found.uri), found.range.start));
-    for (file, position) in places {
+    for (file, position) in std::iter::once((other.file.clone(), other.position)).chain(places) {
         let result = match request_rename(client, &file, position, new_name).await {
-            Err(LspError::ServerError { .. }) => continue,
+            Err(LspError::ServerError { .. }) if is_rust => continue,
             answer => answer?,
         };
         let snapshots = client.validate_workspace_edit(&result).await?;
         let renamed = RenameResult {
             changes: changes_of(&result, encoding, &snapshots)?,
         };
-        if renamed.edits(&other.declared) {
+        if renamed.edits(declared) {
             return Ok(renamed);
         }
     }
+    rename_as_written(client, &other.uses, new_name).await
+}
+
+/// The edits that write `new_name` over each of `uses`.
+async fn rename_as_written(
+    client: &LspClient,
+    uses: &[LspLocation],
+    new_name: &str,
+) -> Result<RenameResult, LspError> {
     let mut edits: HashMap<&str, Vec<serde_json::Value>> = HashMap::new();
-    for found in &other.uses {
+    for found in uses {
         let edit = serde_json::json!({ "range": found.range, "newText": new_name });
         edits.entry(&found.uri).or_default().push(edit);
     }
     let result = serde_json::json!({ "changes": edits });
     let snapshots = client.validate_workspace_edit(&result).await?;
     Ok(RenameResult {
-        changes: changes_of(&result, encoding, &snapshots)?,
+        changes: changes_of(&result, client.position_encoding().await, &snapshots)?,
     })
 }
