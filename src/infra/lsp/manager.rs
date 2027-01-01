@@ -168,7 +168,8 @@ impl LspManager {
 
     /// The pooled client for a language, starting one when there is none.
     ///
-    /// A client whose process has exited is replaced. Concurrent callers share
+    /// A client whose process has exited, or whose server was started under
+    /// other ignore rules, is replaced. Concurrent callers share
     /// one start; the caller that triggered it receives its error, and a caller
     /// that only waited on a failed start makes its own attempt.
     pub async fn get_client(
@@ -203,10 +204,13 @@ impl LspManager {
 
             match pooled {
                 Some(Ok(client)) => {
-                    if client.is_running().await {
+                    if !client.is_running().await {
+                        self.retire(language, &client);
+                    } else if client.is_under_old_ignore_rules().await {
+                        self.withdraw(language, &client);
+                    } else {
                         return Ok(client);
                     }
-                    self.retire(language, &client);
                     continue;
                 }
                 Some(Err(mut starting)) => {
@@ -1162,6 +1166,42 @@ exec sleep 600
             })
             .await;
             assert!(next.is_running().await);
+        }
+
+        /// The rules are asked of every file they are read from, and another
+        /// server is worth starting only where it would be told otherwise.
+        #[tokio::test]
+        async fn a_server_is_replaced_once_the_ignore_rules_it_was_started_under_change() {
+            let fake = FakeServer::new();
+            let root = fake.dir.path();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .current_dir(root)
+                    .args(args)
+                    .status();
+                assert!(status.unwrap().success(), "git {args:?}");
+            };
+            git(&["init", "-q"]);
+            for dir in ["pkg/build", "pkg/made"] {
+                std::fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            std::fs::write(root.join("pkg/build/job.go"), "package build\n").unwrap();
+            let manager = fake.manager("serve", 0);
+            let asked = async || bounded(manager.get_client(Language::Go)).await.unwrap();
+
+            let first = asked().await;
+            assert!(Arc::ptr_eq(&first, &asked().await));
+            git(&["add", "pkg"]);
+            let tracked = asked().await;
+            assert!(!Arc::ptr_eq(&first, &tracked));
+            std::fs::write(root.join("pkg/.gitignore"), "*.log\n").unwrap();
+            std::fs::write(root.join(".gitignore"), "/pkg/made/\n").unwrap();
+            let ignored = asked().await;
+            assert!(!Arc::ptr_eq(&tracked, &ignored));
+            std::fs::write(root.join("pkg/.gitignore"), "*.log\n*.tmp\n").unwrap();
+            assert!(Arc::ptr_eq(&ignored, &asked().await));
+            std::fs::write(root.join("pkg/.gitignore"), "!made/\n").unwrap();
+            assert!(!Arc::ptr_eq(&ignored, &asked().await));
         }
 
         #[tokio::test]

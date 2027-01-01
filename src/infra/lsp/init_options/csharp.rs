@@ -1,10 +1,9 @@
-use std::path::Path;
-
 use serde_json::{Value, json};
 
 use super::exclude::lsp_exclude_search_patterns;
+use crate::infra::file_filter::FileFilter;
 
-pub(super) fn csharp_init_options(root: &Path) -> Value {
+pub(super) fn csharp_init_options(filter: &FileFilter) -> Value {
     json!({
         "RoslynExtensionsOptions": {
             "enableAnalyzersSupport": true,
@@ -43,7 +42,7 @@ pub(super) fn csharp_init_options(root: &Path) -> Value {
             ],
             // Derived from the project's ignore policy so OmniSharp and symora's
             // walk agree on which files exist (see init_options/exclude.rs).
-            "excludeSearchPatterns": lsp_exclude_search_patterns(root)
+            "excludeSearchPatterns": lsp_exclude_search_patterns(filter)
         },
         "RenameOptions": {
             "renameInComments": false,

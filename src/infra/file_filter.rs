@@ -11,19 +11,24 @@
 //!
 //! ## What counts as the policy
 //!
-//! Only the project's own, committed ignore sources, so an answer is reproducible
-//! across machines and CI:
+//! What git tracks is source, whatever its name and whatever an ignore file
+//! says, as it is to git. The rest is judged by what the project commits, so an
+//! answer is reproducible across machines and CI:
 //!
 //! - the per-directory `.gitignore` tree (root and nested), resolved with real
 //!   git precedence — a deeper file overrides a shallower one, `!` re-includes;
-//! - `.symora/ignore`, a root-anchored ignore for symora-only exclusions;
+//! - a hidden name, unless the search names a path, which brings in the hidden
+//!   ones within it;
 //! - a built-in default set ([`DEFAULT_IGNORE_PATTERNS`]: `node_modules`,
-//!   `target`, …) applied ONLY when the project ships no root `.gitignore` — a
-//!   project with one is trusted to declare its own ignores, so a tracked
-//!   `vendor/`/`build/` is still read;
-//! - hidden entries are excluded by default, independently of gitignore rules.
-//!   A search includes hidden paths within the paths it names;
-//!   `.git` and `.symora` metadata remain excluded in every scope.
+//!   `target`, …) applied ONLY when the project ships no root `.gitignore`, which
+//!   is trusted to declare its own ignores. Such a name is a guess, so one file
+//!   git tracks in a directory has the rest of it read too, where a hidden or an
+//!   ignored directory is read only as far as git tracks it.
+//!
+//! Left out even where git tracks it: what `.symora/ignore` names, for
+//! symora-only exclusions; a tool's own hidden directory, one of the default
+//! set (`.yarn` holds the bundled release a repository commits); and the
+//! `.git` and `.symora` metadata.
 //!
 //! Machine-local git state — the global `core.excludesFile` and
 //! `.git/info/exclude` — is deliberately NOT consulted: it would make an answer
@@ -31,10 +36,13 @@
 
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{Match, WalkBuilder, WalkState};
+
+use super::git::{self, Tracked, last_written};
 
 /// Whether `path`'s extension is one of `extensions`, read without case the
 /// way [`Language::from_extension`](crate::models::symbol::Language::from_extension)
@@ -77,7 +85,7 @@ pub struct Discovery {
 /// reads from disk is cached for the instance's life and never re-checked: at
 /// construction ([`FileFilter::new`]) it captures `.symora/ignore` and whether a
 /// root `.gitignore` exists; every `.gitignore`'s *contents* — root and nested
-/// alike — are read on first access and then cached. This
+/// alike — and what git tracks are read on first access and then cached. This
 /// is correct for the way it is used — built per operation (a discovery, a
 /// refresh batch, an exclude projection) and dropped — and mirrors how ripgrep
 /// resolves its ignore state once per run. Adding or editing an ignore-source
@@ -90,23 +98,38 @@ pub struct FileFilter {
     inner: Arc<Policy>,
 }
 
+/// The files a [`FileFilter`] was read from, each with when it was last written:
+/// `None` for one that is not there, or was written while the policy was read.
+pub struct PolicySources(Vec<(PathBuf, Option<SystemTime>)>);
+
+impl PolicySources {
+    /// Whether the policy may be another one now. A nested `.gitignore` that
+    /// was not there is not noticed: short of a negation, it leaves out more.
+    pub fn have_changed(&self) -> bool {
+        (self.0.iter()).any(|(path, written)| last_written(path) != *written)
+    }
+}
+
 /// The matchers and per-directory cache backing [`FileFilter`]. Shared by every
 /// clone so the `.gitignore` of a directory is parsed at most once per process,
 /// whether the query came from the walk or a single-path check.
 struct Policy {
     root: PathBuf,
+    created: SystemTime,
     explicit_paths: Option<Vec<PathBuf>>,
     /// `.symora/ignore`, rooted at the project root (a root-anchored source).
     symora_ignore: Option<Gitignore>,
     /// Whether the built-in [`DEFAULT_IGNORE_PATTERNS`] apply — true exactly when
     /// the project ships no root `.gitignore`.
     apply_defaults: bool,
+    /// Git is asked once a path is met that something else leaves out.
+    tracked: OnceLock<Arc<Tracked>>,
     /// `dir -> compiled .gitignore for that dir` (None = the dir has none),
     /// populated lazily so each directory's file is parsed at most once. The
     /// root `.gitignore` is just another entry, keyed by the root path.
     gitignore_cache: Mutex<HashMap<PathBuf, Option<Arc<Gitignore>>>>,
-    /// `directory -> is it ignored by its ancestors' rules` (see
-    /// [`Policy::element_ignored`]). The top-down walk re-derives every ancestor
+    /// `directory -> what its name and its ancestors' rules say of it` (see
+    /// [`Policy::verdict`]). The top-down walk re-derives every ancestor
     /// directory of every file, so memoizing them collapses discovery from
     /// O(depth²) to ~O(depth) per entry on deep trees — a directory's verdict is
     /// computed once and reused by all its descendants. Only directories are
@@ -116,7 +139,19 @@ struct Policy {
     /// only directories), so a file query never reads a same-named directory's
     /// answer. Keyed by path alone, which allows borrow-based, allocation-free
     /// lookups.
-    verdict_cache: Mutex<HashMap<PathBuf, bool>>,
+    verdict_cache: Mutex<HashMap<PathBuf, Verdict>>,
+}
+
+/// What the name of a path element and the ignore files say of it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Read,
+    LeftOut,
+    /// Left out, but for what git tracks.
+    UnlessTracked,
+    /// Left out by a default name, which is wrong of a directory git tracks
+    /// anything in.
+    ByDefaultName,
 }
 
 impl FileFilter {
@@ -132,19 +167,64 @@ impl FileFilter {
     }
 
     fn scoped(root: &Path, explicit_paths: Option<Vec<PathBuf>>) -> Self {
+        let created = SystemTime::now();
         let root = root.to_path_buf();
         let symora_ignore = load_symora_ignore(&root);
         let apply_defaults = !root.join(".gitignore").is_file();
         Self {
             inner: Arc::new(Policy {
                 root,
+                created,
                 explicit_paths,
                 symora_ignore,
                 apply_defaults,
+                tracked: OnceLock::new(),
                 gitignore_cache: Mutex::new(HashMap::new()),
                 verdict_cache: Mutex::new(HashMap::new()),
             }),
         }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.inner.root
+    }
+
+    /// What the answers so far were read from.
+    pub fn sources(&self) -> PolicySources {
+        let policy = &self.inner;
+        let mut files = vec![
+            policy.root.join(".gitignore"),
+            policy.root.join(".symora").join("ignore"),
+        ];
+        files.extend(git::index_of(&policy.root));
+        let nested = policy.gitignore_cache.lock().unwrap();
+        files.extend(
+            (nested.iter())
+                .filter(|(dir, rules)| rules.is_some() && **dir != policy.root)
+                .map(|(dir, _)| dir.join(".gitignore")),
+        );
+        let written = |file: &PathBuf| last_written(file).filter(|at| *at < policy.created);
+        PolicySources(
+            (files.into_iter())
+                .map(|file| (file.clone(), written(&file)))
+                .collect(),
+        )
+    }
+
+    /// The files with one of `extensions` that are read for being tracked, under
+    /// a hidden name.
+    pub fn tracked_hidden_files(&self, extensions: &[&str]) -> Vec<PathBuf> {
+        let policy = &self.inner;
+        let tracked = policy.tracked.get_or_init(|| Tracked::under(&policy.root));
+        let is_hidden = |file: &Path| {
+            (file.strip_prefix(&policy.root))
+                .is_ok_and(|rel| rel.components().any(is_hidden_component))
+        };
+        (tracked.files.iter())
+            .filter(|file| has_extension(file, extensions) && is_hidden(file))
+            .filter(|file| !policy.is_ignored(file, false))
+            .cloned()
+            .collect()
     }
 
     /// Whether `path` is excluded by the policy. Stats the path to learn whether
@@ -235,15 +315,15 @@ impl FileFilter {
     /// Whether the built-in defaults are suppressed because the project declares
     /// its own ignores — i.e. a root `.gitignore` is present. The LSP-exclude
     /// projection gates its default-directory tier on this exactly as
-    /// [`Self::is_ignored`] does, so the server and the walk agree on whether a
-    /// tracked `vendor/`/`build/` is walked.
+    /// [`Self::is_ignored`] does.
     pub(crate) fn has_gitignore(&self) -> bool {
         !self.inner.apply_defaults
     }
 
     /// Whether a directory of this NAME is ignored wherever it sits — by a
     /// tree-wide rule (an unanchored `build/` in the root `.gitignore` /
-    /// `.symora/ignore`, or a built-in default) — as opposed to only at a
+    /// `.symora/ignore`, or a built-in default), from which a negation or what
+    /// git tracks may still keep one — as opposed to only at a
     /// specific path (an anchored `/build/`, or a rule in a *nested* `.gitignore`
     /// that binds only its own subtree).
     ///
@@ -268,17 +348,15 @@ impl Policy {
             return false; // the root itself
         }
 
-        // Explicit scopes can include hidden source, but never project metadata.
         if rel
             .components()
             .any(|component| matches!(component.as_os_str().to_str(), Some(".git" | ".symora")))
-            || (self.explicit_paths.is_none() && rel.components().any(is_hidden_component))
         {
             return true;
         }
 
         // Walk the path's elements from the shallowest down to the leaf. The
-        // first ignored element wins, so an ignored ANCESTOR directory excludes
+        // first one left out decides, so an ignored ANCESTOR directory excludes
         // the whole path — and a `.gitignore` *inside* that ignored directory is
         // never consulted. This is git's rule that a parent's exclusion cannot be
         // undone by a negation deeper in the tree, and it is what keeps this
@@ -287,20 +365,28 @@ impl Policy {
         let components: Vec<Component<'_>> = rel.components().collect();
         let last = components.len().saturating_sub(1);
         let mut element = self.root.clone();
+        let mut only_tracked = false;
         for (depth, component) in components.iter().enumerate() {
             element.push(component);
-            let element_is_dir = depth < last || is_dir;
-            if self.element_ignored(&element, element_is_dir) {
-                return true;
+            match self.verdict(&element, depth < last || is_dir) {
+                Verdict::LeftOut => return true,
+                Verdict::Read if !only_tracked => {}
+                _ if !self.is_tracked(&element) => return true,
+                Verdict::UnlessTracked => only_tracked = true,
+                Verdict::Read | Verdict::ByDefaultName => {}
             }
         }
         false
     }
 
-    /// [`Self::compute_element_ignored`], with directory verdicts memoized so a
-    /// directory's answer is reused by every descendant the top-down walk later
-    /// visits.
-    fn element_ignored(&self, element: &Path, is_dir: bool) -> bool {
+    fn is_tracked(&self, element: &Path) -> bool {
+        let tracked = self.tracked.get_or_init(|| Tracked::under(&self.root));
+        tracked.holds(element)
+    }
+
+    /// [`Self::verdict_of`], with directory verdicts memoized so a directory's
+    /// answer is reused by every descendant the top-down walk later visits.
+    fn verdict(&self, element: &Path, is_dir: bool) -> Verdict {
         // Files bypass the cache. They are leaves — never re-queried as an
         // ancestor — so caching them buys nothing, and skipping them keeps every
         // stored verdict an `is_dir == true` answer. That is what makes the
@@ -308,12 +394,12 @@ impl Policy {
         // same-named directory's verdict, and the two genuinely differ for a
         // directory-only rule like `build/`.
         if !is_dir {
-            return self.compute_element_ignored(element, false);
+            return self.verdict_of(element, false);
         }
         if let Some(&cached) = self.verdict_cache.lock().unwrap().get(element) {
             return cached;
         }
-        let verdict = self.compute_element_ignored(element, true);
+        let verdict = self.verdict_of(element, true);
         self.verdict_cache
             .lock()
             .unwrap()
@@ -321,35 +407,47 @@ impl Policy {
         verdict
     }
 
-    /// Whether a single path element is excluded by the `.gitignore` files of its
-    /// ancestor directories (deepest first — a deeper file overrides a shallower
-    /// one and a `!` re-includes), then `.symora/ignore`, then the built-in
-    /// defaults. Parent directories are handled by the caller's top-down walk, so
-    /// each source is matched against this element exactly, never its parents. A
-    /// whitelist or no match means "not excluded here" — the caller keeps
-    /// descending.
-    fn compute_element_ignored(&self, element: &Path, is_dir: bool) -> bool {
+    /// What is said of a single path element: by `.symora/ignore`, its being
+    /// hidden, the `.gitignore` files of its ancestor directories (deepest first
+    /// — a deeper file overrides a shallower one and a `!` re-includes), then the
+    /// built-in defaults. Parent directories are handled by the caller's top-down
+    /// walk, so each source is matched against this element exactly, never its
+    /// parents.
+    fn verdict_of(&self, element: &Path, is_dir: bool) -> Verdict {
+        let has_default_name = (element.file_name())
+            .and_then(|name| name.to_str())
+            .is_some_and(matches_default_pattern);
+        let symora = match &self.symora_ignore {
+            Some(rules) => rules.matched(element, is_dir),
+            None => Match::None,
+        };
+        if symora.is_ignore() {
+            return Verdict::LeftOut;
+        }
+        if self.explicit_paths.is_none()
+            && element
+                .components()
+                .next_back()
+                .is_some_and(is_hidden_component)
+        {
+            return match has_default_name {
+                true => Verdict::LeftOut,
+                false => Verdict::UnlessTracked,
+            };
+        }
         for dir in self.ancestor_dirs(element) {
             if let Some(gitignore) = self.dir_gitignore(dir) {
                 match gitignore.matched(element, is_dir) {
-                    Match::Ignore(_) => return true,
-                    Match::Whitelist(_) => return false,
+                    Match::Ignore(_) => return Verdict::UnlessTracked,
+                    Match::Whitelist(_) => return Verdict::Read,
                     Match::None => {}
                 }
             }
         }
-        if let Some(gitignore) = &self.symora_ignore {
-            match gitignore.matched(element, is_dir) {
-                Match::Ignore(_) => return true,
-                Match::Whitelist(_) => return false,
-                Match::None => {}
-            }
+        match self.apply_defaults && has_default_name && !symora.is_whitelist() {
+            true => Verdict::ByDefaultName,
+            false => Verdict::Read,
         }
-        self.apply_defaults
-            && element
-                .file_name()
-                .and_then(|name| name.to_str())
-                .is_some_and(matches_default_pattern)
     }
 
     fn dir_name_ignored_anywhere(&self, name: &str) -> bool {
@@ -462,6 +560,8 @@ pub(crate) const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     "env",
     "__pycache__",
     ".pnp",
+    ".pnp.cjs",
+    ".pnp.loader.mjs",
     ".yarn",
     // Build outputs
     "target",
@@ -530,6 +630,15 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, contents).unwrap();
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let status = std::process::Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?}");
     }
 
     #[test]
@@ -669,34 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn hidden_is_a_hard_exclusion_gitignore_cannot_reinclude() {
-        // Intentional, ripgrep/fd-style: hidden entries are filtered ahead of the
-        // ignore rules, so a `!`-negation cannot pull a dotted path back in. This
-        // is what keeps `.git`/`.symora` out unconditionally; documented so the
-        // behavior is a contract, not an accident.
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::write(root.join(".gitignore"), "!.github/\n!.keep.rs\n").unwrap();
-        touch(&root.join(".github/workflows/ci.rs"));
-        touch(&root.join(".keep.rs"));
-        touch(&root.join("visible.rs"));
-
-        let filter = FileFilter::new(root);
-        assert!(filter.is_ignored(&root.join(".github/workflows/ci.rs")));
-        assert!(filter.is_ignored(&root.join(".keep.rs")));
-        assert!(!filter.is_ignored(&root.join("visible.rs")));
-
-        let discovered = filter.discover_files(&["rs"]).files;
-        assert!(discovered.iter().any(|p| p.ends_with("visible.rs")));
-        assert!(
-            !discovered
-                .iter()
-                .any(|p| p.ends_with("ci.rs") || p.ends_with(".keep.rs")),
-            "hidden paths must never reach discovery"
-        );
-    }
-
-    #[test]
     fn symora_ignore_is_honored() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
@@ -731,8 +812,53 @@ mod tests {
         assert!(filter.has_gitignore());
     }
 
+    /// What is read of the code in `files` under a root git holds, whose own
+    /// repository lies above it. Those before `|` are tracked.
+    fn read_of(files: &str) -> Vec<String> {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path().join("service");
+        let (tracked, others) = files.split_once('|').unwrap();
+        let write_all = |files: &str| {
+            for file in files.split_whitespace() {
+                let (name, text) = file.split_once('=').unwrap_or((file, ""));
+                write(&root.join(name), &text.replace(',', "\n"));
+            }
+        };
+        write_all(tracked);
+        git(temp.path(), &["init", "-q"]);
+        git(temp.path(), &["add", "-Af"]);
+        write_all(others);
+        let read = FileFilter::new(&root).discover_files(&["py"]).files;
+        (read.iter())
+            .map(|file| file.strip_prefix(&root).unwrap().display().to_string())
+            .collect()
+    }
+
     #[test]
-    fn hidden_entries_are_always_excluded() {
+    fn what_git_tracks_is_read_under_any_name() {
+        // A default name is a guess, and one tracked file shows it wrong.
+        assert_eq!(
+            read_of("src/build/a.py | src/build/b.py src/build/tmp/c.py build/d.py"),
+            ["src/build/a.py", "src/build/b.py"]
+        );
+        // An ignore file is no guess, nor is it one that a hidden directory can
+        // hold an environment or another work tree.
+        assert_eq!(
+            read_of(".gitignore=lib/,!.venv/ web/lib/a.py | web/lib/b.py lib/c.py"),
+            ["web/lib/a.py"]
+        );
+        assert_eq!(
+            read_of(".gitignore= .ci/x/a.py | .ci/x/b.py .ci/trees/c/d.py .venv/e.py .f.py"),
+            [".ci/x/a.py"]
+        );
+        assert_eq!(
+            read_of(".gitignore= .yarn/a.py b.py .ci/c.py .symora/ignore=b.py,.ci/ d.py |"),
+            ["d.py"]
+        );
+    }
+
+    #[test]
+    fn hidden_entries_are_left_out_without_a_repository() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
         touch(&root.join(".git/config"));

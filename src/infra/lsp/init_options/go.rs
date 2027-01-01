@@ -1,10 +1,9 @@
-use std::path::Path;
-
 use serde_json::{Value, json};
 
 use super::exclude::lsp_exclude_go_directory_filters;
+use crate::infra::file_filter::FileFilter;
 
-pub(super) fn go_init_options(root: &Path) -> Value {
+pub(super) fn go_init_options(filter: &FileFilter) -> Value {
     json!({
         "usePlaceholders": true,
         "completionDocumentation": true,
@@ -16,7 +15,7 @@ pub(super) fn go_init_options(root: &Path) -> Value {
         // Derived from the project's ignore policy so gopls and symora's walk
         // agree on which files exist (see init_options/exclude.rs). gopls skips
         // dotted dirs and testdata itself, so the policy need not name them.
-        "directoryFilters": lsp_exclude_go_directory_filters(root),
+        "directoryFilters": lsp_exclude_go_directory_filters(filter),
         "analyses": {
             "unusedparams": true,
             "shadow": true,

@@ -265,7 +265,9 @@ This installs the Claude Code skill, as the install script already does. The ski
 
 ## What a search reads
 
-`search symbols` follows `.gitignore`, and `.symora/ignore` leaves out more. Hidden files are skipped unless you name the path, as in `search symbols render --path .storybook`. References and calls in the files `.gitignore` and `.symora/ignore` leave out are not counted. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too.
+Symora reads the files git tracks. One git does not track is skipped where `.gitignore` matches it or it is hidden and, where the directory you run it in has no `.gitignore`, in a directory with a name that seldom holds source, such as `node_modules`, `build` or `tmp`. An untracked hidden file is read when you name its path, as in `search symbols render --path .storybook`. To leave out a tracked file, list it in `.symora/ignore`.
+
+References and calls in a skipped file are not counted; those in a hidden directory are counted in Python, TypeScript and JavaScript alone. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too.
 
 A language with a built-in grammar is read by it. In any other language, the language server lists the files that spell the name, and if it is not installed, `coverage_gaps` says so.
 

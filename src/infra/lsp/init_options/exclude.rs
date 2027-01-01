@@ -18,11 +18,13 @@
 //! file the walk skips, never a whole tree) and is the conservative trade.
 //!
 //! The projection mirrors the three tiers `FileFilter::is_ignored` applies — the
-//! hidden-directory class, the built-in default directories (only when the
-//! project ships no `.gitignore`, exactly as the walk gates them), and the
-//! project's own `.gitignore` / `.symora/ignore` directories, found by walking
-//! the tree with that same predicate (so a directory ignored only
-//! by a nested `.gitignore` is excluded too).
+//! hidden-directory class, the project's own `.gitignore` / `.symora/ignore`
+//! directories, found by walking the tree with that same predicate (so a
+//! directory ignored only by a nested `.gitignore` is excluded too), and the
+//! built-in default directories (only when the project ships no `.gitignore`).
+//! A directory that holds a file git tracks is read under any name, so it is not
+//! excluded, save a hidden one: most servers cannot be told of one without being
+//! told of them all ([`tracked_hidden_globs`] is for one that can).
 //!
 //! A name-only rule (`build/`) — or a built-in default — projects to `**/build`
 //! so a copy at any depth (or one created later) is excluded, matching the
@@ -44,34 +46,16 @@ use crate::infra::file_filter::{DEFAULT_IGNORE_PATTERNS, FileFilter};
 /// rule becomes the directory's exact root-relative path, so the server never
 /// over-excludes a directory that is still walked. Returned sorted for a stable
 /// `initializationOptions` payload.
-pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
-    let filter = FileFilter::new(root);
+pub(super) fn lsp_exclude_globs(filter: &FileFilter) -> Vec<String> {
+    let root = filter.root();
     let mut globs: BTreeSet<String> = BTreeSet::new();
 
     // Tier 1 — every hidden directory, in one glob. Keeps a server out of
     // `.git`, `.venv`, and any `.<tool>/…` working tree (the dotted dir a host
-    // project parks git worktrees under). Unconditional, mirroring the walk's
-    // always-on exclusion of hidden entries.
+    // project parks git worktrees under).
     globs.insert("**/.*".to_string());
 
-    // Tier 2 — the built-in default directories, applied ONLY when the project
-    // ships no root `.gitignore` (`FileFilter::has_gitignore()` is false), exactly
-    // as `FileFilter::is_ignored` gates them: a project with a root `.gitignore`
-    // is trusted to declare its own ignores, so a search reads a tracked
-    // `vendor/`/`build/` and the server must not exclude it. Emitted statically
-    // so a default dir not yet
-    // on disk (a `node_modules` created after init) is still excluded. Names
-    // only — file/glob entries (`*.log`, `gradle-wrapper.jar`) carry no source,
-    // and hidden names are already covered by Tier 1.
-    if !filter.has_gitignore() {
-        for &pattern in DEFAULT_IGNORE_PATTERNS {
-            if !pattern.contains('.') && !pattern.contains('*') {
-                globs.insert(format!("**/{pattern}"));
-            }
-        }
-    }
-
-    // Tier 3 — the project's own ignores (`.gitignore` / `.symora/ignore`),
+    // Tier 2 — the directories on disk the policy leaves out, whichever rule does,
     // found by walking the tree with the SAME predicate a search walks with,
     // so the two exclude the identical set — including a directory ignored only
     // by a nested `.gitignore`, which a top-level scan would miss. A name-only
@@ -92,7 +76,7 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
     // strictly worse, less precise trade than this tree-driven decision.
     let mut ignored: Vec<(String, String)> = Vec::new();
     let mut unignored_names: BTreeSet<String> = BTreeSet::new();
-    collect_ignored_dirs(&filter, root, root, &mut ignored, &mut unignored_names);
+    collect_ignored_dirs(filter, root, root, &mut ignored, &mut unignored_names);
     for (name, relpath) in ignored {
         if filter.dir_name_ignored_anywhere(&name) && !unignored_names.contains(&name) {
             globs.insert(format!("**/{name}"));
@@ -101,7 +85,55 @@ pub(super) fn lsp_exclude_globs(root: &Path) -> Vec<String> {
         }
     }
 
+    // Tier 3 — the built-in default directories, applied ONLY when the project
+    // ships no root `.gitignore` (`FileFilter::has_gitignore()` is false), exactly
+    // as `FileFilter::is_ignored` gates them. Emitted by name, so one not yet on
+    // disk (a `node_modules` created after init) is still excluded, unless a
+    // directory of the name is read, as one git tracks is; the walk above has
+    // then given the paths of the others. Names only — file/glob entries
+    // (`*.log`, `gradle-wrapper.jar`) carry no source, and hidden names are
+    // already covered by Tier 1.
+    if !filter.has_gitignore() {
+        for &pattern in DEFAULT_IGNORE_PATTERNS {
+            if !pattern.contains('.')
+                && !pattern.contains('*')
+                && !unignored_names.contains(pattern)
+            {
+                globs.insert(format!("**/{pattern}"));
+            }
+        }
+    }
+
     globs.into_iter().collect()
+}
+
+/// What follows [`lsp_exclude_globs`] to have a server read the hidden files with
+/// one of `extensions` that git tracks, where a later glob wins and `!` takes an
+/// exclusion back. Each directory down to one is opened and the rest of it
+/// closed again, so that a work tree or an environment made there later stays
+/// out.
+pub(super) fn tracked_hidden_globs(filter: &FileFilter, extensions: &[&str]) -> Vec<String> {
+    let root = filter.root();
+    let files = filter.tracked_hidden_files(extensions);
+    let hidden = |path: &Path| {
+        (path.components()).any(|part| part.as_os_str().as_encoded_bytes().first() == Some(&b'.'))
+    };
+    let within = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    let mut directories = BTreeSet::new();
+    let mut globs = Vec::new();
+    for file in files.iter().filter_map(|file| file.strip_prefix(root).ok()) {
+        let above = file
+            .ancestors()
+            .skip(1)
+            .filter(|directory| hidden(directory));
+        directories.extend(above);
+        globs.push(format!("!{}", within(file)));
+    }
+    // A directory sorts before what it holds.
+    (directories.into_iter().map(within))
+        .flat_map(|directory| [format!("!{directory}"), format!("{directory}/*")])
+        .chain(globs)
+        .collect()
 }
 
 /// Descend through included directories, recording each ignored directory (its
@@ -171,8 +203,8 @@ fn collect_ignored_dirs(
 /// The path-glob form PHP (`files.exclude`), Ruby
 /// (`indexing.excludedPatterns`), and Java jdtls (`import.exclusions`,
 /// Ant-style) share.
-pub(super) fn lsp_exclude_subtree_globs(root: &Path) -> Vec<String> {
-    lsp_exclude_globs(root)
+pub(super) fn lsp_exclude_subtree_globs(filter: &FileFilter) -> Vec<String> {
+    lsp_exclude_globs(filter)
         .into_iter()
         .map(|glob| format!("{glob}/**"))
         .collect()
@@ -180,8 +212,8 @@ pub(super) fn lsp_exclude_subtree_globs(root: &Path) -> Vec<String> {
 
 /// `**/<name>` → `**/<name>/**/*`: OmniSharp's `excludeSearchPatterns` form
 /// (matching its sibling `systemExcludeSearchPatterns`).
-pub(super) fn lsp_exclude_search_patterns(root: &Path) -> Vec<String> {
-    lsp_exclude_globs(root)
+pub(super) fn lsp_exclude_search_patterns(filter: &FileFilter) -> Vec<String> {
+    lsp_exclude_globs(filter)
         .into_iter()
         .map(|glob| format!("{glob}/**/*"))
         .collect()
@@ -191,8 +223,8 @@ pub(super) fn lsp_exclude_search_patterns(root: &Path) -> Vec<String> {
 /// already skips dotted directories itself (go tooling ignores `.`/`_` dirs),
 /// so the `**/.*` hidden class is dropped — emitting it would lean on gopls
 /// honoring a `.`-segment glob, which its name-based filter does not promise.
-pub(super) fn lsp_exclude_go_directory_filters(root: &Path) -> Vec<String> {
-    lsp_exclude_globs(root)
+pub(super) fn lsp_exclude_go_directory_filters(filter: &FileFilter) -> Vec<String> {
+    lsp_exclude_globs(filter)
         .into_iter()
         .filter(|glob| glob != "**/.*")
         .map(|glob| format!("-{glob}"))
@@ -209,7 +241,7 @@ mod tests {
     fn includes_hidden_directory_class() {
         // The single glob that keeps a server out of every dotted working tree
         // (`.git`, `.venv`, the `.<tool>/worktrees/<slug>` a host parks specs in).
-        let globs = lsp_exclude_globs(TempDir::new().unwrap().path());
+        let globs = lsp_exclude_globs(&FileFilter::new(TempDir::new().unwrap().path()));
         assert!(globs.contains(&"**/.*".to_string()));
     }
 
@@ -217,16 +249,39 @@ mod tests {
     fn applies_default_directories_without_a_gitignore() {
         // No `.gitignore` → the walk's default-pattern fallback fires, so the
         // projection must too.
-        let globs = lsp_exclude_globs(TempDir::new().unwrap().path());
+        let globs = lsp_exclude_globs(&FileFilter::new(TempDir::new().unwrap().path()));
         assert!(globs.contains(&"**/node_modules".to_string()));
         assert!(globs.contains(&"**/target".to_string()));
         assert!(globs.contains(&"**/vendor".to_string()));
     }
 
+    /// The one git tracks is read, so its name cannot stand for the others.
+    #[test]
+    fn a_default_directory_git_tracks_is_not_excluded() {
+        let temp = TempDir::new().unwrap();
+        let root = temp.path();
+        for dir in ["src/build", "build"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            fs::write(root.join(dir).join("job.py"), "").unwrap();
+        }
+        for args in [["init", "-q"], ["add", "src"]] {
+            let git = std::process::Command::new("git")
+                .current_dir(root)
+                .args(args)
+                .status();
+            assert!(git.unwrap().success());
+        }
+
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
+        assert!(globs.contains(&"build".to_string()));
+        assert!(!globs.contains(&"**/build".to_string()), "{globs:?}");
+        assert!(globs.contains(&"**/dist".to_string()));
+    }
+
     #[test]
     fn omits_file_and_glob_default_patterns() {
         // `*.log` / `gradle-wrapper.jar` are not directories a server scans.
-        let globs = lsp_exclude_globs(TempDir::new().unwrap().path());
+        let globs = lsp_exclude_globs(&FileFilter::new(TempDir::new().unwrap().path()));
         assert!(!globs.iter().any(|g| g.contains("*.log")));
         assert!(!globs.iter().any(|g| g.contains("gradle-wrapper")));
         // Hidden defaults are folded into the hidden class, never named twice.
@@ -245,7 +300,7 @@ mod tests {
         fs::create_dir(root.join("vendor")).unwrap();
         fs::create_dir(root.join("secrets")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(
             !globs.contains(&"**/vendor".to_string()),
             "a .gitignore'd repo must not force-exclude a tracked default-named dir"
@@ -261,7 +316,7 @@ mod tests {
         fs::write(root.join(".gitignore"), "buildcache/\n").unwrap();
         fs::create_dir(root.join("buildcache")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(globs.contains(&"**/buildcache".to_string()));
     }
 
@@ -276,7 +331,7 @@ mod tests {
         fs::write(root.join(".gitignore"), "/deep/buried/\n").unwrap();
         fs::create_dir_all(root.join("deep").join("buried")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(globs.contains(&"deep/buried".to_string()));
         assert!(!globs.contains(&"**/buried".to_string()));
     }
@@ -293,7 +348,7 @@ mod tests {
         fs::create_dir(root.join("build")).unwrap();
         fs::create_dir_all(root.join("src").join("vendor").join("build")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(
             globs.contains(&"build".to_string()),
             "an anchored /build/ projects to its exact root-relative path"
@@ -316,7 +371,7 @@ mod tests {
         fs::write(root.join(".symora").join("ignore"), "generated/\n").unwrap();
         fs::create_dir(root.join("generated")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(globs.contains(&"**/generated".to_string()));
     }
 
@@ -333,7 +388,7 @@ mod tests {
         fs::create_dir(root.join("build")).unwrap();
         fs::create_dir_all(root.join("src").join("build")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(
             globs.contains(&"build".to_string()),
             "the ignored root build/ projects to its exact path"
@@ -353,7 +408,7 @@ mod tests {
         fs::write(root.join(".gitignore"), "build/\n").unwrap();
         fs::create_dir(root.join("build")).unwrap();
 
-        let globs = lsp_exclude_globs(root);
+        let globs = lsp_exclude_globs(&FileFilter::new(root));
         assert!(globs.contains(&"**/build".to_string()));
         assert!(!globs.contains(&"build".to_string()));
     }
@@ -363,21 +418,21 @@ mod tests {
         // `read_dir` failure (and absent `.gitignore`) degrades to the
         // code-owned defaults, never an empty exclude that would let a server
         // index a dependency tree.
-        let globs = lsp_exclude_globs(Path::new("/nonexistent/symora/root"));
+        let globs = lsp_exclude_globs(&FileFilter::new("/nonexistent/symora/root"));
         assert!(globs.contains(&"**/.*".to_string()));
         assert!(globs.contains(&"**/node_modules".to_string()));
     }
 
     #[test]
     fn subtree_adapter_appends_recursive_suffix() {
-        let globs = lsp_exclude_subtree_globs(Path::new("/nonexistent/symora/root"));
+        let globs = lsp_exclude_subtree_globs(&FileFilter::new("/nonexistent/symora/root"));
         assert!(globs.contains(&"**/.*/**".to_string()));
         assert!(globs.contains(&"**/node_modules/**".to_string()));
     }
 
     #[test]
     fn search_pattern_adapter_matches_omnisharp_form() {
-        let globs = lsp_exclude_search_patterns(Path::new("/nonexistent/symora/root"));
+        let globs = lsp_exclude_search_patterns(&FileFilter::new("/nonexistent/symora/root"));
         assert!(globs.contains(&"**/.*/**/*".to_string()));
         assert!(globs.contains(&"**/node_modules/**/*".to_string()));
     }
@@ -387,7 +442,7 @@ mod tests {
         // gopls skips dotted dirs itself, so the hidden class is dropped; every
         // remaining entry is negated. A stray un-negated entry would flip gopls
         // to *include* a dependency tree — the bug this exists to prevent.
-        let globs = lsp_exclude_go_directory_filters(Path::new("/nonexistent/symora/root"));
+        let globs = lsp_exclude_go_directory_filters(&FileFilter::new("/nonexistent/symora/root"));
         assert!(!globs.iter().any(|g| g.contains("**/.*")));
         assert!(globs.contains(&"-**/node_modules".to_string()));
         assert!(globs.iter().all(|g| g.starts_with('-')));
