@@ -173,7 +173,7 @@ flowchart LR
 | tree-sitter | `search symbols` `symbols` `edit` | 없어도 됨 |
 
 - **만들어 둘 인덱스가 없습니다.** 이름 검색은 지금의 파일을 읽으므로 방금 쓴 선언도 찾습니다.
-- **daemon은 자동으로 뜹니다.** language server를 계속 띄워 두므로 두 번째 호출부터 빠릅니다. daemon을 띄울 수 없는 환경에서는 명령이 직접 실행합니다.
+- **daemon은 자동으로 뜹니다.** language server를 계속 띄워 두므로 두 번째 호출부터 빠릅니다. 띄워 두는 서버는 모든 프로젝트를 합쳐 `daemon.max_servers`개까지입니다. daemon을 띄울 수 없는 환경에서는 명령이 직접 실행합니다.
 - **여러 프로젝트로 나뉜 저장소도 함께 봅니다.** 언어 서버는 대개 연 파일이 속한 프로젝트만 읽습니다. Symora는 질문과 관련된 다른 프로젝트까지 서버에 읽힙니다. `tsconfig.json`이 따로 있는 TypeScript 패키지, 루트 workspace 밖의 Rust crate, `replace`로 이어진 Go 모듈, `compile_commands.json`이 따로 있는 C/C++ 빌드가 그 대상입니다. 그래서 그 안의 참조도 찾고 이름도 함께 바꿉니다. 읽은 프로젝트만큼 서버의 메모리가 늘어나고, clangd는 빌드마다 소스 폴더에 `.cache/clangd` 색인을 남깁니다.
 - **서버가 없어도 선언은 읽습니다.** `symbols`는 서버가 답하지 않으면 내장 문법으로 읽고, 어느 쪽인지 `backend`에 적습니다(`document` 또는 `ast`). 선언 하나의 소스를 읽거나 바꿀 때는 처음부터 내장 문법으로 읽으므로 서버를 기다리지 않습니다.
 - **모르는 것을 지어내지 않습니다.** 서버에 없는 기능은 `unsupported`로 알리고, 다른 근거로 만든 결과에는 표지를 붙입니다.
@@ -198,7 +198,7 @@ flowchart LR
 | `truncated` | 일부만 출력했습니다. `count`는 정확합니다 | `hints`가 알려 주는 옵션으로 나머지를 봅니다 |
 | `incomplete` · `coverage_gaps` | 읽지 못한 곳이 있어 `count`는 하한입니다 | `hints`의 원인을 먼저 해결합니다 |
 | `indexing: "unconfirmed"` | 서버가 프로젝트를 다 읽었는지 알 수 없어 `count`는 하한입니다. rust-analyzer와 ty가 아닌 서버에는 늘 붙습니다 | 다시 실행해도 사라지지 않습니다. 0건을 "없음"으로 읽지 않습니다 |
-| `indexing: "partial"` | 이름을 쓰는 파일 가운데 세지 못한 것이 있습니다. 서버가 읽지 못했거나, 가져온 패키지가 설치되지 않았거나 빌드된 선언으로 이어져 원본에 닿지 않는 파일입니다. `count`는 하한입니다 | `hints`가 알려 주는 파일과 해결 방법을 따릅니다. 힌트가 없으면 `rg`로 이름을 마저 찾습니다 |
+| `indexing: "partial"` | 이름을 쓰는 파일 가운데 세지 못한 것이 있습니다. 서버가 읽지 못했거나, 가져온 패키지가 설치되지 않았거나, 빌드된 선언 또는 다른 checkout의 사본으로 이어져 원본에 닿지 않는 파일입니다. `count`는 하한입니다 | `hints`가 알려 주는 파일과 해결 방법을 따릅니다. 힌트가 없으면 `rg`로 이름을 마저 찾습니다 |
 | `indexing: "timed_out"` | 서버가 준비되기 전에 기다리는 시간이 끝났습니다 | 잠시 뒤 다시 실행합니다 |
 | `callers_status: "references_derived"` | 호출자를 참조에서 읽었습니다 | 함수를 값으로 쓴 곳도 호출로 셉니다 |
 
@@ -245,6 +245,7 @@ flowchart LR
 | 검토한 변경만 적용할 때 | `--expect-preview <preview_id>`를 주면, 변경 내용이 미리보기와 다를 때 `conflict`로 거부합니다 |
 | 그사이 파일이 바뀌었을 때 | 쓰지 않고 `conflict`로 거부합니다 |
 | 선언을 지울 때 | `edit delete --expect-no-references`는 참조가 없다고 확인될 때만 지웁니다 |
+| 하위 클래스가 재정의한 메서드의 이름을 바꿀 때 | Python, TypeScript, Rust, C++에서는 `rename`이 재정의 관계에 있는 선언을 함께 바꿉니다. Python에서 옛 이름이 남는 자리는 `hints`에 적습니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`일 때만 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용할 수 있습니다. `timed_out`이면 다시 실행하고, `partial`이면 `hint`대로 빠진 파일을 해결합니다 |
 | 고친 뒤 확인할 때 | `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
 
@@ -274,7 +275,7 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 
 ## 설정
 
-프로젝트의 `.symora/config.toml`, 사용자의 `~/.config/symora/config.toml`, 기본값 순으로 적용됩니다. `symora config init`(사용자 설정은 `--global`)이 모든 키와 기본값을 담은 파일을 만듭니다.
+프로젝트의 `.symora/config.toml`, 사용자의 `~/.config/symora/config.toml`, 기본값 순으로 적용됩니다. `symora config init`(사용자 설정은 `--global`)이 모든 키와 기본값을 담은 파일을 만듭니다. `daemon`의 값은 `symora daemon restart`를 실행해야 적용됩니다.
 
 | 키 | 기본값 | 뜻 |
 | --- | --- | --- |
@@ -283,7 +284,7 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 | `output.max_response_chars` | 20000 | 응답 크기 목표. 0이면 제한하지 않음 |
 | `test.file_patterns` · `test.dir_patterns` | 없음 | 기본 규칙에 더해 테스트 코드로 볼 파일 · 디렉터리 |
 | `daemon.idle_timeout_mins` | 30 | 쓰지 않는 프로젝트와 서버를 내리기까지의 시간(분). 사용자 설정에서만 읽음 |
-| `daemon.max_servers` | 4 | 모든 프로젝트를 합쳐 띄워 둘 language server 수. 넘으면 실행 중인 명령이 쓰지 않는 서버를 오래된 것부터 내림. 한 프로젝트에서 쓰는 언어가 이보다 많으면 올리는 편이 빠름. 사용자 설정에서만 읽음 |
+| `daemon.max_servers` | 4 | 모든 프로젝트를 합쳐 띄워 둘 language server 수. 넘으면 실행 중인 명령이 쓰지 않는 서버를 오래된 것부터 내림. 사용자 설정에서만 읽음 |
 
 <details>
 <summary><b>language server 바꾸기</b></summary>
@@ -358,6 +359,7 @@ curl -fsSL https://raw.githubusercontent.com/junyeong-ai/symora/main/scripts/ins
 | `precondition_failed` | 요청한 조건이 맞지 않습니다. `hint`를 따릅니다. 재시도만으로는 풀리지 않습니다 |
 | `unsupported` | 서버에 없는 기능입니다. `search symbols`나 `rg`로 대신합니다 |
 | `timeout` | 범위를 좁히거나 `lsp.timeout_secs`를 늘립니다 |
+| 두 번째 호출도 느림 | 오가는 프로젝트나 한 프로젝트의 언어가 `daemon.max_servers`보다 많으면 서버가 내려갔다가 다시 뜹니다. 사용자 설정에서 값을 올리고 `symora daemon restart`를 실행합니다 |
 | daemon이 뜨지 않음 | `symora daemon status`가 이유를 알려 줍니다. 명령은 daemon 없이도 동작합니다 |
 | 그 밖의 문제 | `symora -v <명령>`으로 로그를 봅니다 |
 

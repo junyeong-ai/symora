@@ -45,13 +45,13 @@ An absent marker is false.
 | `truncated` | Fewer shown than counted; the count is exact. |
 | `incomplete`, `coverage_gaps`, `refs_status: indexing_degraded` | The count is a lower bound. |
 | `indexing: unconfirmed` | The server cannot say whether it read the whole workspace, so a zero is not "none". Only rust-analyzer and ty can, so retrying does not clear it elsewhere. |
-| `indexing: partial` | Files that may hold a use are not counted, so the count is a lower bound and a rename is refused. Do what the hint that names them says; without one, search the name with `rg`. |
+| `indexing: partial` | Files that may hold a use are not counted, so the count is a lower bound and a rename is refused. Do what the hint that names them says; without one, search the name as below. |
 | `indexing: timed_out` | Retry once the server is warm. |
 | `callers_status: references_derived` | Read off references, so a use as a value counts as a call. |
 | `degraded_column` | Check the position in the source before editing there. |
 | `member_shadowed`, `member_unresolved` | The Python environment does not resolve this package to this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
 
-A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg --hidden --glob '!.git'` for registration, reflection, serialization, attributes of a mock, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
+A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg -nwF --hidden --glob '!.git' -- <name> .` for registration, reflection, serialization, attributes of a mock, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
 
 ## Environment
 
