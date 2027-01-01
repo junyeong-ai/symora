@@ -20,9 +20,9 @@ use crate::models::symbol::Language;
 
 /// The 1-indexed line and Unicode-scalar column of every name `content`
 /// calls: `f` in `f(x)`, `Circle` in `shapes.Circle(2.0)`, in `Box[int](x)`, in
-/// `new shapes.Circle()`, in `<shapes.Circle />` and among the arguments of a Rust
-/// macro. `None` where no rule for `language` is written, or the file does not
-/// parse.
+/// `new shapes.Circle()`, in `<shapes.Circle />` and, of a Rust macro, both its own
+/// and those among its arguments. `None` where no rule for `language` is written, or
+/// the file does not parse.
 pub fn called_names(content: &str, language: Language) -> Option<HashSet<(u32, u32)>> {
     let is_read = matches!(
         language,
@@ -65,12 +65,16 @@ fn is_markup(content: &str, name: Node) -> bool {
         && content[name.byte_range()].starts_with(|first: char| first.is_ascii_lowercase())
 }
 
-/// The name right before `arguments` in parentheses, which a macro is given as no
-/// more than its tokens: `f` in `assert!(f(1))`, and neither `vec` in `vec!(1)` nor
-/// `f` in `fn f()`.
+/// The name right before `arguments` of a macro, or in parentheses, among the tokens
+/// that are all a macro is given: `assert` and `f` in `assert!(f(1))`, and not `f` in
+/// `fn f()`.
 fn before_arguments<'a>(content: &str, arguments: Node<'a>) -> Option<Node<'a>> {
     let name = arguments.prev_sibling()?;
-    let declares = name.prev_sibling().is_some_and(|word| word.kind() == "fn");
+    let before = name.prev_sibling();
+    if name.kind() == "!" {
+        return before.and_then(last_callee);
+    }
+    let declares = before.is_some_and(|word| word.kind() == "fn");
     let is_call = content[arguments.byte_range()].starts_with('(') && name.kind() == "identifier";
     (is_call && !declares).then_some(name)
 }
@@ -189,11 +193,20 @@ mod tests {
     #[test]
     fn a_rust_name_is_called_among_a_macro_s_arguments_too() {
         let content = "fn f() { run(1); a::run::<u8>(2); s.go(3); }\n\
-                       fn g() { assert!(s.ok(run(4)), \"run(5)\"); vec!(1); m! { fn run() {} } }\n";
+                       fn g() { a::m!(s.ok(run(4)), \"run(5)\"); m! { fn run() {} n![!(x)] } }\n";
         assert_eq!(
             called_in(content, Language::Rust),
-            [(1, 10), (1, 21), (1, 37), (2, 20), (2, 23)],
-            "run, a::run, s.go, s.ok and run"
+            [
+                (1, 10),
+                (1, 21),
+                (1, 37),
+                (2, 13),
+                (2, 18),
+                (2, 21),
+                (2, 41),
+                (2, 58),
+            ],
+            "run, a::run, s.go, a::m, s.ok, run, m and n"
         );
     }
 

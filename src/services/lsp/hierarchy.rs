@@ -120,6 +120,9 @@ async fn call_hierarchy(
                     .with_content(&file, &content);
 
                 if incoming {
+                    // Of no function there are calls alone: a tuple struct or a macro has
+                    // them, and a type named in a signature does not.
+                    let calls_alone = items.is_empty() || counts_calls_alone(language);
                     let calls: Option<Vec<CallHierarchyIncomingCall>> = match items.first() {
                         Some(item) => client
                             .request(
@@ -168,9 +171,8 @@ async fn call_hierarchy(
                         // rust-analyzer's references count the functions a
                         // `#[cfg]` keeps out of its build, and its hierarchy none.
                         if language == Language::Rust {
-                            add_callers(&mut callers, &answered, false, &mut conv);
+                            add_callers(&mut callers, &answered, calls_alone, &mut conv);
                         }
-                        let calls_alone = refused || counts_calls_alone(language);
                         add_callers(&mut callers, &more.uses, calls_alone, &mut conv);
                         given.left_out.extend(more.left_out);
                     }

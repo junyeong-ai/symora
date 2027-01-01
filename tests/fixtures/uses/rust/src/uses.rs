@@ -3,7 +3,7 @@ use crate::core::{self as engine, total as spread, Item, Kinded, Saver, LIMIT as
 use crate::core::Money; // =Money
 use crate::{grand_total, Thing}; // @total @Item
 
-pub fn all(s: &dyn Saver, g: &impl Saver) -> i32 { // =Saver >total
+pub fn all(s: &dyn Saver, g: &impl Saver) -> i32 { // =Saver >total >sum
     let it = Item::new(1); // =Item =new
     let th = Thing { price: 2, tag: 0 }; // @Item =price
     let Item { price, .. } = it.clone(); // =Item =price
@@ -44,6 +44,10 @@ pub fn closures() -> i32 { // >total
 
 fn total_of(x: i32) -> i32 { // !total_of
     x
+}
+
+fn gray() -> Color { // =Color >Gray
+    Color::Gray(total_of(1)) // =Color =Gray =total_of
 }
 
 #[cfg(feature = "extra")]
