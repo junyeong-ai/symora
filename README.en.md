@@ -50,7 +50,7 @@ symora search symbols AuthService
 | How do I replace one declaration? | `symora edit replace-body <file> --symbol <path>` |
 | How do I rename it everywhere? | `symora rename <loc> <new-name>` |
 
-`<loc>` is `file:line[:column]`, with lines and columns counted from 1.
+`<loc>` is `file:line[:column]`, with lines and columns counted from 1. Without the position, write `<file> --symbol <path>`.
 
 <details>
 <summary><b>All commands</b></summary>
@@ -174,7 +174,7 @@ flowchart LR
 
 - **There is no index to build.** A name search reads the files as they are now, so it finds what was written a moment ago.
 - **The daemon starts by itself.** It keeps language servers running, so the second call is fast: up to `daemon.max_servers` of them, over all projects. Where no daemon can run, commands do the work themselves.
-- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
+- **A repository of several projects is read together.** A language server mostly reads only the project of an open file. Symora has it read the others a question reaches: TypeScript packages with a `tsconfig.json` of their own, Rust crates outside the root workspace, Go modules tied by a `replace`, and C/C++ builds with a `compile_commands.json` of their own. So are Go files built for another system alone, as `open_windows.go` is. References there are found and renamed too. The server's memory grows with the projects it reads, and clangd leaves an index of each build in `.cache/clangd` beside its sources.
 - **Declarations need no server.** When a server does not answer, `symbols` reads the file with a built-in grammar, and `backend` says which one answered (`document` or `ast`). Reading or replacing one declaration's source uses the grammar from the start, so it waits for no server.
 - **Nothing is made up.** A capability the server lacks is reported as `unsupported`, and a result built from other evidence is marked as one.
 
@@ -203,7 +203,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
 > [!IMPORTANT]
-> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look.
+> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look. A use in the body of a Rust or C/C++ macro, or in `#ifdef` or `#[cfg]` code the current build leaves out, may not be counted, and a hint names the file.
 
 A failure exits non-zero and prints this to stdout. `hint` is there only when you can act on it.
 
@@ -218,12 +218,12 @@ A failure exits non-zero and prints this to stdout. `hint` is there only when yo
 | --- | --- |
 | `file:line` | The declaration on that line or, inside a body, the one around it |
 | `file:line:column` | Exactly the name there; at a call, the symbol called |
-| `--symbol name` | The declaration of that name |
-| `--symbol 'Class/method'` · `'*/method'` | Declarations matching the path |
-| `--symbol 'Svc[class]'` | Only that kind among declarations sharing a name |
+| `file --symbol name` | The declaration of that name |
+| `file --symbol 'Class/method'` · `'*/method'` | The declaration matching the path, which may start at an outer one (`Outer/Class/method`) |
+| `file --symbol 'Svc[class]'` | Only that kind among declarations sharing a name |
 
 - `def`, `hover` and `typedef` read a missing column as column 1, so give them one. `rename` takes a line alone only where it declares one symbol.
-- When a name matches several declarations, `edit` refuses and lists where each one is.
+- When `--symbol` matches several declarations, the command refuses and lists where each one is.
 - A Rust `impl` and a Swift or Dart `extension` have kind `impl`: `Circle[impl]` names those blocks, not the type.
 
 </details>
@@ -246,7 +246,8 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | The file changed after it was read | Nothing is written; the answer is `conflict` |
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
 | A syntax pattern matches more than once | `edit pattern` refuses, writes nothing and lists the lines. Choose one or all with `--index` |
-| Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays |
+| Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays. In Go, a method that implements a renamed interface method may be left, and `hints` names it |
+| The new name cannot be used, or is in use | A name the language cannot hold is refused. Where the same place already has one of that name, `hints` says where |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
 | You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. Search the old name with `rg --hidden` |
 | You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |

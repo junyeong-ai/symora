@@ -8,8 +8,8 @@ Source comments cite these by number, so keep the numbers.
 
 1. **Positions are transcoded.** CLI input and JSON output use 1-indexed lines and 1-indexed Unicode-scalar columns. A language server and a grammar each count columns in a unit of their own, and every position crossing to or from one is converted.
 2. **Output is the public API.** Renaming or removing a JSON field, or changing when it is present, is a breaking change. An agent parses every key, so emit none it would not act on. Source asked for by itself is printed as text, which states whatever qualifies the answer in JSON.
-3. **Daemon and in-process runs mean the same.** Configuration, deadlines, fallbacks and error mapping agree across the two. Startup and retries spend one budget, and a daemon request carries what remains of it. That deadline never stops a source write midway: a write finishes or reports what it applied. A list of files a daemon keeps from a walk of the tree is read again once `.gitignore`, `.symora/ignore` or what git tracks says otherwise (`LspClient::follows_ignore_rules`).
-4. **No plausible substitute.** Where a server lacks a capability or a source could not be read, the response says so. A fallback that can return wrong data is worse than `unsupported`. A server that says it is ready speaks for the projects it loaded, and rust-analyzer for one of the crates that share a file, not for the tree. What an answer about a symbol's uses leaves out is given to the server (`give_uses`), asked about again (`elsewhere`) or disclosed (`left_out_hints`).
+3. **Daemon and in-process runs mean the same.** Configuration, deadlines, fallbacks and error mapping agree across the two. Startup and retries spend one budget, and a daemon request carries what remains of it. That deadline never stops a source write midway: a write finishes or reports what it applied. A command is answered from every change on disk made before it (`Markers`), and a server that would go on answering from before one is replaced (`LspClient::is_outdated_by`). A list of files a daemon keeps from a walk of the tree is read again once `.gitignore`, `.symora/ignore` or what git tracks says otherwise (`LspClient::follows_ignore_rules`).
+4. **No plausible substitute.** Where a server lacks a capability or a source could not be read, the response says so. A fallback that can return wrong data is worse than `unsupported`. A server that says it is ready speaks for the projects it loaded, rust-analyzer for one of the crates that share a file and gopls for one build, not for the tree. What an answer about a symbol's uses leaves out is given to the server (`give_uses`), added (`beyond`) or disclosed (`left_out_hints`).
 
 ## Validation
 
@@ -34,6 +34,7 @@ Put the own directories of `cargo`, `node` and `go` on `PATH` ahead of a version
 
 Write a test so that it can fail, and inject the defect once to see it:
 
+- A use an answer misses, or a change a running server does not follow, is added to the marked sample of its language (`tests/fixtures/uses`, its marks in `tests/marked_uses`), which holds every command to it in every state. Only what the sample cannot show gets a test of its own.
 - A test that skips where the environment cannot produce its condition (permission bits do not bind root) probes the environment itself, never the output under test.
 - An assertion that a field is absent first establishes that the command succeeded (`json_ok`), since an `error` response lacks every field.
 - A test reads a response through `common::parse_response`, which holds it to the field order and truncation every command promises.
