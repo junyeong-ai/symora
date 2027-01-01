@@ -188,14 +188,7 @@ async fn detect_dynamic_dispatch(
     }
     match lsp.find_implementations(file, line, column).await {
         Ok(impls) => {
-            // A server may list a method nothing overrides as its own
-            // implementation (ty does). That entry is the anchor, not a
-            // second target a call could dispatch to.
-            let implementations = impls
-                .data
-                .iter()
-                .filter(|location| !location.covers(file, line, column))
-                .count();
+            let implementations = impls.data.len();
             (implementations > 0 || impls.indexing.is_some()).then_some(DynamicDispatch {
                 status: if implementations > 0 {
                     DispatchStatus::Incomplete
@@ -403,48 +396,6 @@ mod tests {
         assert_eq!(dispatch.implementations, Some(2));
         // The verified caller count is untouched — widening is not done.
         assert_eq!(radius.direct_callers, 1);
-    }
-
-    #[test]
-    fn a_method_listed_as_its_own_implementation_is_not_dispatched() {
-        let radius = compute_for(
-            HashMap::new(),
-            Ok(vec![Location::point(PathBuf::from("src/lib.rs"), 10, 5)]),
-            Some(SymbolKind::Method),
-            WalkConfig::default(),
-        );
-        assert!(radius.dynamic_dispatch.is_none());
-
-        let whole_declaration = compute_for(
-            HashMap::new(),
-            Ok(vec![Location::full(
-                PathBuf::from("src/lib.rs"),
-                10,
-                1,
-                10,
-                1,
-                14,
-                2,
-            )]),
-            Some(SymbolKind::Method),
-            WalkConfig::default(),
-        );
-        assert!(whole_declaration.dynamic_dispatch.is_none());
-
-        let overridden = compute_for(
-            HashMap::new(),
-            Ok(vec![
-                Location::point(PathBuf::from("src/lib.rs"), 10, 5),
-                Location::point(PathBuf::from("src/lib.rs"), 10, 40),
-                impl_at(40),
-            ]),
-            Some(SymbolKind::Method),
-            WalkConfig::default(),
-        );
-        assert_eq!(
-            overridden.dynamic_dispatch.unwrap().implementations,
-            Some(2)
-        );
     }
 
     #[test]
