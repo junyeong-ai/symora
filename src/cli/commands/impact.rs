@@ -35,7 +35,7 @@ pub struct ImpactArgs {
 
 pub async fn execute(args: ImpactArgs, app: &App) -> Result<()> {
     let ctx = &app.output;
-    let loc = args.loc.parse()?.resolve(None)?;
+    let loc = args.loc.resolve(app).await?;
     let test_scope = app.test_scope();
     let root = ctx.root();
     let depth = args.depth.max(1);

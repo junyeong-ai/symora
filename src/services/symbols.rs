@@ -3412,6 +3412,7 @@ fn extract_declaration(
         return Vec::new();
     }
     let container = extract_container_path(node, declared, content, language);
+    let enclosing = enclosing_names(node, declared, content, language);
 
     // Anchor the symbol at its NAME, not the item start: `refs`/`def` on a
     // leading keyword (`pub`, `fn`, an attribute line) resolve to the wrong
@@ -3455,6 +3456,7 @@ fn extract_declaration(
             let mut symbol = Symbol::new(name, kind, location);
             symbol.name_path = name_path;
             symbol.container = container.clone();
+            symbol.enclose_in(container.as_deref(), &enclosing);
             symbol
         })
         .collect()
@@ -4299,14 +4301,43 @@ fn extract_container_path(
     // declares: a TypeScript constructor's parameter property is its class's,
     // and the members of an unnamed C++ enum a field is typed with are what
     // encloses the field's.
-    std::iter::successors(enclosing_declaration(node, declared, language), |outer| {
-        enclosing_declaration(*outer, declared, language)
-    })
-    .find_map(|outer| {
+    enclosing_declarations(node, declared, language).find_map(|outer| {
         extract_name_and_kind(outer, content, language)
             .filter(|(name, kind)| !name.is_empty() && !kind.is_namespace_like())
             .map(|(name, _)| name)
     })
+}
+
+/// Every named declaration around `node`, outermost first ([`Symbol::enclosing`]).
+/// What a Terraform label qualifies a name with is none.
+fn enclosing_names(
+    node: Node,
+    declared: &HashSet<usize>,
+    content: &str,
+    language: Language,
+) -> String {
+    if language == Language::Terraform {
+        return extract_container_path(node, declared, content, language).unwrap_or_default();
+    }
+    let mut names: Vec<String> = enclosing_declarations(node, declared, language)
+        .filter_map(|outer| extract_name_and_kind(outer, content, language))
+        .map(|(name, _)| name)
+        .filter(|name| !name.is_empty())
+        .collect();
+    names.reverse();
+    names.join("/")
+}
+
+/// The declarations that enclose `node`, the nearest first.
+fn enclosing_declarations<'t>(
+    node: Node<'t>,
+    declared: &HashSet<usize>,
+    language: Language,
+) -> impl Iterator<Item = Node<'t>> {
+    std::iter::successors(
+        enclosing_declaration(node, declared, language),
+        move |outer| enclosing_declaration(*outer, declared, language),
+    )
 }
 
 /// The nearest declaration the query read that encloses `node`, other than

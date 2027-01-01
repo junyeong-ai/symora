@@ -25,7 +25,7 @@ pub struct TypedefArgs {
 pub async fn execute(args: TypedefArgs, app: &App) -> Result<()> {
     let ctx = &app.output;
     let limit = args.limit.unwrap_or(app.config().lsp.typedef_limit);
-    let loc = args.loc.parse()?.resolve(None)?;
+    let loc = args.loc.resolve(app).await?;
     let missing_column = missing_column_hint(&loc);
 
     match app

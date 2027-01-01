@@ -9,74 +9,14 @@ use anyhow::{Context, Result};
 use crate::app::App;
 use crate::cli::ParsedLocation;
 use crate::cli::response::LineRange;
+use crate::cli::symbol_path::{conflicting_addressing, declared_by_path};
 use crate::cli::utils::{declared_with, shell_arg};
-use crate::cli::{FileSymbols, declared_at, declared_at_line, declared_source};
+use crate::cli::{FileSymbols, declared_at, declared_at_line};
 use crate::error::LspError;
 use crate::models::lsp::FindSymbolsOptions;
 use crate::models::symbol::Symbol;
 
 use super::stale_revision;
-
-fn symbol_not_found(pattern: &str, file: &str) -> anyhow::Error {
-    anyhow::Error::new(
-        crate::cli::OutputError::not_found(format!("Symbol not found: {pattern} in {file}"))
-            .with_hint(format!(
-                "List symbol paths with `symora symbols -- {}`",
-                shell_arg(file)
-            )),
-    )
-}
-
-/// Candidates rendered inline in the ambiguity hint before `+N more`
-/// takes over — the message always carries the true total, and the full
-/// set stays one `symora symbols <file>` call away.
-const AMBIGUOUS_CANDIDATE_DISPLAY_LIMIT: usize = 5;
-
-/// A `--symbol` pattern matching several symbols — a bare name or wildcard
-/// hitting siblings, a class and its constructors, or same-named parents
-/// sharing a child path — is an under-specified target the agent fixes by
-/// re-addressing. Each candidate is listed at the position its source gives
-/// it, a `file:line:col` target that addresses it alone.
-fn ambiguous_symbol_path(pattern: &str, candidates: &[&Symbol], file: &str) -> anyhow::Error {
-    let mut listing = candidates
-        .iter()
-        .take(AMBIGUOUS_CANDIDATE_DISPLAY_LIMIT)
-        .map(|s| {
-            format!(
-                "{} ({}) at {file}:{}:{}",
-                s.path(),
-                s.kind,
-                s.location.line,
-                s.location.column
-            )
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    if candidates.len() > AMBIGUOUS_CANDIDATE_DISPLAY_LIMIT {
-        listing.push_str(&format!(
-            ", +{} more",
-            candidates.len() - AMBIGUOUS_CANDIDATE_DISPLAY_LIMIT
-        ));
-    }
-    anyhow::Error::new(
-        crate::cli::OutputError::invalid(format!(
-            "Symbol path '{pattern}' matches {} symbols in {file}",
-            candidates.len()
-        ))
-        .with_hint(format!(
-            "Candidates: {listing}. Target one by its location instead."
-        )),
-    )
-}
-
-fn conflicting_addressing(target: &str) -> anyhow::Error {
-    anyhow::Error::new(
-        crate::cli::OutputError::invalid(format!(
-            "Target '{target}' is a location and --symbol was also given; pass exactly one"
-        ))
-        .with_hint("Use file:line[:col] alone, or a plain file path with --symbol"),
-    )
-}
 
 /// Resolve file path from target string, handling relative paths.
 /// Canonicalizes the result and validates it is within the project root.
@@ -97,39 +37,6 @@ pub(crate) fn resolve_file_path(app: &App, target: impl AsRef<Path>) -> Result<P
         anyhow::bail!(crate::cli::CliInputError::PathOutsideProject(canonical));
     }
     Ok(canonical)
-}
-
-/// Resolve a `--symbol` path pattern in a file to the one symbol it names,
-/// through the same `matches_path` predicate every `--symbol` surface
-/// resolves through (bare last-component, `/`-anchored suffix, `*` wildcard,
-/// or a leading-`/` exact path). The async wrapper fetches the file's
-/// symbols; `unique_symbol_by_path` owns the dispatch, so the destructive
-/// resolution stays unit-tested without an LSP round-trip.
-async fn find_symbol_by_path(app: &App, file: PathBuf, pattern: &str) -> Result<Addressed> {
-    let expected_hash = crate::infra::hash_content(&fs::read_to_string(&file)?);
-    let declared = declared_source(
-        app,
-        &file,
-        FindSymbolsOptions::default().with_depth(10),
-        |symbols| !Symbol::filter_by_path(symbols, pattern).is_empty(),
-    )
-    .await?;
-    let symbol =
-        unique_symbol_by_path(&declared.symbols, pattern, &app.output.relative_path(&file))?;
-    Ok(Addressed::among(file, symbol, declared, expected_hash))
-}
-
-/// Pick the one symbol a flexible `--symbol` pattern names: exactly one
-/// match resolves; zero is a structured not-found; several is a structured
-/// ambiguity listing the candidates — silently editing an arbitrary match
-/// would be plausible-but-wrong. Pure (paths pre-computed by the caller),
-/// so the destructive dispatch is directly testable.
-fn unique_symbol_by_path(symbols: &[Symbol], pattern: &str, file_display: &str) -> Result<Symbol> {
-    match Symbol::filter_by_path(symbols, pattern).as_slice() {
-        [] => Err(symbol_not_found(pattern, file_display)),
-        [only] => Ok((*only).clone()),
-        many => Err(ambiguous_symbol_path(pattern, many, file_display)),
-    }
 }
 
 /// Find the symbol an edit target addresses, through the shared
@@ -261,7 +168,9 @@ pub(super) async fn resolve_symbol(
     })?;
 
     let file = resolve_file_path(app, target)?;
-    find_symbol_by_path(app, file, &pattern).await
+    let expected_hash = crate::infra::hash_content(&fs::read_to_string(&file)?);
+    let (symbol, declared) = declared_by_path(app, &file, &pattern).await?;
+    Ok(Addressed::among(file, symbol, declared, expected_hash))
 }
 
 /// The symbol's full declaration span (1-indexed, inclusive), with the
@@ -433,139 +342,6 @@ mod tests {
             )
             .with_children(vec![method]),
         ]
-    }
-
-    fn path_candidate(line: u32) -> Symbol {
-        Symbol::new(
-            "bar".to_string(),
-            SymbolKind::Method,
-            Location::point(PathBuf::from("/tmp/a.rs"), line, 5),
-        )
-    }
-
-    /// A pattern matching several symbols is an under-specified target the
-    /// agent fixes by re-addressing — same code as the multi-symbol-line
-    /// case, with the candidates' lines as the honest disambiguator.
-    #[test]
-    fn ambiguous_symbol_path_is_invalid_argument_with_candidates() {
-        use crate::cli::{ErrorCode, OutputError};
-        let first = path_candidate(10);
-        let second = path_candidate(40);
-        let out: OutputError = ambiguous_symbol_path("Foo/bar", &[&first, &second], "a.rs").into();
-        assert!(matches!(out.code, ErrorCode::InvalidArgument));
-        assert!(out.message.contains("matches 2 symbols"));
-        let hint = out.hint.unwrap();
-        assert!(hint.contains("a.rs:10:5") && hint.contains("a.rs:40:5"));
-    }
-
-    #[test]
-    fn ambiguous_symbol_path_hint_caps_candidates() {
-        use crate::cli::OutputError;
-        let symbols: Vec<Symbol> = (1..=7).map(|i| path_candidate(i * 10)).collect();
-        let candidates: Vec<&Symbol> = symbols.iter().collect();
-        let out: OutputError = ambiguous_symbol_path("Foo/bar", &candidates, "a.rs").into();
-        assert!(out.message.contains("matches 7 symbols"));
-        let hint = out.hint.unwrap();
-        assert!(hint.contains("+2 more"));
-        assert!(hint.contains("a.rs:50:5") && !hint.contains("a.rs:60:5"));
-    }
-
-    #[test]
-    fn symbol_not_found_is_structured() {
-        use crate::cli::{ErrorCode, OutputError};
-        let out: OutputError = symbol_not_found("Foo/bar", "src/a.rs").into();
-        assert!(matches!(out.code, ErrorCode::NotFound));
-        assert!(out.message.contains("Foo/bar"));
-        assert!(out.hint.unwrap().contains("symora symbols"));
-    }
-
-    /// Two structs in a file, each with an `area` method. Build the symbol
-    /// set both the unique and the ambiguous `--symbol` dispatch resolve
-    /// against (paths pre-computed, as the live caller does).
-    fn two_structs_with_area() -> Vec<Symbol> {
-        let make = |name: &str, line: u32| {
-            Symbol::new(
-                name.to_string(),
-                SymbolKind::Struct,
-                Location::full(PathBuf::from("/tmp/foo.rs"), line, 8, line, 1, line + 3, 2),
-            )
-            .with_children(vec![Symbol::new(
-                "area".to_string(),
-                SymbolKind::Function,
-                Location::full(
-                    PathBuf::from("/tmp/foo.rs"),
-                    line + 1,
-                    8,
-                    line + 1,
-                    5,
-                    line + 2,
-                    6,
-                ),
-            )])
-        };
-        let mut symbols = vec![make("Rect", 1), make("Circle", 10)];
-        Symbol::compute_paths_for_all(&mut symbols);
-        symbols
-    }
-
-    /// The destructive `--symbol` dispatch resolves a pattern that names
-    /// exactly one symbol — including the bare last-component and `*/method`
-    /// wildcard forms the flexible matcher accepts.
-    #[test]
-    fn unique_symbol_by_path_resolves_a_single_match() {
-        let mut symbols = impl_with_method();
-        Symbol::compute_paths_for_all(&mut symbols);
-        assert_eq!(
-            unique_symbol_by_path(&symbols, "new", "foo.rs")
-                .unwrap()
-                .name,
-            "new"
-        );
-        assert_eq!(
-            unique_symbol_by_path(&symbols, "*/new", "foo.rs")
-                .unwrap()
-                .name,
-            "new"
-        );
-        assert_eq!(
-            unique_symbol_by_path(&symbols, "Rect/new", "foo.rs")
-                .unwrap()
-                .name,
-            "new"
-        );
-    }
-
-    /// A bare name hitting the same method on two distinct parents is an
-    /// ambiguity the destructive edit refuses — never a silent arbitrary
-    /// pick.
-    #[test]
-    fn unique_symbol_by_path_refuses_an_ambiguous_pattern() {
-        use crate::cli::{ErrorCode, OutputError};
-        let symbols = two_structs_with_area();
-        let out: OutputError = unique_symbol_by_path(&symbols, "area", "foo.rs")
-            .unwrap_err()
-            .into();
-        assert!(matches!(out.code, ErrorCode::InvalidArgument));
-        assert!(out.message.contains("matches 2 symbols"));
-    }
-
-    /// A pattern that matches nothing is a structured not-found.
-    #[test]
-    fn unique_symbol_by_path_reports_a_miss_as_not_found() {
-        use crate::cli::{ErrorCode, OutputError};
-        let symbols = two_structs_with_area();
-        let out: OutputError = unique_symbol_by_path(&symbols, "nonexistent", "foo.rs")
-            .unwrap_err()
-            .into();
-        assert!(matches!(out.code, ErrorCode::NotFound));
-    }
-
-    #[test]
-    fn conflicting_addressing_is_invalid_argument() {
-        use crate::cli::{ErrorCode, OutputError};
-        let out: OutputError = conflicting_addressing("src/a.rs:10:1").into();
-        assert!(matches!(out.code, ErrorCode::InvalidArgument));
-        assert!(out.hint.unwrap().contains("--symbol"));
     }
 
     /// A symbol on a multi-symbol line resolves only with a matching

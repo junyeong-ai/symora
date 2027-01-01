@@ -57,7 +57,7 @@ fn sample_symbol() -> Symbol {
     )
     .with_container("Handler".to_string())
     .with_body("fn process(&self) {}".to_string());
-    sym.compute_paths(Some("Handler"));
+    sym.name_path = Some("Handler/process".to_string());
     sym
 }
 

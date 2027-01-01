@@ -15,6 +15,7 @@ pub mod response;
 mod source_text;
 pub mod supertypes;
 pub mod symbol_discovery;
+pub mod symbol_path;
 pub mod utils;
 mod uv_workspace;
 
@@ -55,7 +56,7 @@ CHOOSE A QUERY:
   What a change reaches:  impact <loc> | diff-impact [REVISION]
   Edit by declaration:    edit replace-body <file> --symbol <path> --dry-run
 
-<loc> is file:line[:column], 1-indexed. Run `symora <command> --help` for its options.
+<loc> is file:line[:column], 1-indexed, or <file> --symbol <path>. Run `symora <command> --help` for its options.
 "#;
 
 #[derive(Parser, Debug)]

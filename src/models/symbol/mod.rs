@@ -24,6 +24,11 @@ pub struct Symbol {
     pub location: Location,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub container: Option<String>,
+    /// Every declaration around this one, outermost first, where that says more
+    /// than its path does: `A/B` for a method whose path is `B/m`, modules and
+    /// namespaces among them. A path pattern may be written from any of them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enclosing: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
     /// What the declaration is written with ahead of its body, read where it
@@ -72,6 +77,7 @@ impl Symbol {
         Self {
             name,
             name_path: None,
+            enclosing: None,
             kind,
             location,
             container: None,
@@ -97,18 +103,19 @@ impl Symbol {
         self
     }
 
-    pub fn compute_paths(&mut self, parent_path: Option<&str>) {
+    fn compute_paths(&mut self, parent_path: Option<&str>, enclosing: &str) {
         // A nameless container (e.g. an impl whose self type has no nominal
         // name) is transparent: it contributes no path segment, so its children
         // attach to the enclosing path and never inherit a stray leading `/`.
         if self.name.is_empty() {
             self.name_path = parent_path.map(str::to_string);
             for child in &mut self.children {
-                child.compute_paths(parent_path);
+                child.compute_paths(parent_path, enclosing);
             }
             return;
         }
 
+        self.enclose_in(parent_path, enclosing);
         let base_path = match parent_path {
             Some(parent) => format!("{}/{}", parent, self.name),
             None => self.name.clone(),
@@ -135,15 +142,25 @@ impl Symbol {
         } else {
             Some(self.name.as_str())
         };
+        let enclosing = match enclosing {
+            "" => self.name.clone(),
+            outer => format!("{outer}/{}", self.name),
+        };
         for child in &mut self.children {
-            child.compute_paths(child_parent);
+            child.compute_paths(child_parent, &enclosing);
         }
+    }
+
+    /// Keep `enclosing` where the container its path holds is not all there is.
+    pub(crate) fn enclose_in(&mut self, container: Option<&str>, enclosing: &str) {
+        self.enclosing =
+            (enclosing != container.unwrap_or_default()).then(|| enclosing.to_string());
     }
 
     pub fn compute_paths_for_all(symbols: &mut [Symbol]) {
         Self::assign_discriminators(symbols);
         for symbol in symbols {
-            symbol.compute_paths(None);
+            symbol.compute_paths(None, "");
         }
     }
 
@@ -245,8 +262,14 @@ impl Symbol {
     /// name carries the path of what holds it, so a path cannot tell it from
     /// its holder: it is addressed by its position instead.
     pub fn matches_path(&self, pattern: &str) -> bool {
-        !self.name.is_empty()
-            && PathPattern::parse(pattern).matches(self.unqualified_path(), self.kind)
+        if self.name.is_empty() {
+            return false;
+        }
+        let pattern = PathPattern::parse(pattern);
+        pattern.matches(self.unqualified_path(), self.kind)
+            || (self.enclosing.as_ref())
+                .filter(|_| pattern.path.contains('/') && !pattern.path.contains('*'))
+                .is_some_and(|outer| pattern.matches(&format!("{outer}/{}", self.name), self.kind))
     }
 
     fn matches_wildcard(path: &str, pattern: &str, exact: bool) -> bool {
@@ -791,7 +814,7 @@ mod tests {
             build_symbol("reset", SymbolKind::Method),
         ];
 
-        class.compute_paths(None);
+        class.compute_paths(None, "");
 
         assert_eq!(class.name_path, Some("MyClass".to_string()));
         assert_eq!(
@@ -814,7 +837,7 @@ mod tests {
         b.children = vec![deep, build_symbol("free", SymbolKind::Function)];
         a.children = vec![b];
 
-        a.compute_paths(None);
+        a.compute_paths(None, "");
 
         // Modules are self-named but never qualify descendants — a method is
         // `Type/method`, a module-level item bare — matching the workspace
@@ -838,7 +861,7 @@ mod tests {
         outer.children = vec![inner, build_symbol("om", SymbolKind::Method)];
         ns.children = vec![outer];
 
-        ns.compute_paths(None);
+        ns.compute_paths(None, "");
 
         // The namespace is self-named but transparent; an enclosing type does
         // NOT widen a member's path — every member is keyed by its IMMEDIATE
@@ -1035,6 +1058,42 @@ mod tests {
         assert!(!sym.matches_path("bar[]"));
     }
 
+    /// A path is printed with its nearest type alone, and an agent that read the
+    /// source writes the ones around it too.
+    #[test]
+    fn a_pattern_may_start_at_any_enclosing_declaration() {
+        let method = |line| {
+            let at = Location::point(PathBuf::from("a.ts"), line, 1);
+            Symbol::new("m".to_string(), SymbolKind::Method, at)
+        };
+        let holding = |name: &str, kind, children| build_symbol(name, kind).with_children(children);
+        let inner = |line| holding("B", SymbolKind::Class, vec![method(line)]);
+        let mut symbols = vec![
+            holding(
+                "N",
+                SymbolKind::Namespace,
+                vec![holding("A", SymbolKind::Class, vec![inner(1), method(2)])],
+            ),
+            holding("Z", SymbolKind::Class, vec![inner(3)]),
+        ];
+        Symbol::compute_paths_for_all(&mut symbols);
+        for (pattern, lines) in [
+            ("B/m", &[1, 3][..]),
+            ("A/B/m", &[1]),
+            ("N/A/B/m", &[1]),
+            ("/N/A/B/m", &[1]),
+            ("N/A/m", &[2]),
+            ("Z/B/m[method]", &[3]),
+            ("A/m", &[2]),
+            ("N/m", &[]),
+            ("*/A/B/m", &[]),
+        ] {
+            let found = Symbol::filter_by_path(&symbols, pattern);
+            let found: Vec<u32> = found.iter().map(|symbol| symbol.location.line).collect();
+            assert_eq!(found, lines, "{pattern}");
+        }
+    }
+
     #[test]
     fn filter_by_path_recurses_into_children() {
         let mut class = build_symbol("MyClass", SymbolKind::Class);
@@ -1042,7 +1101,7 @@ mod tests {
             build_symbol("update", SymbolKind::Method),
             build_symbol("reset", SymbolKind::Method),
         ];
-        class.compute_paths(None);
+        class.compute_paths(None, "");
         let symbols = [class];
 
         let results = Symbol::filter_by_path(&symbols, "MyClass/update");
@@ -1074,7 +1133,7 @@ mod tests {
             build_symbol("update", SymbolKind::Method),
             build_symbol("count", SymbolKind::Variable),
         ];
-        class.compute_paths(None);
+        class.compute_paths(None, "");
 
         let results = SymbolFilter {
             include_kinds: Some(&[SymbolKind::Method]),
@@ -1100,7 +1159,7 @@ mod tests {
             build_symbol("update", SymbolKind::Method),
             build_symbol("count", SymbolKind::Variable),
         ];
-        class.compute_paths(None);
+        class.compute_paths(None, "");
 
         let results = SymbolFilter {
             structural: true,
@@ -1119,7 +1178,7 @@ mod tests {
             build_symbol("setUser", SymbolKind::Method),
             build_symbol("deleteAll", SymbolKind::Method),
         ];
-        class.compute_paths(None);
+        class.compute_paths(None, "");
 
         let results = SymbolFilter {
             pattern: Some("User"),
@@ -1140,7 +1199,7 @@ mod tests {
             build_symbol("start", SymbolKind::Method),
             build_symbol("count", SymbolKind::Variable),
         ];
-        class.compute_paths(None);
+        class.compute_paths(None, "");
         let tree = vec![class, build_symbol("main", SymbolKind::Function)];
         let shape = |symbols: Vec<Symbol>| -> Vec<(String, Vec<String>)> {
             symbols
