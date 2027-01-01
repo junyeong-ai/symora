@@ -21,7 +21,7 @@ use crate::services::source_scan::spells_identifier;
 use super::beyond::Declared;
 use super::helpers::{ProjectSource, to_lsp_position};
 use super::info::read_fresh_diagnostics;
-use super::projects::{CONCURRENT_QUESTIONS, definitions, references};
+use super::projects::{CONCURRENT_QUESTIONS, DEFINITION, named_by_server, references};
 
 /// Those that spell the name of a Python symbol in such code, beside the
 /// `known` uses: of the file that declares it, those with a known use and, for
@@ -95,7 +95,8 @@ async fn is_spelled_in(
         .collect();
     let mut unnamed: Vec<Position> = Vec::new();
     for asked in places.chunks(CONCURRENT_QUESTIONS) {
-        let named = (asked.iter()).map(|place| definitions(client, file, &content, *place));
+        let named =
+            (asked.iter()).map(|at| named_by_server(client, DEFINITION, file, &content, *at));
         let named = try_join_all(named).await?;
         let places = asked.iter().zip(named);
         unnamed.extend(

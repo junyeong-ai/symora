@@ -35,12 +35,14 @@ use super::converters::convert_location;
 use super::helpers::{
     parse_definitions, parse_location_response, read_file_validated, to_lsp_position,
 };
+use super::objects::definitions_by_object;
 use super::position::PositionConverter;
 
 pub(super) const REFERENCES: &str = "textDocument/references";
 pub(super) const IMPLEMENTATIONS: &str = "textDocument/implementation";
 
-const DEFINITION: &str = "textDocument/definition";
+pub(super) const DEFINITION: &str = "textDocument/definition";
+pub(super) const TYPE_DEFINITION: &str = "textDocument/typeDefinition";
 
 /// How many imports, or files, are asked about at once.
 pub(super) const CONCURRENT_QUESTIONS: usize = 32;
@@ -398,11 +400,31 @@ async fn definition(
     Ok(named.into_iter().next())
 }
 
-/// The definitions the server names at a 1-indexed line and Unicode-scalar
-/// column of `file`; none too where it fails to say, which leaves the place out
-/// and the answer standing.
+/// The definitions of what is at a 1-indexed line and Unicode-scalar column of
+/// `file`: those the server names, or else those its object tells of
+/// ([`definitions_by_object`]).
 pub(super) async fn definitions(
     client: &LspClient,
+    file: &Path,
+    content: &str,
+    at: (u32, u32),
+) -> Result<Vec<Location>, LspError> {
+    let named = named_by_server(client, DEFINITION, file, content, at).await?;
+    if !named.is_empty() {
+        return Ok(named);
+    }
+    let mut converter = PositionConverter::new(client.position_encoding().await);
+    let by_object = definitions_by_object(client, file, content, at).await?;
+    let located = |location| convert_location(location, &mut converter);
+    Ok(by_object.iter().map(located).collect())
+}
+
+/// What the server answers `method` with at a 1-indexed line and Unicode-scalar
+/// column of `file`; nothing too where it fails to say, which leaves the place
+/// out and the answer standing.
+pub(super) async fn named_by_server(
+    client: &LspClient,
+    method: &str,
     file: &Path,
     content: &str,
     (line, column): (u32, u32),
@@ -413,11 +435,11 @@ pub(super) async fn definitions(
         "position": to_lsp_position(line, column, content, encoding),
     });
     let mut converter = PositionConverter::new(encoding);
-    let named = match client.request(DEFINITION, Some(params)).await {
+    let named = match client.request(method, Some(params)).await {
         Ok(answer) => parse_definitions(answer, &mut converter)?,
         Err(LspError::ServerError { code, message }) => {
             tracing::debug!(
-                "No definition at {}:{line}: {message} ({code})",
+                "Nothing for {method} at {}:{line}: {message} ({code})",
                 file.display()
             );
             return Ok(Vec::new());

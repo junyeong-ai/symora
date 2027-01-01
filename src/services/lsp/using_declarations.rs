@@ -23,7 +23,7 @@ use crate::models::lsp::{path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::spells_identifier;
 
-use super::beyond::Declared;
+use super::beyond::{Beside, Declared};
 use super::converters::convert_location;
 use super::helpers::to_lsp_position;
 use super::patterns::written_at;
@@ -34,21 +34,15 @@ use super::projects::{CONCURRENT_QUESTIONS, definitions, files_matching, referen
 /// each, and any file that spells the name may include the header.
 const MAX_INCLUDING: usize = 32;
 
-#[derive(Default)]
-pub(super) struct ByUsing {
-    pub uses: Vec<LspLocation>,
-    /// The files that spell the name and were not asked.
-    pub unasked: Vec<PathBuf>,
-}
-
 /// The uses of what `declared` declares that `known` lacks since a
-/// using-declaration among them brings its name in.
+/// using-declaration among them brings its name in, and the files that spell it
+/// and were not asked.
 pub(super) async fn uses_by_using(
     client: &LspClient,
     declared: &Declared,
     known: &[LspLocation],
-) -> Result<ByUsing, LspError> {
-    let mut found = ByUsing::default();
+) -> Result<Beside, LspError> {
+    let mut found = Beside::default();
     if declared.language() != Language::Cpp {
         return Ok(found);
     }
@@ -66,7 +60,7 @@ pub(super) async fn uses_by_using(
         let name = declared.name.clone();
         let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await;
         files.extend(spelling.into_iter().filter(|file| !bringing.contains(file)));
-        found.unasked = files.split_off(files.len().min(bringing.len() + MAX_INCLUDING));
+        found.unread = files.split_off(files.len().min(bringing.len() + MAX_INCLUDING));
     }
     for asked in files.chunks(CONCURRENT_QUESTIONS) {
         let uses = asked

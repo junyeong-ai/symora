@@ -4,15 +4,16 @@
 //! build ([`elsewhere`]), by a name that an import gives ([`uses_by_alias`]), a C++
 //! using-declaration brings in ([`uses_by_using`]) or a C typedef repeats
 //! ([`uses_by_typedef`]), through the specializations of a C++ template
-//! ([`uses_of_specializations`]), and in a Python class pattern
-//! ([`uses_in_patterns`]). Where it reads no use, the files that spell the name are
-//! told ([`LeftOutCause::Unread`]).
+//! ([`uses_of_specializations`]), in a Python class pattern ([`uses_in_patterns`])
+//! and of an instance of a generic `@final` Python class
+//! ([`uses_through_final_classes`]). Where it reads no use, the files that spell
+//! the name are told ([`LeftOutCause::Unread`]).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
-use crate::infra::ast::{LineStarts, is_identifier_char, names_in, unread_names};
+use crate::infra::ast::{identifier_at, names_in, unread_names};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
@@ -23,6 +24,7 @@ use crate::services::source_scan::{scan, spells_identifier};
 use super::aliases::uses_by_alias;
 use super::converters::convert_location;
 use super::elsewhere::elsewhere;
+use super::objects::uses_through_final_classes;
 use super::patterns::uses_in_patterns;
 use super::position::PositionConverter;
 use super::projects::{definitions, files_matching};
@@ -71,14 +73,11 @@ async fn name_at(declared: &Location) -> Option<String> {
     identifier_at(&content, (declared.line, declared.column)).map(str::to_string)
 }
 
-/// The identifier that begins at a 1-indexed line and Unicode-scalar column.
-pub(super) fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> {
-    let start = LineStarts::new(content).byte(line, column)?;
-    let rest = &content[start..];
-    let end = rest
-        .find(|character| !is_identifier_char(character))
-        .unwrap_or(rest.len());
-    (end > 0).then(|| &rest[..end])
+/// Uses the server leaves out, and files that may hold one that is not found.
+#[derive(Default)]
+pub(super) struct Beside {
+    pub uses: Vec<LspLocation>,
+    pub unread: Vec<PathBuf>,
 }
 
 pub(super) struct Beyond {
@@ -98,18 +97,33 @@ pub(super) async fn beyond(
     }
     let by_alias = uses_by_alias(client, declared, &known).await?;
     add_locations(&mut known, by_alias);
-    add_locations(&mut known, uses_in_patterns(client, declared).await?);
     if is_primary_template(declared).await {
         add_locations(&mut known, uses_of_specializations(client, declared).await?);
     }
-    let by_typedef = uses_by_typedef(client, declared, &known).await?;
-    add_locations(&mut known, by_typedef);
-    let by_using = uses_by_using(client, declared, &known).await?;
-    add_locations(&mut known, by_using.uses);
+    let left_out = add_by_name(client, declared, &mut known).await?;
     Ok(Beyond {
-        left_out: unread(client, declared, &known, by_using.unasked).await?,
+        left_out,
         uses: known.split_off(answered.len()),
     })
+}
+
+/// Add to the `known` uses those by the symbol's own name that the server leaves
+/// out of its references and of a rename alike, and tell of the files that spell
+/// it where neither finds one.
+pub(super) async fn add_by_name(
+    client: &LspClient,
+    declared: &Declared,
+    known: &mut Vec<LspLocation>,
+) -> Result<Option<LeftOut>, LspError> {
+    add_locations(known, uses_in_patterns(client, declared).await?);
+    let by_object = uses_through_final_classes(client, declared, known).await?;
+    add_locations(known, by_object.uses);
+    let by_typedef = uses_by_typedef(client, declared, known).await?;
+    add_locations(known, by_typedef);
+    let by_using = uses_by_using(client, declared, known).await?;
+    add_locations(known, by_using.uses);
+    let files = [by_object.unread, by_using.unread].concat();
+    unread(client, declared, known, files).await
 }
 
 /// Add to `locations` those of `more` it does not hold.
@@ -125,14 +139,14 @@ pub(super) fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocat
 }
 
 /// The files that spell the name where the server reads no use, beside the
-/// `known` ones, with the `unasked` among them.
-pub(super) async fn unread(
+/// `known` ones, with `files` among them.
+async fn unread(
     client: &LspClient,
     declared: &Declared,
     known: &[LspLocation],
-    unasked: Vec<PathBuf>,
+    mut files: Vec<PathBuf>,
 ) -> Result<Option<LeftOut>, LspError> {
-    let mut files = match declared.language() {
+    files.extend(match declared.language() {
         Language::Python => spelling_in_unreachable_code(client, declared, known).await?,
         Language::Rust => {
             let mut files = spelling_unbuilt(client, declared, known).await?;
@@ -141,8 +155,7 @@ pub(super) async fn unread(
         }
         Language::Go | Language::Cpp => spelling_unbuilt(client, declared, known).await?,
         _ => Vec::new(),
-    };
-    files.extend(unasked);
+    });
     files.sort();
     files.dedup();
     Ok((!files.is_empty()).then_some(LeftOut {

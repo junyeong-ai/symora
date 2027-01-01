@@ -9,11 +9,11 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::LspClient;
-use crate::infra::ast::{keywords_in_case_clauses, may_leave_names_unread};
+use crate::infra::ast::{final_generic_classes, keywords_in_case_clauses, may_leave_names_unread};
 use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::infra::go_builds::is_constrained;
 use crate::infra::lsp::watch::{FileChange, PathKind};
-use crate::models::symbol::Language;
+use crate::models::symbol::{Language, Location};
 
 #[derive(Default)]
 pub(super) struct BlindSpots {
@@ -26,6 +26,7 @@ struct Found {
     /// [`BlindSpots::changes`] when they were looked for.
     at: u64,
     spots: Vec<BlindSpot>,
+    final_generic_classes: Vec<Location>,
 }
 
 struct BlindSpot {
@@ -55,6 +56,24 @@ impl LspClient {
     /// a Python class pattern with that keyword, a macro or conditional code in
     /// Rust and C++, and a Go file that some builds leave out.
     pub async fn blind_spots(&self, name: &str) -> Vec<PathBuf> {
+        let may_name = |spot: &&BlindSpot| match &spot.names {
+            Names::Any => true,
+            Names::These(names) => names.contains(name),
+        };
+        let of_name = |found: &Found| {
+            let spots = found.spots.iter().filter(may_name);
+            spots.map(|spot| spot.file.clone()).collect()
+        };
+        self.with_found(of_name).await
+    }
+
+    /// The Python classes whose instances' attributes ty names nothing at.
+    pub async fn final_generic_classes(&self) -> Vec<Location> {
+        self.with_found(|found| found.final_generic_classes.clone())
+            .await
+    }
+
+    async fn with_found<T>(&self, read: impl FnOnce(&Found) -> T) -> T {
         let mut found = self.blind_spots.found.lock().await;
         let changes = self.blind_spots.changes.load(Ordering::Acquire);
         let kept = found
@@ -64,39 +83,45 @@ impl LspClient {
             Some(kept) => kept,
             None => {
                 let (root, language) = (self.root.clone(), self.language);
-                let spots = tokio::task::spawn_blocking(move || find(&root, language))
+                tokio::task::spawn_blocking(move || find(&root, language, changes))
                     .await
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-                Found { at: changes, spots }
+                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()))
             }
         });
-        let may_name = |spot: &&BlindSpot| match &spot.names {
-            Names::Any => true,
-            Names::These(names) => names.contains(name),
-        };
-        let spots = found.spots.iter().filter(may_name);
-        spots.map(|spot| spot.file.clone()).collect()
+        read(found)
     }
 }
 
-fn find(root: &Path, language: Language) -> Vec<BlindSpot> {
+fn find(root: &Path, language: Language, at: u64) -> Found {
     let sources = FileFilter::new(root)
         .discover_files(language.extensions())
         .files;
-    crate::infra::in_shares(&sources, |share| {
-        let spot = |file: &PathBuf| {
-            let text = std::fs::read_to_string(file).ok()?;
-            let names = names_read_past(language, file, &text)?;
-            Some(BlindSpot {
+    let shares = crate::infra::in_shares(&sources, |share| {
+        let (mut spots, mut classes) = (Vec::new(), Vec::new());
+        for file in share {
+            let Ok(text) = std::fs::read_to_string(file) else {
+                continue;
+            };
+            let names = names_read_past(language, file, &text);
+            spots.extend(names.map(|names| BlindSpot {
                 file: file.clone(),
                 names,
-            })
-        };
-        share.filter_map(spot).collect::<Vec<_>>()
-    })
-    .into_iter()
-    .flatten()
-    .collect()
+            }));
+            if language == Language::Python {
+                let named = final_generic_classes(&text).into_iter();
+                classes.extend(
+                    named.map(|class| Location::point(file.clone(), class.line, class.column)),
+                );
+            }
+        }
+        (spots, classes)
+    });
+    let (spots, classes): (Vec<_>, Vec<_>) = shares.into_iter().unzip();
+    Found {
+        at,
+        spots: spots.into_iter().flatten().collect(),
+        final_generic_classes: classes.into_iter().flatten().collect(),
+    }
 }
 
 fn names_read_past(language: Language, file: &Path, text: &str) -> Option<Names> {

@@ -9,6 +9,7 @@ mod hierarchy;
 mod info;
 mod lifecycle;
 mod navigation;
+mod objects;
 mod patterns;
 mod position;
 mod projects;

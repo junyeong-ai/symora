@@ -50,6 +50,39 @@ pub struct PythonProtocol {
     pub attributes: Vec<String>,
 }
 
+/// The names of the Python classes that are `@final` and generic.
+pub fn final_generic_classes(content: &str) -> Vec<WrittenName> {
+    if !content.contains("final") {
+        return Vec::new();
+    }
+    let Some(tree) = parse(content, Language::Python) else {
+        return Vec::new();
+    };
+    let is_final = |decorator: &Node| {
+        decorator.kind() == "decorator"
+            && (decorator.named_child(0).and_then(last_name))
+                .is_some_and(|name| &content[name.byte_range()] == "final")
+    };
+    let mut found = Vec::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.named_children(&mut cursor).collect();
+        if let Some(class) = node.child_by_field_name("definition")
+            && class.kind() == "class_definition"
+            && children.iter().any(is_final)
+        {
+            let bases = written_supertypes(class);
+            let is_generic = class.child_by_field_name("type_parameters").is_some()
+                || bases.iter().any(|base| base.kind() == "subscript");
+            let name = class.child_by_field_name("name").filter(|_| is_generic);
+            found.extend(name.map(|name| WrittenName::of(content, name)));
+        }
+        pending.extend(children);
+    }
+    found
+}
+
 /// The supertypes of the type whose body declares the member named at a
 /// position; `None` where no type does, as none declares a function's local
 /// function, and in a language not read here.
@@ -372,6 +405,30 @@ fn last_name(written: Node) -> Option<Node> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_final_class_is_generic_by_a_parameter_or_a_base_that_takes_one() {
+        let content = "\
+@final
+class A(Generic[T]): ...
+@define
+@typing.final
+class B[U]: ...
+@final
+class C(Base): ...
+class D(Generic[T]):
+    @final
+    class E(Base[int]): ...
+    @final
+    def final(self): ...
+";
+        let found = final_generic_classes(content);
+        let mut names: Vec<(&str, u32)> = (found.iter())
+            .map(|class| (class.name.as_str(), class.line))
+            .collect();
+        names.sort();
+        assert_eq!(names, [("A", 2), ("B", 5), ("E", 10)]);
+    }
 
     #[test]
     fn a_typedef_gives_a_c_type_its_own_name_again() {

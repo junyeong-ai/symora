@@ -2,20 +2,15 @@
 //!
 //! ty (1.5.0) names nothing at `price` in `case Item(price=p)` and leaves it out
 //! of the attribute's references and of its rename, after which the pattern
-//! matches nothing and no error says so. It does name the class, so a keyword
-//! is the attribute of the first class that declares it, from that one upwards:
-//! its bases are read in the order they are written and each to its end, which
-//! differs from Python's order where two of them share one above.
+//! matches nothing and no error says so. It does name the class, whose
+//! attribute the keyword is ([`member_of`]).
 
-use std::collections::HashSet;
 use std::path::Path;
 
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::{
-    WrittenName, attribute_of, class_of_attribute, pattern_keywords, supertypes_of_type,
-};
+use crate::infra::ast::{WrittenName, class_of_attribute, pattern_keywords};
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Range};
 use crate::models::lsp::path_to_uri;
@@ -23,6 +18,7 @@ use crate::models::symbol::{Language, Location};
 
 use super::beyond::Declared;
 use super::helpers::to_lsp_position;
+use super::objects::member_of;
 use super::projects::{CONCURRENT_QUESTIONS, definitions};
 
 pub(super) async fn uses_in_patterns(
@@ -61,48 +57,17 @@ async fn keywords_in(
     };
     let mut found = Vec::new();
     for used in pattern_keywords(&content, name) {
-        if is_declared_by(client, file, &content, used.class, name, owner).await? {
+        let class = (used.class.line, used.class.column);
+        let named = definitions(client, file, &content, class).await?;
+        let Some(class) = named.into_iter().next() else {
+            continue;
+        };
+        let member = member_of(client, class, name).await?;
+        if member.is_some_and(|member| member.class.is_at(owner)) {
             found.push(written_at(client, file, &content, &used.keyword).await);
         }
     }
     Ok(found)
-}
-
-/// Whether the attribute `name` of the class written at `class` is the one
-/// `owner` declares.
-async fn is_declared_by(
-    client: &LspClient,
-    file: &Path,
-    content: &str,
-    class: WrittenName,
-    name: &str,
-    owner: &Location,
-) -> Result<bool, LspError> {
-    let led = |named: Vec<Location>| named.into_iter().next();
-    let first = definitions(client, file, content, (class.line, class.column)).await?;
-    let mut pending: Vec<Location> = led(first).into_iter().collect();
-    let mut seen = HashSet::new();
-    while let Some(class) = pending.pop() {
-        if class.is_at(owner) {
-            return Ok(true);
-        }
-        let at = (class.line, class.column);
-        if !seen.insert((class.file.clone(), at)) {
-            continue;
-        }
-        let Ok(content) = tokio::fs::read_to_string(&class.file).await else {
-            continue;
-        };
-        if attribute_of(&content, at, name).is_some() {
-            return Ok(false);
-        }
-        let bases = supertypes_of_type(&content, Language::Python, at.0, at.1);
-        for base in bases.into_iter().flat_map(|bases| bases.names).rev() {
-            let base = (base.line, base.column);
-            pending.extend(led(definitions(client, &class.file, &content, base).await?));
-        }
-    }
-    Ok(false)
 }
 
 /// The place `name` is written at in `file`, as a server would give it.

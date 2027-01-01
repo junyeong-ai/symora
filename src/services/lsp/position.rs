@@ -126,6 +126,16 @@ impl PositionConverter {
         self.encoding
     }
 
+    /// What is written in `range`, which ends on the line it starts on.
+    pub fn text(&mut self, file: &Path, range: &Range) -> Option<&str> {
+        let encoding = self.encoding;
+        let line = self.line(file, range.start.line)?;
+        let byte = |at: &Position| encoded_offset_to_byte(encoding, line, at.character);
+        let (start, end) = (byte(&range.start), byte(&range.end));
+        line.get(start..end)
+            .filter(|_| range.start.line == range.end.line)
+    }
+
     /// Where the name `range` of `file` ends with starts, in wire units: after
     /// what it is an attribute of, if anything.
     pub fn last_name(&mut self, file: &Path, range: &Range) -> Position {
