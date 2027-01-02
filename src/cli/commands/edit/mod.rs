@@ -36,7 +36,7 @@ mod workspace_edit;
 mod write;
 
 use pattern::pattern_edit;
-use splice::{FileDocument, LineSplice, to_lines};
+use splice::{BYTE_ORDER_MARK, FileDocument, LineSplice, to_lines};
 use target::{Addressed, resolve_symbol, symbol_line_span};
 
 pub use preview::EditPreview;
@@ -487,7 +487,7 @@ fn ensure_exclusive_line_ownership(
     let (_, start_col) = symbol.location.effective_start();
     let first = &lines[span.start as usize - 1];
     let prefix = &first[..char_to_byte_index(first, (start_col.saturating_sub(1)) as usize)];
-    if !prefix.trim().is_empty() {
+    if !prefix.trim_start_matches(BYTE_ORDER_MARK).trim().is_empty() {
         return Err(shared("first"));
     }
 

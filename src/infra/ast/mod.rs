@@ -12,6 +12,7 @@ pub mod python_exports;
 pub mod qualified_names;
 pub mod supertypes;
 mod templates;
+mod syntax_errors;
 pub mod test_regions;
 pub mod unread_names;
 
@@ -39,6 +40,7 @@ pub use supertypes::{
 };
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};
+pub use syntax_errors::syntax_error_made;
 pub use unread_names::{may_leave_names_unread, unread_names};
 
 pub fn is_identifier_char(c: char) -> bool {

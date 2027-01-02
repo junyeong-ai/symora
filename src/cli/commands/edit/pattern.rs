@@ -5,14 +5,14 @@ use anyhow::Result;
 use crate::app::App;
 use crate::cli::OutputError;
 use crate::cli::response::disclosure::name_some;
-use crate::cli::response::{EditOutput, LineRange, Section};
+use crate::cli::response::{EditOutput, LineRange, PositionOutput, Section};
 use crate::infra::ast::grammar;
 use crate::infra::ast::pattern::{PatternError, PatternMatch, matches_of};
 use crate::infra::file_filter::has_extension;
 use crate::models::lsp::{Position, Range as LspRange, TextEdit};
 use crate::models::symbol::Language;
 
-use super::splice::FileDocument;
+use super::splice::{FileDocument, syntax_error_made};
 use super::target::resolve_file_path;
 use super::workspace_edit::{apply_resolved_edits, resolve_text_edits, text_edit_hunks};
 use super::write::write_file;
@@ -155,6 +155,7 @@ pub(super) async fn pattern_edit(
             dry_run,
             preview: dry_run.then(|| text_edit_hunks(&doc.content, std::slice::from_ref(edit))),
             preview_id: None,
+            syntax_error: None,
             dangling_references: None,
             references_status: None,
             diagnostics: None,
@@ -183,11 +184,14 @@ pub(super) async fn pattern_edit(
     struct PatternOutput {
         #[serde(skip_serializing_if = "Option::is_none")]
         preview_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        syntax_error: Option<PositionOutput>,
         #[serde(flatten)]
         section: Section<EditOutput>,
     }
     app.output.print_success(PatternOutput {
         preview_id,
+        syntax_error: syntax_error_made(&abs_path, &doc.content, &new_content),
         section,
     });
     finish(app, &abs_path, dry_run).await;

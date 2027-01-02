@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use super::lsp::DiagnosticOutput;
-use super::{LocationOutput, Section};
+use super::{LocationOutput, PositionOutput, Section};
 
 /// The one output shape every `edit` subcommand emits. One splice, one
 /// record: symbol-targeted operations carry `target_*`; pattern
@@ -31,6 +31,10 @@ pub struct EditOutput {
     pub preview: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview_id: Option<String>,
+    /// Where the file as edited first reads as a syntax error, when it held none
+    /// before. A pattern says it once for the file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub syntax_error: Option<PositionOutput>,
     /// `delete` only: references outside the deleted span that would
     /// dangle, at their positions in the file as the response leaves it, so
     /// an applied delete's same-file references below the span move up by

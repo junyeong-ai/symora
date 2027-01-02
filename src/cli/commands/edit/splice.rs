@@ -7,10 +7,13 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::app::App;
-use crate::cli::response::{EditOutput, LineRange};
+use crate::cli::response::{EditOutput, LineRange, PositionOutput};
+use crate::models::symbol::Language;
 
 use super::EditPreview;
 use super::write::{validate_file_for_edit, write_file};
+
+pub(super) const BYTE_ORDER_MARK: &str = "\u{feff}";
 
 /// One planned, contiguous content change in line units: `removed`
 /// original lines starting at `at` are replaced by `new_lines`. Inserts
@@ -84,6 +87,20 @@ impl FileDocument {
         })
     }
 
+    /// The byte order mark the file opens with, if any, and its lines without it: it
+    /// stays ahead of whatever becomes the first.
+    fn unmarked(&self) -> (&'static str, Vec<String>) {
+        let mut lines = self.lines.clone();
+        let rest = (lines.first()).and_then(|first| first.strip_prefix(BYTE_ORDER_MARK));
+        match rest.map(str::to_string) {
+            Some(rest) => {
+                lines[0] = rest;
+                (BYTE_ORDER_MARK, lines)
+            }
+            None => ("", lines),
+        }
+    }
+
     fn render(&self, lines: &[String]) -> String {
         let mut out = lines.join(self.eol);
         if self.content.ends_with('\n') && !out.is_empty() {
@@ -110,7 +127,8 @@ impl FileDocument {
             });
         }
 
-        let new_content = self.render(&splice.apply(&self.lines));
+        let (mark, lines) = self.unmarked();
+        let new_content = format!("{mark}{}", self.render(&splice.apply(&lines)));
         let bytes_changed = new_content.len() as i64 - self.content.len() as i64;
         let preview_id = guard.check(
             app.root(),
@@ -144,12 +162,24 @@ impl FileDocument {
             dry_run,
             preview,
             preview_id,
+            syntax_error: syntax_error_made(&self.file, &self.content, &new_content),
             dangling_references: None,
             references_status: None,
             diagnostics: None,
             caller_verification: None,
         })
     }
+}
+
+/// Where `after` first holds a syntax error that an edit of `before` made.
+pub(super) fn syntax_error_made(file: &Path, before: &str, after: &str) -> Option<PositionOutput> {
+    let language = Language::from_path(file);
+    let (line, column) = crate::infra::ast::syntax_error_made(before, after, language)?;
+    Some(PositionOutput {
+        line,
+        column,
+        degraded_column: None,
+    })
 }
 
 pub(super) fn to_lines(text: &str) -> Vec<String> {

@@ -1564,6 +1564,63 @@ fn a_delete_names_every_line_it_takes() {
     }
 }
 
+/// A byte order mark is no code beside the first declaration, and stays ahead of
+/// whatever an edit puts there. What an edit leaves unreadable is placed.
+#[test]
+fn an_edit_of_a_first_line_keeps_the_mark_a_file_opens_with() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("m.py");
+    std::fs::create_dir(dir.path().join(".symora")).unwrap();
+    std::fs::write(
+        dir.path().join(".symora/config.toml"),
+        "[lsp.servers.python]\ncommand = \"/nonexistent/ty\"\n",
+    )
+    .unwrap();
+    let edited = |args: &[&str]| {
+        std::fs::write(&file, "\u{feff}class A:\n    def run(self): ...\n").unwrap();
+        let answer = json_ok(dir.path(), args);
+        (answer, std::fs::read_to_string(&file).unwrap())
+    };
+    let replace = [
+        "edit",
+        "replace-body",
+        "m.py",
+        "--symbol",
+        "A",
+        "--body",
+        "A = 1",
+    ];
+    let (answer, source) = edited(&replace);
+    assert_eq!(source, "\u{feff}A = 1\n");
+    assert!(answer.get("syntax_error").is_none(), "{answer}");
+    let insert = [
+        "edit",
+        "insert-before",
+        "m.py",
+        "--symbol",
+        "A",
+        "--code",
+        "B = 1",
+    ];
+    let (_, source) = edited(&insert);
+    assert!(source.starts_with("\u{feff}B = 1\nclass A:\n"), "{source}");
+
+    let (answer, _) = edited(&["edit", "delete", "m.py", "--symbol", "A/run"]);
+    assert_eq!(answer["syntax_error"]["line"], 1, "{answer}");
+    let pattern = "(function_definition) @f";
+    let edit = [
+        "edit",
+        "pattern",
+        "m.py",
+        "--lang",
+        "python",
+        "--pattern",
+        pattern,
+    ];
+    let (answer, _) = edited(&[&edit[..], &["--text", "def ("]].concat());
+    assert_eq!(answer["syntax_error"]["line"], 2, "{answer}");
+}
+
 /// A statement that declares several names is the whole declaration of
 /// each: both names are listed, a line of the statement changed both, a
 /// declaration inserted after one goes after the statement, a whole-line
