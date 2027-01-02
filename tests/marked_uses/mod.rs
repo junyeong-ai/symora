@@ -286,14 +286,21 @@ fn compare_at_uses(session: &Session, sample: &Sample) -> Vec<String> {
     wrong
 }
 
-/// Which functions marked to call a name do not list it among what they call.
+/// Which functions marked to call a name do not list it among what they call, or
+/// what it overrides where their line marks that as used.
 fn compare_callees(session: &Session, sample: &Sample) -> Vec<String> {
     let mut wrong = Vec::new();
-    for (name, marked) in sample.marked() {
+    let all = sample.marked();
+    for (name, marked) in &all {
         // A module begins at its first line, and calls nothing as a function.
-        for (file, line) in marked.callers.iter().filter(|(_, line)| *line > 1) {
+        for at @ (file, line) in marked.callers.iter().filter(|(_, line)| *line > 1) {
             let asked = session.ask(&["callees", &format!("{file}:{line}"), "--limit", "99"]);
-            if asked["error"].is_object() || lines_of(&asked).is_disjoint(&marked.declared) {
+            let named = all.iter().filter(|(other, marked)| {
+                word_of(other) == word_of(name) && marked.named.contains(at)
+            });
+            let declared = named.flat_map(|(_, marked)| &marked.declared);
+            let declared: Lines = declared.chain(&marked.declared).cloned().collect();
+            if asked["error"].is_object() || lines_of(&asked).is_disjoint(&declared) {
                 let text = sample.files[file].lines().nth(*line as usize - 1).unwrap();
                 wrong.push(format!("callees of {file}:{line} lack `{name}`: {text}"));
             }

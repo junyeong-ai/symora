@@ -3,8 +3,8 @@ using shop::total; // =total
 namespace eng = shop;
 using Thing = shop::Item; // =Item
 static int hidden() { return 1; } // !hidden
-int use(const shop::Saver& s) { return s.save(); } // =Saver =save =Disk.save
-int main() { // >TWICE
+int use(const shop::Saver& s) { return s.save(); } // =Saver =save =Disk.save >Disk.save
+int main() { // >TWICE >Disk.save
   total(1); // =total
   shop::total(1, 2); // =total
   eng::total(1); // =total

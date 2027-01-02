@@ -100,10 +100,6 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
         true => None,
         false => Some(app.lsp.incoming_calls(&anchor.file, line, column).await),
     };
-    let given = match &hierarchy {
-        Some(Ok(_)) => Given::Callers,
-        _ => Given::DerivedCallers,
-    };
     let (mut callers, indexing, left_out, mut derived) = match hierarchy {
         Some(Ok(calls)) => (calls.data, calls.indexing, calls.left_out, false),
         // A transient error surfaces as an error, never as a silently
@@ -184,7 +180,9 @@ pub async fn execute(args: CallersArgs, app: &App) -> Result<()> {
     }
     if let Some(symbol) = &anchor.symbol {
         let supertypes = Supertypes::new(app.lsp.as_ref(), ctx.root());
-        let row = supertypes.uncounted(&anchor.file, symbol, given).await;
+        let row = supertypes
+            .uncounted(&anchor.file, symbol, Given::Callers)
+            .await;
         hints.extend(supertypes.hints(&[row]));
     }
     hints.extend(outside.hint());

@@ -159,7 +159,7 @@ async fn call_hierarchy(
                         .collect();
                     // A hierarchy leaves functions out with nothing to say so: tsc's
                     // (7.1.2) one without a name, as `{ start: () => 1 }` holds, and
-                    // one asked about at an overload, and clangd's every macro.
+                    // one asked about at an overload.
                     if callers.is_empty() && (refused || counts_calls_alone(language)) {
                         let answered = references(&client, &file, position, false).await?;
                         add_callers(&mut callers, &answered, true, &mut conv);
@@ -169,8 +169,10 @@ async fn call_hierarchy(
                         let answered = references(&client, &file, position, false).await?;
                         let more = beyond(&client, &declared, &answered).await?;
                         // rust-analyzer's references count the functions a
-                        // `#[cfg]` keeps out of its build, and its hierarchy none.
-                        if language == Language::Rust {
+                        // `#[cfg]` keeps out of its build, and clangd's the calls of an
+                        // override through what it overrides. Their hierarchies hold
+                        // none of them.
+                        if matches!(language, Language::Rust | Language::Cpp) {
                             add_callers(&mut callers, &answered, calls_alone, &mut conv);
                         }
                         add_callers(&mut callers, &more.uses, calls_alone, &mut conv);

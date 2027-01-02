@@ -60,29 +60,25 @@ pub(crate) struct Above {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Given {
     References,
-    /// Callers read off the references.
-    DerivedCallers,
-    /// Callers from the server's call hierarchy.
     Callers,
     ReferencesAndCallers,
 }
 
 impl Given {
-    /// Which part leaves out the uses made through a supertype. tsc's answers
-    /// hold them. So do clangd's references to a member, and its call hierarchy
-    /// does not.
+    /// Which part leaves out the uses made through a supertype; `None` where the
+    /// language's server counts them among the member's own, as tsc and clangd do.
     fn short(self, language: Language) -> Option<&'static str> {
-        if matches!(language, Language::TypeScript | Language::JavaScript) {
+        if matches!(
+            language,
+            Language::TypeScript | Language::JavaScript | Language::Cpp
+        ) {
             return None;
         }
-        match (self, language == Language::Cpp) {
-            (Self::References | Self::DerivedCallers, true) => None,
-            (Self::References, false) => Some("references"),
-            (Self::ReferencesAndCallers, false) => Some("references and callers"),
-            (Self::ReferencesAndCallers, true) | (Self::DerivedCallers | Self::Callers, _) => {
-                Some("callers")
-            }
-        }
+        Some(match self {
+            Self::References => "references",
+            Self::Callers => "callers",
+            Self::ReferencesAndCallers => "references and callers",
+        })
     }
 }
 
@@ -692,34 +688,6 @@ mod tests {
         assert!(!supertypes.protocols.initialized());
     }
 
-    /// clangd counts a use through a supertype among the references, and
-    /// leaves it out of the call hierarchy alone.
-    #[tokio::test]
-    async fn what_the_server_counts_is_not_named() {
-        let project = Project::new(&[(
-            "a.cpp",
-            "struct Saver { virtual bool save(); };\nstruct Store : Saver { bool save(); };\n",
-        )])
-        .class("a.cpp", ("Saver", 1, 8), &[("save", 1, 29)])
-        .class("a.cpp", ("Store", 2, 8), &[("save", 2, 29)])
-        .defines(("a.cpp", 2, 16), ("a.cpp", 1, 8));
-        for (given, short) in [
-            (Given::References, None),
-            (Given::DerivedCallers, None),
-            (Given::Callers, Some("callers")),
-            (Given::ReferencesAndCallers, Some("callers")),
-        ] {
-            let above = project.above_from("a.cpp", "Store", "save", given).await;
-            let named: &[&str] = if short.is_some() {
-                &["Saver/save"]
-            } else {
-                &[]
-            };
-            assert_eq!(paths(&above), named, "{given:?}");
-            assert_eq!(above.short, short.unwrap_or_default(), "{given:?}");
-        }
-    }
-
     /// One supertype's declaration is named once for all the members under it
     /// and listed by a command that runs as printed; several are named with
     /// where to ask; a lookup that failed says what it leaves unknown rather
@@ -739,7 +707,7 @@ mod tests {
 
         for (given, short, command) in [
             (Given::References, "references", "refs"),
-            (Given::DerivedCallers, "callers", "callers"),
+            (Given::Callers, "callers", "callers"),
             (
                 Given::ReferencesAndCallers,
                 "references and callers",
