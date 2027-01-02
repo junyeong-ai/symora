@@ -32,6 +32,7 @@ use super::position::PositionConverter;
 use super::projects::{definitions, files_matching, references};
 use super::qualified::uses_by_qualifier;
 use super::specializations::{is_primary_template, uses_of_specializations};
+use super::stubs::declared_beside;
 use super::unresolved::importing_unresolved;
 use super::using_declarations::{uses_by_typedef, uses_by_using};
 
@@ -40,8 +41,8 @@ pub(super) struct Declared {
     pub at: Location,
     /// Its other declarations: in C and C++ that of a class declared ahead of its
     /// definition, where clangd leads from either to the other and from a use to the
-    /// definition, and in Python those of [`declared_as_one_with`] and of the parameters
-    /// of an overloaded function.
+    /// definition, and in Python those of [`declared_as_one_with`], of the parameters
+    /// of an overloaded function and of a stub ([`declared_beside`]).
     others: Vec<Location>,
     pub name: String,
 }
@@ -97,6 +98,7 @@ impl Declared {
                 let in_file = |(line, column)| Location::point(at.file.clone(), line, column);
                 let mut others = declared_as_one_with(client, &at, &content, &name).await?;
                 others.extend(overloads.map(in_file));
+                others.extend(declared_beside(&at, &content, &name).await);
                 others
             }
             _ => Vec::new(),
@@ -161,8 +163,8 @@ pub(super) async fn add_by_name(
     declared: &Declared,
     known: &mut Vec<LspLocation>,
 ) -> Result<Vec<LeftOut>, LspError> {
-    if declared.language() == Language::Python {
-        for at in &declared.others {
+    if declared.language() == Language::Python && !declared.others.is_empty() {
+        for at in declared.places() {
             let content = tokio::fs::read_to_string(&at.file).await?;
             let encoding = client.position_encoding().await;
             let position = to_lsp_position(at.line, at.column, &content, encoding);

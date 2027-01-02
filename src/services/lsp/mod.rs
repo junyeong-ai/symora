@@ -16,6 +16,7 @@ mod qualified;
 mod rename;
 mod service;
 mod specializations;
+mod stubs;
 mod surroundings;
 mod symbols;
 mod traces;

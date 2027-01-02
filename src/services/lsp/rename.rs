@@ -173,7 +173,7 @@ pub(super) async fn rename(
                 let at = (line, column);
                 // An alias is renamed where it is written alone.
                 if let Some(declared) = Declared::at(&client, &file, &content, at).await?
-                    && renamed.edits(&declared.at)
+                    && declared.places().any(|at| renamed.edits(at))
                 {
                     let mut known = references(&client, &file, position, true).await?;
                     for other in elsewhere(&client, &declared, &known).await? {

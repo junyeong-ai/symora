@@ -73,12 +73,17 @@ impl SurroundingsLspService {
         (file, line, column): (&Path, u32, u32),
         mut answer: Indexed<T>,
         named: BTreeSet<PathBuf>,
-    ) -> Result<Indexed<T>, LspError> {
+    ) -> Indexed<T> {
         let mut files = named;
         let definition = match self.inner.goto_definition(file, line, column).await {
             Ok(definition) => definition.data,
             Err(error) if error.is_unsupported() => None,
-            Err(error) => return Err(error),
+            // The answer stands, and which files outside it leaves out is not known.
+            Err(error) => {
+                tracing::warn!("what is asked about is not placed: {error}");
+                answer.indexing = answer.indexing.max(Some(IndexingDegradation::Partial));
+                return answer;
+            }
         };
         let asked = || Location::point(file.to_path_buf(), line, column);
         let declared = definition.map_or_else(asked, |definition| definition.location);
@@ -101,7 +106,7 @@ impl SurroundingsLspService {
                 },
             });
         }
-        Ok(answer.leaving_out(left_out))
+        answer.leaving_out(left_out)
     }
 
     /// The files outside the root that may use what is declared at `at`.
@@ -184,8 +189,7 @@ impl LspService for SurroundingsLspService {
         column: u32,
     ) -> Result<Indexed<Vec<Location>>, LspError> {
         let answer = self.inner.find_references(file, line, column).await?;
-        self.told((file, line, column), answer, BTreeSet::new())
-            .await
+        Ok((self.told((file, line, column), answer, BTreeSet::new())).await)
     }
 
     async fn goto_definition(
@@ -213,8 +217,7 @@ impl LspService for SurroundingsLspService {
         column: u32,
     ) -> Result<Indexed<Vec<Location>>, LspError> {
         let answer = self.inner.find_implementations(file, line, column).await?;
-        self.told((file, line, column), answer, BTreeSet::new())
-            .await
+        Ok((self.told((file, line, column), answer, BTreeSet::new())).await)
     }
 
     async fn hover(
@@ -256,7 +259,7 @@ impl LspService for SurroundingsLspService {
                 .changes
                 .retain(|change| !named.contains(&change.file));
         }
-        self.told((file, line, column), answer, named).await
+        Ok(self.told((file, line, column), answer, named).await)
     }
 
     async fn incoming_calls(
@@ -266,8 +269,7 @@ impl LspService for SurroundingsLspService {
         column: u32,
     ) -> Result<Indexed<Vec<CallHierarchyItem>>, LspError> {
         let answer = self.inner.incoming_calls(file, line, column).await?;
-        self.told((file, line, column), answer, BTreeSet::new())
-            .await
+        Ok((self.told((file, line, column), answer, BTreeSet::new())).await)
     }
 
     async fn outgoing_calls(

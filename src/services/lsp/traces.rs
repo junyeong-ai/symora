@@ -5,8 +5,9 @@ use std::path::Path;
 
 use crate::infra::ast::{
     Holder, holder_of, identifier_at, is_identifier_char, module_export, module_name,
-    names_of_module,
+    names_of_module, star_of,
 };
+use crate::infra::cargo_workspaces::crate_name;
 use crate::models::symbol::{Language, Location, Symbol};
 use crate::services::source_scan::spells_identifier;
 use crate::services::symbols::SymbolExtractor;
@@ -39,7 +40,15 @@ impl Traces {
                     _ => true,
                 }
         };
-        let is_listed = || symbols.iter().any(|symbol| symbol.location.is_at(at));
+        // Of a declaration listed, and not of a parameter or a local.
+        let may_be_visible = || {
+            let listed = symbols.iter().find(|symbol| symbol.location.is_at(at));
+            listed.is_some_and(|symbol| {
+                let visibility = SymbolExtractor::shared()
+                    .declaration_visibility(&at.file, content, language, symbol);
+                visibility != Some(false)
+            })
+        };
         let mut spelled = vec![name.clone()];
         let mut imported: BTreeSet<String> = match language {
             Language::Python => [module_name(&at.file)].into(),
@@ -58,15 +67,20 @@ impl Traces {
                 ]
                 .into()
             }
-            Language::Rust => [module_name(&at.file)].into(),
+            Language::Rust => (crate_name(&at.file).into_iter())
+                .map(|name| star_of(&name))
+                .chain([module_name(&at.file)])
+                .collect(),
             _ => return None,
         };
+        if language == Language::Python {
+            let path = at.file.with_extension("");
+            let steps = path.components().map(|step| step.as_os_str());
+            imported.extend(steps.map(|step| star_of(&step.to_string_lossy())));
+        }
         let is_alone = match (language, holder_of(content, language, place)) {
-            (Language::Go, _) => {
-                let is_shared = name.starts_with(char::is_uppercase) && is_listed();
-                return is_shared.then_some(Self { spelled, imported });
-            }
-            (Language::Rust, _) if !is_listed() => return None,
+            (Language::Go | Language::Rust, _) if !may_be_visible() => return None,
+            (Language::Go, _) => return Some(Self { spelled, imported }),
             (Language::Rust, _) => false,
             (_, Some(Holder::Body)) => return None,
             (_, Some(Holder::Module)) => true,
@@ -106,5 +120,32 @@ impl Traces {
         self.spelled
             .iter()
             .all(|name| spells_identifier(text, name))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn what_another_crate_cannot_name_leaves_no_trace() {
+        let root = tempfile::tempdir().unwrap();
+        let manifest = "[package]\nname = \"my-core\"\n";
+        std::fs::write(root.path().join("Cargo.toml"), manifest).unwrap();
+        let file = root.path().join("src/order.rs");
+        let content = "pub struct Order;\nfn parse() {}\npub(crate) fn own() {}\n\
+                       pub fn made() {}\nimpl Clone for Order {\n    fn clone(&self) -> Self {}\n}\n";
+        let traces =
+            |line, column| Traces::of(&Location::point(file.clone(), line, column), content);
+        for hidden in [(2, 4), (3, 15)] {
+            assert!(traces(hidden.0, hidden.1).is_none(), "{hidden:?}");
+        }
+        for (line, column, name) in [(4, 8, "made"), (6, 8, "clone")] {
+            let traces = traces(line, column).expect(name);
+            assert_eq!(traces.spelled, [name]);
+            for word in ["order", "Order", "my_core.*"] {
+                assert!(traces.imported.contains(word), "{word}");
+            }
+        }
     }
 }

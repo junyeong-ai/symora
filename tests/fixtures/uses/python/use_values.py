@@ -30,6 +30,10 @@ def later(job, *given, **options):
     return job(*given, **options)
 
 
+def queue(pool, job):
+    return pool.submit(job, urgency=1)  # ~submit ~urgency
+
+
 def g(a: "Thing") -> Thing:  # @Item
     return a
 

@@ -63,9 +63,9 @@ impl HeldProjects {
     /// an extension.
     pub(super) fn note(&self, changes: &[FileChange]) {
         let concerns = |change: &FileChange| match change.kind {
-            PathKind::File => has_extension(&change.path, &["json"]),
             PathKind::Directory => true,
-            PathKind::Unknown => change.path.extension().is_none(),
+            PathKind::Unknown if change.path.extension().is_none() => true,
+            PathKind::File | PathKind::Unknown => has_extension(&change.path, &["json"]),
         };
         if changes.iter().any(concerns) {
             self.outdate();

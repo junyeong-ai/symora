@@ -140,6 +140,11 @@ def boxed() -> Box[int]:  # !boxed =Box
     return Box()  # =Box
 
 
+class Pool:
+    def submit(self, job, urgency=0):  # !submit !urgency
+        return job
+
+
 class Meter:
     def __init__(self):
         self.level = 0  # !level +Dial.level

@@ -1005,6 +1005,47 @@ fn a_python_name_whose_declaration_stays_is_not_renamed() {
     assert_eq!(page["items"][0]["edit_count"], 2, "{page}");
 }
 
+/// A module and the stub beside it declare one thing, which runs by the one and is
+/// checked by the other. ty counts the uses for the stub alone, and renames the two apart.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_python_module_and_its_stub_are_renamed_as_one() {
+    require("ty");
+    let repo = repository(&[
+        (
+            "shop.py",
+            "class Box:\n    def weigh(self, unit): ...\n\n\ndef pay(amount): ...\n",
+        ),
+        (
+            "shop.pyi",
+            "def pay(amount: int) -> int: ...\nclass Box:\n    def weigh(self, unit: str) -> int: ...\n",
+        ),
+        (
+            "app.py",
+            "from shop import Box, pay\n\npay(amount=1)\nBox().weigh(unit=\"g\")\n",
+        ),
+    ]);
+    let session = Session::new("a_module_and_its_stub", repo.path());
+    for (places, edits) in [
+        (["shop.py:5:5", "shop.pyi:1:5", "app.py:3:1"], 2),
+        (["shop.py:5:9", "shop.pyi:1:9", "app.py:3:5"], 1),
+        (["shop.py:2:9", "shop.pyi:3:9", "app.py:4:7"], 1),
+    ] {
+        for at in places {
+            let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
+            let count = |file: &str| {
+                let items = page["items"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{at}: {page}"));
+                let edited = items.iter().find(|item| item["file"] == file);
+                edited.map_or(0, |item| item["edit_count"].as_u64().unwrap())
+            };
+            let counted = ["shop.py", "shop.pyi", "app.py"].map(count);
+            assert_eq!(counted, [1, 1, edits], "{at}: {page}");
+        }
+    }
+}
+
 /// A package the environment does not hold leads from the files that import it to
 /// nothing, and the configuration the hint names has their uses counted.
 #[test]
@@ -1022,6 +1063,12 @@ fn python_uses_behind_an_import_that_leads_to_nothing_are_told() {
             "from cart.shop import Order, settle\n\nOrder().pay()\nsettle(way=1)\n",
         ),
         ("other.py", "from missing import Order\n\nOrder().pay()\n"),
+        // A directory without an `__init__.py` is a package, which lies in no file.
+        ("rack/bins.py", "def make(): ...\n"),
+        (
+            "tools/own.py",
+            "from rack import bins\n\n\nclass Own:\n    def make(self): ...\n",
+        ),
         (
             "example.py",
             "\"\"\"Use it so::\n\n    from cart.shop import Order, settle\n    \
@@ -1047,6 +1094,10 @@ fn python_uses_behind_an_import_that_leads_to_nothing_are_told() {
         let refused = session.ask(&["rename", at, "renamed"]);
         assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
     }
+    let page = session.ask(&["refs", "rack/bins.py:1:5"]);
+    assert_eq!(page["count"], 0, "{page}");
+    assert!(page.get("indexing").is_none(), "{page}");
+
     let config = "[environment]\nroot = [\"./svc/src\"]\n";
     std::fs::write(repo.path().join("ty.toml"), config).unwrap();
     for at in places {
@@ -2268,9 +2319,10 @@ fn uses_outside_the_directory_of_a_command_are_told() {
             "py/shop/pricing.py",
             "def pay(): ...\n\n\nclass Box:\n    def weigh(self): ...\n\n\ndef lonely(): ...\n",
         ),
+        ("py/shop/__init__.py", "from .pricing import *\n"),
         (
             "scripts/run.py",
-            "from py.shop.pricing import Box, pay\n\npay()\nBox().weigh()\n",
+            "from py.shop import *\n\npay()\nBox().weigh()\n",
         ),
         ("scripts/own/a.py", "from .b import lonely\n\nlonely()\n"),
         ("scripts/own/b.py", "def lonely(): ...\n"),
@@ -2364,6 +2416,31 @@ fn uses_outside_the_directory_of_a_command_are_told() {
         let page = session.ask(&["refs", file, "--symbol", unused]);
         assert_eq!(page["count"], 0, "{page}");
         assert_ne!(page["indexing"], "partial", "{page}");
+    }
+}
+
+/// A configuration that is renamed away leaves the files it included to no project.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn tsc_uses_are_found_after_a_configuration_moves_away() {
+    require("tsc");
+    let config = "{\"compilerOptions\": {\"strict\": true}, \"include\": [\"*.ts\"]}\n";
+    let user = "import { pay } from \"../lib/a\";\npay();\n";
+    let repo = repository(&[
+        ("lib/tsconfig.json", config),
+        ("lib/a.ts", "export function pay() {}\n"),
+        ("app/tsconfig.json", config),
+        ("app/b.ts", user),
+        ("app/c.ts", user),
+    ]);
+    let session = Session::new("a_configuration_moves_away", repo.path());
+    for moved in [false, true] {
+        if moved {
+            let app = repo.path().join("app");
+            std::fs::rename(app.join("tsconfig.json"), app.join("off.bak")).unwrap();
+        }
+        let page = session.ask(&["refs", "lib/a.ts:1:17"]);
+        assert_eq!(page["count"], 4, "{page}");
     }
 }
 

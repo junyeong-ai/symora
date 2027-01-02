@@ -229,6 +229,9 @@ pub struct QualifiedName {
     /// Of a keyword, the last names of what its call is given and is a method of: one
     /// that is called in turn may be what takes it.
     pub beside: Vec<String>,
+    /// The name of what is called, where it is that of a function that hands the keyword
+    /// to the one it is given: another of that name takes it itself.
+    pub handed_on_by: Option<(u32, u32)>,
 }
 
 /// How the name at a position is reached through something else; `None` where it
@@ -339,6 +342,7 @@ fn member_taken(content: &str, name: Node) -> Option<QualifiedName> {
         through: Through::Unnamed,
         by: None,
         beside: Vec::new(),
+        handed_on_by: None,
     })
 }
 
@@ -389,6 +393,7 @@ fn qualified<'t>(content: &str, name: Node<'t>) -> Option<QualifiedName> {
                     through: Through::Unnamed,
                     by: None,
                     beside: Vec::new(),
+                    handed_on_by: None,
                 });
             }
             let object = parent.prev_named_sibling()?;
@@ -421,6 +426,9 @@ fn qualified<'t>(content: &str, name: Node<'t>) -> Option<QualifiedName> {
         through,
         by: by.map(text),
         beside: call.into_iter().flat_map(beside).map(text).collect(),
+        handed_on_by: call
+            .and_then(|call| hands_keywords_on(content, call))
+            .map(|callee| scalar_start(content, callee)),
     })
 }
 
@@ -431,13 +439,17 @@ fn keyword_of<'t>(content: &str, call: Node<'t>) -> (Form, Through, Option<Node<
         return (Form::Change, through(content, object), last_name(object));
     }
     let callee = call.child_by_field_name("function").and_then(python_callee);
-    let hands_on =
-        callee.is_some_and(|callee| HANDS_KEYWORDS_ON.contains(&&content[callee.byte_range()]));
     let given = given_first(call)
-        .filter(|_| hands_on)
+        .filter(|_| hands_keywords_on(content, call).is_some())
         .and_then(python_callee);
     let called = given.or(callee);
     (Form::Keyword, called_at(content, called), called)
+}
+
+/// What `call` calls, where its name is that of a function that hands its keywords on.
+fn hands_keywords_on<'t>(content: &str, call: Node<'t>) -> Option<Node<'t>> {
+    let callee = call.child_by_field_name("function").and_then(python_callee);
+    callee.filter(|callee| HANDS_KEYWORDS_ON.contains(&&content[callee.byte_range()]))
 }
 
 /// What the keyword is of that `string` names as a key of a dictionary which `call`

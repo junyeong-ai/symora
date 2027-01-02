@@ -15,7 +15,11 @@ enum SyntaxError {
 /// The first place (1-indexed line and Unicode-scalar column) where `after` holds a
 /// syntax error, if `before`, which it was edited from, holds none. What was told of a
 /// source that held one already could be of that, or of syntax its grammar is behind.
+/// None is told of C and C++, whose macros a grammar reads for errors.
 pub fn syntax_error_made(before: &str, after: &str, language: Language) -> Option<(u32, u32)> {
+    if language == Language::Cpp {
+        return None;
+    }
     let made = syntax_error(after, language)?;
     if syntax_error(before, language).is_some() {
         return None;
@@ -94,6 +98,7 @@ mod tests {
             python("class A:\n    \"\"\"Text.\"\"\"\n", None),
             rust("fn a() {\n    \"漢🦀\"; b();\n}\n", Some((2, 13))),
             rust("fn a( {}\n", None),
+            (Language::Cpp, "int a();\n", "API int a() NOEXCEPT;\n", None),
         ] {
             assert_eq!(syntax_error_made(before, after, language), at, "{after}");
         }

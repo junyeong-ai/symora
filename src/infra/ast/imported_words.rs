@@ -7,7 +7,8 @@ use super::{is_identifier_char, taken_of, words_of_module_imports, words_of_pyth
 use crate::models::symbol::Language;
 
 /// Every word of what `file` imports, or takes after a dot from that: names, and those
-/// of the modules and packages that hold them. Of what it imports by a relative path,
+/// of the modules and packages that hold them. What gives all it holds is told by
+/// [`star_of`]. Of what it imports by a relative path,
 /// only that of a module `within` a directory, where one is given. Empty in a language
 /// whose imports are not read.
 pub fn imported_words(file: &Path, content: &str, within: Option<&Path>) -> BTreeSet<String> {
@@ -22,6 +23,12 @@ pub fn imported_words(file: &Path, content: &str, within: Option<&Path>) -> BTre
     };
     words.extend(taken_of(content, &words));
     words
+}
+
+/// What stands for everything of the package or module `name` among [`imported_words`]:
+/// after `from shop import *` a file may use any name without importing it.
+pub fn star_of(name: &str) -> String {
+    format!("{name}.*")
 }
 
 /// Whether a module at `path` may give what one below `directory` declares: it lies
@@ -59,6 +66,11 @@ fn words_of_rust_paths(content: &str) -> BTreeSet<String> {
         let after = &after[..after.find(is_end).unwrap_or(after.len())];
         let named = after.split(|c| !is_identifier_char(c));
         words.extend(named.chain([&content[before..at]]).map(str::to_string));
+        if content[at + separator.len()..].starts_with('*') {
+            let path = content[..at].trim_end_matches(|c| is_identifier_char(c) || c == ':');
+            let path = &content[path.len()..at];
+            words.extend(path.split("::").next().map(star_of));
+        }
     }
     words
 }
@@ -79,8 +91,9 @@ mod tests {
             "a.py",
             "from shop.prices import (\n    pay,\n)\nimport shop\nshop.charge(own)\n",
             &["prices", "pay", "charge"],
-            &["own"],
+            &["own", "shop.*"],
         );
+        words("a.py", "from big.shop import *\n", &["shop.*"], &["big.*"]);
         words(
             "a.ts",
             "import { pay } from \"@acme/prices\";\nimport * as shop from \"shop\";\nshop.charge(own);\n",
@@ -97,8 +110,9 @@ mod tests {
             "a.rs",
             "use shop::{prices::Price, pay};\nfn own() { shop::charge(1); }\n",
             &["shop", "prices", "Price", "pay", "charge"],
-            &["own"],
+            &["own", "shop.*"],
         );
+        words("a.rs", "use shop::prices::*;\n", &["shop.*"], &["prices.*"]);
     }
 
     /// A relative path tells which module it is of.

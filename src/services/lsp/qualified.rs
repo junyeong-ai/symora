@@ -321,7 +321,9 @@ impl Question<'_> {
         if led.iter().any(|to| self.declared.is_at(to)) {
             return Ok(Reached::Asked);
         }
-        let is_by_name = self.by.is_some() && name.by.as_deref() == self.by;
+        let is_by_name = self.by.is_some()
+            && (name.by.as_deref() == self.by
+                || self.may_be_of_callee(file, content, name).await?);
         let may_be = led.is_empty()
             && match (self.owner, name.form) {
                 (Owner::Module, form) => form == Form::Attribute && is_by_name,
@@ -335,6 +337,24 @@ impl Question<'_> {
             true => Reached::Unknown,
             false => Reached::Other,
         })
+    }
+
+    /// Whether the keyword `name` may be one of what is called, which hands it on in the
+    /// library alone: that has the name asked about, and the server does not say what it is.
+    async fn may_be_of_callee(
+        &self,
+        file: &Path,
+        content: &str,
+        name: &QualifiedName,
+    ) -> Result<bool, LspError> {
+        let Some(at) = name.handed_on_by else {
+            return Ok(false);
+        };
+        if identifier_at(content, at) != self.by {
+            return Ok(false);
+        }
+        let named = named_by_server(self.client, DEFINITION, file, content, at).await?;
+        Ok(named.is_empty())
     }
 }
 

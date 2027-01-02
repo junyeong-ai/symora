@@ -88,21 +88,40 @@ pub(super) async fn importing_unresolved(
 /// nothing. An example in a docstring reads as an import, and leads nowhere either.
 async fn unresolved_among(client: &LspClient, alike: &[Import]) -> Result<Vec<PathBuf>, LspError> {
     let mut files = Vec::new();
-    for Import { file, at } in alike {
-        let Ok(content) = tokio::fs::read_to_string(file).await else {
+    for import in alike {
+        let Ok(content) = tokio::fs::read_to_string(&import.file).await else {
             continue;
         };
-        if files.is_empty() {
-            let named = named_by_server(client, DEFINITION, file, &content, *at).await?;
-            if !named.is_empty() {
-                return Ok(files);
-            }
+        if files.is_empty() && is_resolved(client, import, &content).await? {
+            return Ok(files);
         }
-        if PythonModule::read(&content).is_some_and(|module| module.is_imported_at(*at)) {
-            files.push(file.clone());
+        if PythonModule::read(&content).is_some_and(|module| module.is_imported_at(import.at)) {
+            files.push(import.file.clone());
         }
     }
     Ok(files)
+}
+
+/// Whether the server names where the module of `import` lies, or something taken of
+/// it: a directory without an `__init__.py` is a package that lies in no file.
+async fn is_resolved(client: &LspClient, import: &Import, content: &str) -> Result<bool, LspError> {
+    let taken = || {
+        let module = PythonModule::read(content);
+        module.map_or_else(Vec::new, |module| module.taken_by_import_at(import.at))
+    };
+    let leads = async |at| {
+        let named = named_by_server(client, DEFINITION, &import.file, content, at).await?;
+        Ok::<_, LspError>(!named.is_empty())
+    };
+    if leads(import.at).await? {
+        return Ok(true);
+    }
+    for at in taken() {
+        if leads(at).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the dotted `name` can be of the module at `path` or of a package that holds

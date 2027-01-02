@@ -12,7 +12,7 @@ use tree_sitter::{Node, Tree};
 
 use super::call_sites::{python_callee, scalar_start};
 use super::class_attributes::{ClassAttribute, attribute_at, attribute_of};
-use super::imported_words::may_lead_within;
+use super::imported_words::{may_lead_within, star_of};
 use super::supertypes::{WrittenName, parse};
 use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
@@ -111,6 +111,28 @@ impl<'a> PythonModule<'a> {
         });
         found.sort();
         found
+    }
+
+    /// Where the import that holds a position takes each name of a module.
+    pub fn taken_by_import_at(&self, (line, column): (u32, u32)) -> Vec<(u32, u32)> {
+        let at = LineStarts::new(self.content).byte(line, column);
+        let root = self.tree.root_node();
+        let name = at.and_then(|at| root.named_descendant_for_byte_range(at, at + 1));
+        let import = std::iter::successors(name, Node::parent)
+            .find(|node| node.kind() == "import_from_statement");
+        let Some(import) = import else {
+            return Vec::new();
+        };
+        let mut cursor = import.walk();
+        let taken = import.children_by_field_name("name", &mut cursor);
+        taken
+            .map(|name| {
+                scalar_start(
+                    self.content,
+                    name.child_by_field_name("name").unwrap_or(name),
+                )
+            })
+            .collect()
     }
 
     /// Whether what stands at a position is what an import takes, or a module it names.
@@ -291,6 +313,11 @@ impl<'a> ImportStatement<'a> {
         words.filter(|word| !word.is_empty())
     }
 
+    /// Whether it takes all that the module it names holds.
+    fn is_star(&self) -> bool {
+        self.code.iter().any(|code| code.trim_end().ends_with('*'))
+    }
+
     /// The modules it names by dotted names, each with the byte of the first line it
     /// starts at: the one it takes names from, or those it imports.
     fn modules(&self) -> Vec<(&'a str, usize)> {
@@ -348,17 +375,26 @@ pub fn words_of_python_imports(
     content: &str,
     within: Option<&Path>,
 ) -> BTreeSet<String> {
-    let leads_within = |statement: &ImportStatement| {
-        let module = statement.modules().first().map(|(name, _)| *name);
-        match (within, module.and_then(|name| relative_module(file, name))) {
-            (Some(within), Some(module)) => may_lead_within(&module, within),
-            _ => true,
+    let mut words = BTreeSet::new();
+    for statement in import_statements(content) {
+        let named = statement.modules().first().map_or("", |(name, _)| *name);
+        let module = relative_module(file, named);
+        if let (Some(within), Some(module)) = (within, &module)
+            && !may_lead_within(module, within)
+        {
+            continue;
         }
-    };
-    let statements = import_statements(content).into_iter().filter(leads_within);
-    statements
-        .flat_map(|statement| statement.words().map(str::to_string).collect::<Vec<_>>())
-        .collect()
+        words.extend(statement.words().map(str::to_string));
+        if statement.is_star() {
+            let of_path = module.as_deref().and_then(Path::file_name);
+            let last = of_path.map_or_else(
+                || named.rsplit('.').next().unwrap_or_default().into(),
+                |name| name.to_string_lossy(),
+            );
+            words.insert(star_of(&last));
+        }
+    }
+    words
 }
 
 /// The modules that the absolute imports of `content` that hold one of `names` are of,
@@ -369,11 +405,11 @@ pub fn python_modules_giving<'a>(
 ) -> Vec<(&'a str, (u32, u32))> {
     let mut found = Vec::new();
     for statement in import_statements(content) {
-        if !statement.words().any(|word| names.contains(word)) {
-            continue;
-        }
+        let is_given = statement.words().any(|word| names.contains(word));
         for (module, at) in statement.modules() {
-            if !module.starts_with('.') {
+            let last = module.rsplit('.').next().unwrap_or_default();
+            let is_star = statement.is_star() && names.contains(&star_of(last));
+            if (is_given || is_star) && !module.starts_with('.') {
                 let last = at + module.rfind('.').map_or(0, |dot| dot + 1);
                 let column = statement.code[0][..last].chars().count() as u32 + 1;
                 found.push((module, (statement.line, column)));

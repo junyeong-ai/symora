@@ -61,11 +61,10 @@ impl PackageImports {
     /// What an editor wrote a file by way of is gone too, and has an extension.
     pub(super) fn note(&self, changes: &[FileChange]) {
         let leads_elsewhere = |change: &FileChange| match change.kind {
-            PathKind::File => has_extension(&change.path, &["json"]),
             PathKind::Directory => true,
-            PathKind::Unknown => {
-                change.path.extension().is_none() || is_package_place(&change.path)
-            }
+            PathKind::Unknown if change.path.extension().is_none() => true,
+            PathKind::Unknown if is_package_place(&change.path) => true,
+            PathKind::File | PathKind::Unknown => has_extension(&change.path, &["json"]),
         };
         if changes.iter().any(leads_elsewhere) {
             self.resolutions.fetch_add(1, Ordering::AcqRel);
