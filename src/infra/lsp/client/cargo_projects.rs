@@ -26,6 +26,7 @@ use crate::infra::cargo_workspaces::{CargoWorkspace, CargoWorkspaces, MANIFEST, 
 use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER};
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::lsp::{IndexingDegradation, path_to_uri};
+use crate::models::symbol::Language;
 
 /// The most workspaces added to the one rust-analyzer finds by itself. Each
 /// has its own dependencies, which the server analyzes apart.
@@ -203,6 +204,13 @@ impl LspClient {
             crateless.extend(without.map(|(file, _)| file.clone()));
         }
         Ok(crateless)
+    }
+
+    /// Whether `file` is a Rust one in no crate the server reads, of which it says
+    /// nothing.
+    pub async fn reads_no_crate_with(&self, file: &Path) -> Result<bool, LspError> {
+        Ok(Language::from_path(file) == Language::Rust
+            && !self.in_no_crate(vec![file.to_path_buf()]).await?.is_empty())
     }
 
     /// The manifest of the package `file` is in, as the server names it.

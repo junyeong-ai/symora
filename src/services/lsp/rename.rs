@@ -145,11 +145,19 @@ pub(super) async fn rename(
                     give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
                 let indexing = client.indexing_query(waited.max(given.degradation()));
-                let result = request_rename(&client, &file, position, &new_name)
-                    .await
-                    .map_err(|err| {
-                        unsupported_if_unimplemented(err, &manager, &file, LspFeature::Rename)
-                    })?;
+                let result = request_rename(&client, &file, position, &new_name).await;
+                let is_refused = matches!(result, Err(LspError::ServerError { .. }));
+                if is_refused && waited.is_none() && client.reads_no_crate_with(&file).await? {
+                    return Err(LspError::UnsupportedEdit(
+                        "The language server reads the file in no crate, as where a `#[cfg(…)]` \
+                         leaves its module out of this build or none declares it, so it renames \
+                         nothing there. Nothing was changed"
+                            .to_string(),
+                    ));
+                }
+                let result = result.map_err(|err| {
+                    unsupported_if_unimplemented(err, &manager, &file, LspFeature::Rename)
+                })?;
                 let snapshots = client.validate_workspace_edit(&result).await?;
                 verify_workspace_edit_target(&file, expected_hash, &snapshots)?;
                 if result.is_null() {

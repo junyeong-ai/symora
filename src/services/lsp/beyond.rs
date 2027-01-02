@@ -60,8 +60,13 @@ impl Declared {
             return Ok(None);
         }
         let named = definitions(client, file, content, at).await?;
-        let Some(at) = named.into_iter().next() else {
-            return Ok(None);
+        let at = match named.into_iter().next() {
+            Some(at) => at,
+            // In a file of no crate rust-analyzer names not even what is declared there.
+            None if client.reads_no_crate_with(file).await? => {
+                Location::point(file.to_path_buf(), at.0, at.1)
+            }
+            None => return Ok(None),
         };
         let Ok(content) = tokio::fs::read_to_string(&at.file).await else {
             return Ok(None);
@@ -260,7 +265,7 @@ async fn spelling_in_no_crate(
     let mut sources = FileFilter::for_paths(client.root(), packages)
         .discover_files(Language::Rust.extensions())
         .files;
-    sources.retain(|file| !read.contains(file) && *file != declared.at.file);
+    sources.retain(|file| !read.contains(file));
     let name = declared.name.clone();
     let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await;
     let names = BTreeSet::from([declared.name.clone()]);

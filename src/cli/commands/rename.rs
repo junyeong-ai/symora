@@ -292,6 +292,10 @@ fn refused_by_server(error: LspError, file: &str, loc: &ParsedLocation) -> Outpu
                 shell_arg(&format!("{file}:{}:{}", loc.line, loc.column))
             ))
         }
+        LspError::UnsupportedEdit(_) => classified.with_hint(format!(
+            "The places and files that spell the name: symora refs -- {}",
+            shell_arg(&format!("{file}:{}:{}", loc.line, loc.column))
+        )),
         _ => classified,
     }
 }

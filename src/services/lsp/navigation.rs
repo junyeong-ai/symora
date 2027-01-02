@@ -64,10 +64,6 @@ pub(super) async fn find_references(
                         )
                     })?;
 
-                if result.is_null() {
-                    return Ok(indexing.finish(Vec::new()).leaving_out(given.left_out));
-                }
-
                 let mut locations = parse_location_response(result)?;
                 let at = (line, column);
                 if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
