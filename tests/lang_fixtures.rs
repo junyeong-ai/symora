@@ -906,6 +906,32 @@ fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
     assert!(alone.contains("symora rename -- 'a.py:23:9'"), "{alone}");
 }
 
+/// What reads an attribute by a string made elsewhere cannot be told, so a rename says
+/// where its name stays as one: alone in a file it edits, or at the end of a path.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_string_that_keeps_the_old_name_of_a_python_rename_is_told() {
+    require("ty");
+    let repo = repository(&[
+        (
+            "node.py",
+            "class Node:\n    fields = (\"left\", \"right\")\n    left: int = 1\n",
+        ),
+        ("other.py", "sides = [\"left\"]\n"),
+        (
+            "test_node.py",
+            "patch(\"node.Node.left\", 2)\npatch(\"other.left\", 2)\n",
+        ),
+    ]);
+    let session = Session::new("a_string_that_keeps_the_old_name", repo.path());
+    let page = session.ask(&["rename", "node.py:3:5", "first", "--dry-run"]);
+    let hints = page["hints"].to_string();
+    assert!(
+        hints.contains("2 string(s) keep the old name: node.py:2, test_node.py:1."),
+        "{page}"
+    );
+}
+
 /// ty assumes no operating system where it is asked about symbols, so a use on
 /// another one is counted. A name declared for each system is then any of them
 /// at once, which a check of the project does not say and a diagnosis must not.

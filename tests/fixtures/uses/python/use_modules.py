@@ -17,7 +17,8 @@ root.grand_total([1])  # @total
 grand_total([1])  # @total
 again([1])  # @total
 importlib.import_module("pkg.core").total([1])  # =total
-getattr(pc, "total")([1])  # ?total
+getattr(pc, "total")([1])  # =total
+kinds = {"total": 1}  # ?total
 
 
 def local():

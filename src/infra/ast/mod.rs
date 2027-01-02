@@ -24,7 +24,7 @@ pub use line_starts::LineStarts;
 pub use module_exports::{module_export, name_given_to};
 pub use module_imports::{ModuleImport, imports_name, module_imports, names_in};
 pub use names::can_hold_name;
-pub use python_exports::{PythonModule, words_of_imports};
+pub use python_exports::{PythonModule, module_name, words_of_imports};
 pub use qualified_names::{
     Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify, parameter_of,
     qualified_at, qualified_names,

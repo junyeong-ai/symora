@@ -6,6 +6,7 @@
 //! checker refusing the other or `case Order(total)` matching nothing.
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use tree_sitter::{Node, Tree};
 
@@ -33,6 +34,15 @@ const TAKES_ITS_OWN_NAME: [&str; 13] = [
     "Flag",
     "IntFlag",
 ];
+
+/// The name the module that `file` is is imported by: a package's is its directory's.
+pub fn module_name(file: &Path) -> String {
+    let named = match file.file_stem() {
+        Some(stem) if stem == "__init__" => file.parent().and_then(Path::file_name),
+        stem => stem,
+    };
+    named.unwrap_or_default().to_string_lossy().into_owned()
+}
 
 /// A module's globals and what it lists of them.
 pub struct PythonModule<'a> {
@@ -206,6 +216,21 @@ impl<'a> PythonModule<'a> {
                 .then(|| WrittenName::of(self.content, given))
         });
         repeated.collect()
+    }
+
+    /// Where the text of each string that `is_wanted` starts.
+    pub fn strings(&self, is_wanted: impl Fn(&str) -> bool) -> Vec<(u32, u32)> {
+        let mut found = Vec::new();
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "string_content" && is_wanted(&self.content[node.byte_range()]) {
+                found.push(scalar_start(self.content, node));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        found.sort();
+        found
     }
 
     fn match_argument(&self, attribute: &ClassAttribute) -> Option<WrittenName> {

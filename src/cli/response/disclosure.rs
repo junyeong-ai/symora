@@ -596,8 +596,17 @@ impl RowFailure {
 /// nobody reads to the end is a hint that names nothing. Enough of them to act
 /// on, then the count of the rest.
 pub fn name_some(paths: &[String]) -> String {
-    const NAMED: usize = 3;
-    let named = paths.iter().take(NAMED).cloned().collect::<Vec<_>>();
+    name_up_to(3, paths)
+}
+
+/// [`name_some`] of paths that an agent is to look at each of, where a count says
+/// nothing of which the rest are.
+pub fn name_to_look_at(paths: &[String]) -> String {
+    name_up_to(10, paths)
+}
+
+fn name_up_to(most: usize, paths: &[String]) -> String {
+    let named = paths.iter().take(most).cloned().collect::<Vec<_>>();
     match paths.len().saturating_sub(named.len()) {
         0 => named.join(", "),
         rest => format!("{} and {rest} more", named.join(", ")),

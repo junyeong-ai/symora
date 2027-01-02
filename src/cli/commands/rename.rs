@@ -14,7 +14,7 @@ use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
 use crate::cli::overrides::{Family, declared_in_family, family_of, parameters_in_family};
 use crate::cli::python_members::{Qualifier, qualifier_among};
-use crate::cli::response::disclosure::name_some;
+use crate::cli::response::disclosure::{name_some, name_to_look_at};
 use crate::cli::response::{Cutting, FileChangeOutput, LocationOutput, Section};
 use crate::cli::utils::{
     self, SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
@@ -24,8 +24,9 @@ use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
     Holder, PythonModule, WrittenName, attribute_at, can_hold_name, declared_in_package_too,
-    holder_of, identifier_at, imports_name,
+    holder_of, identifier_at, imports_name, module_name,
 };
+use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
@@ -425,6 +426,8 @@ async fn whole_rename(
     }
     if renamed.edits(&declared) {
         kept.extend(kept_alternatives(app, renamed, &places, name, new_name).await?);
+        let class = attribute_at(&content, at).map(|attribute| attribute.class.name);
+        kept.extend(kept_strings(app.root(), renamed, name, class));
     }
     Ok((answer, kept))
 }
@@ -442,6 +445,64 @@ fn repeated_names(places: &[Location]) -> Vec<(PathBuf, WrittenName)> {
         repeated.extend(names.map(|name| (file.clone(), name)));
     }
     repeated
+}
+
+/// A hint of the strings that keep the old name and may stand for what was renamed:
+/// one that is the name, in a file that is edited, and one that ends a path to it
+/// through its `class` or a module that holds it, as `"shop.orders.make"` in `patch`.
+/// What the program does with a string is not known.
+fn kept_strings(
+    root: &Path,
+    renamed: &RenameResult,
+    old_name: &str,
+    class: Option<String>,
+) -> Option<String> {
+    let edited: BTreeSet<&Path> = (renamed.changes.iter())
+        .map(|change| change.file.as_path())
+        .collect();
+    let mut holders: BTreeSet<String> = edited.iter().map(|file| module_name(file)).collect();
+    holders.extend(class);
+    let strings_of = |file: &Path| {
+        let content = std::fs::read_to_string(file).unwrap_or_default();
+        let may_name = ['"', '\''].map(|quote| content.contains(&format!("{old_name}{quote}")));
+        let module = (may_name.contains(&true)).then(|| PythonModule::read(&content))??;
+        let strings = module.strings(|text| {
+            text.strip_suffix(old_name).is_some_and(|path| {
+                let holder = path
+                    .strip_suffix('.')
+                    .and_then(|path| path.rsplit('.').next());
+                path.is_empty() && edited.contains(file)
+                    || holder.is_some_and(|holder| holders.contains(holder))
+            })
+        });
+        let places = strings
+            .into_iter()
+            .map(|(line, column)| Location::point(file.to_path_buf(), line, column));
+        Some(places.filter(|at| !renamed.edits(at)).collect::<Vec<_>>())
+    };
+    let files = FileFilter::new(root)
+        .discover_files(Language::Python.extensions())
+        .files;
+    let shares = crate::infra::in_shares(&files, |share| {
+        share
+            .filter_map(|file| strings_of(file))
+            .flatten()
+            .collect::<Vec<_>>()
+    });
+    let mut kept: Vec<Location> = shares.into_iter().flatten().collect();
+    kept.sort_by(|one, other| (&one.file, one.line).cmp(&(&other.file, other.line)));
+    let shown = kept.iter().map(|at| {
+        let at = LocationOutput::from_location(at, root);
+        format!("{}:{}", at.file, at.line)
+    });
+    let shown: Vec<String> = shown.collect();
+    (!shown.is_empty()).then(|| {
+        format!(
+            "{} string(s) keep the old name: {}. Edit those that stand for what was renamed",
+            shown.len(),
+            name_to_look_at(&shown)
+        )
+    })
 }
 
 /// A hint of the declarations of `old_name` that one of the renamed `places` may

@@ -1,5 +1,5 @@
 //! The places where Python code reaches a name through something else: after a
-//! dot, or as a keyword.
+//! dot, as a keyword, or in the string that `getattr` is given with an object.
 
 use std::collections::BTreeSet;
 
@@ -13,6 +13,10 @@ use crate::models::symbol::Language;
 /// The functions that copy an object with the attributes their keywords name
 /// changed: of `dataclasses` and `copy`, and of `attrs`.
 const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
+
+/// The functions given an object and the name of one of its attributes: the
+/// builtins, `setattr` of `pytest`'s `monkeypatch` and `object` of `mock.patch`.
+const TAKES_AN_ATTRIBUTE: [&str; 5] = ["getattr", "hasattr", "setattr", "delattr", "object"];
 
 /// What holds a Python declaration, and so what it is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,7 +110,7 @@ pub enum Through {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Form {
-    /// `order.total`
+    /// `order.total`, or `getattr(order, "total")`
     Attribute,
     /// `Order(total=3)`
     Keyword,
@@ -146,7 +150,8 @@ pub fn qualified_names(content: &str, name: &str) -> Vec<QualifiedName> {
     let mut found = Vec::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
-        if node.kind() == "identifier" && &content[node.byte_range()] == name {
+        let is_name = matches!(node.kind(), "identifier" | "string_content");
+        if is_name && &content[node.byte_range()] == name {
             found.extend(qualified(content, node));
         }
         let mut cursor = node.walk();
@@ -166,6 +171,20 @@ fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
     let (form, through, by) = match parent.kind() {
         "attribute" if is_field("attribute") => {
             let object = parent.child_by_field_name("object")?;
+            (Form::Attribute, through(content, object), last_name(object))
+        }
+        "string" => {
+            let arguments = parent
+                .parent()
+                .filter(|node| node.kind() == "argument_list")?;
+            let callee = (arguments.parent()?)
+                .child_by_field_name("function")
+                .and_then(python_callee)?;
+            let object = parent.prev_named_sibling()?;
+            let is_second = object.prev_named_sibling().is_none();
+            if !is_second || !TAKES_AN_ATTRIBUTE.contains(&&content[callee.byte_range()]) {
+                return None;
+            }
             (Form::Attribute, through(content, object), last_name(object))
         }
         // A pattern writes `a.b` as an import does.
@@ -302,8 +321,9 @@ fn last_child(name: Node) -> Option<Node> {
 }
 
 /// Whether [`qualified_names`] may find `name` in `content`, told without parsing
-/// it: where a dot comes before it or a `=` after. Lines may end between the two,
-/// and a comment that ends one hides what it is, so next to one it may be either.
+/// it: where a dot comes before it or a `=` after, or it is all of a string. Lines may
+/// end between the two, and a comment that ends one hides what it is, so next to one
+/// it may be either.
 pub fn may_qualify(content: &str, name: &str) -> bool {
     let is_space = |c: char| c.is_whitespace() || c == '\\';
     content.match_indices(name).any(|(at, _)| {
@@ -312,7 +332,8 @@ pub fn may_qualify(content: &str, name: &str) -> bool {
         let after = content[at + name.len()..].trim_start_matches(is_space);
         let is_after_comment = before.len() < line
             && (before.rsplit('\n').next()).is_some_and(|above| above.contains('#'));
-        before.ends_with('.') || after.starts_with(['=', '#']) || is_after_comment
+        let is_string = before.ends_with(['"', '\'']) && after.starts_with(['"', '\'']);
+        before.ends_with('.') || after.starts_with(['=', '#']) || is_string || is_after_comment
     })
 }
 
@@ -473,6 +494,9 @@ copy.replace(C(1), price=1).price
 match x:
     case m.C(1, k=D(price=2)) if f(price=1): ...
     case a.price | a.price(): ...
+getattr(a.b, \"price\", None)
+mock.patch.object(C, 'price')
+getattr(\"price\", a, \"price\"); other(a, \"price\"); [a, \"price\"]
 ";
         let by = |name: &str| Some(name.to_string());
         let expected = [
@@ -490,6 +514,8 @@ match x:
             (12, Keyword, Class((12, 34)), by("f")),
             (13, Attribute, Value((13, 10)), by("a")),
             (13, Attribute, Value((13, 20)), by("a")),
+            (14, Attribute, Value((14, 11)), by("b")),
+            (15, Attribute, Value((15, 19)), by("C")),
         ];
         assert_eq!(reached(content), expected);
     }
@@ -539,15 +565,14 @@ def four(self): self.price
             ("f(x.  # why\n  price)\n", (2, 3)),
             ("f(price  # why\n  =1)\n", (1, 3)),
             ("f(price\n  =1)\n", (1, 3)),
+            ("getattr(x, \"price\")\n", (1, 13)),
         ] {
             let found = qualified_names(source, "price");
             let places: Vec<(u32, u32)> = found.iter().map(|found| found.at).collect();
             assert_eq!(places, [place], "{source}");
         }
-        assert!(!may_qualify(
-            "price()\nf(price, 1)\n# x\nf(price)\n",
-            "price"
-        ));
+        let content = "price()\nf(price, 1)\n# x\nf(price)\n";
+        assert!(!may_qualify(content, "price"));
     }
 
     #[test]

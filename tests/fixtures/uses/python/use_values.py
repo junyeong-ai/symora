@@ -44,7 +44,7 @@ with opened() as one:  # =opened
     one.cost()  # =cost
 m = it.cost  # =cost
 m()
-getattr(it, "cost")()  # ?cost
+getattr(it, "cost")()  # =cost
 
 match it:
     case Item(price=p):  # =Item =price

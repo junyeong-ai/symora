@@ -5,7 +5,7 @@ use std::sync::Arc;
 use futures::future::try_join_all;
 
 use crate::error::LspError;
-use crate::infra::ast::{called_names, identifier_at, module_imports};
+use crate::infra::ast::{called_names, identifier_at, module_imports, module_name};
 use crate::infra::lsp::protocol::{
     CallHierarchyIncomingCall, CallHierarchyOutgoingCall, LspCallHierarchyItem, LspLocation,
 };
@@ -381,7 +381,7 @@ fn add_callers(
             Some(caller) => (caller.name.clone(), caller.kind, caller.location.clone()),
             None => {
                 let module = match language {
-                    Language::Python => python_module_name(&call.file),
+                    Language::Python => module_name(&call.file),
                     Language::TypeScript | Language::JavaScript => {
                         let name = call.file.file_name().unwrap_or_default();
                         name.to_string_lossy().into_owned()
@@ -402,13 +402,4 @@ fn add_callers(
             });
         }
     }
-}
-
-/// What ty calls the module `file` is: by its directory where it is a package.
-fn python_module_name(file: &Path) -> String {
-    let named = match file.file_stem() {
-        Some(stem) if stem == "__init__" => file.parent().and_then(Path::file_name),
-        stem => stem,
-    };
-    named.unwrap_or_default().to_string_lossy().into_owned()
 }

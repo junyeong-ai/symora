@@ -17,7 +17,7 @@ use futures::future::try_join_all;
 use crate::error::LspError;
 use crate::infra::ast::{
     Form, Holder, PythonModule, QualifiedName, Through, WrittenName, holder_of, identifier_at,
-    may_qualify, parameter_of, qualified_at, qualified_names,
+    may_qualify, module_name, parameter_of, qualified_at, qualified_names,
 };
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
@@ -95,16 +95,6 @@ pub(super) async fn uses_by_qualifier(
         }
     }
     Ok(beside)
-}
-
-/// The name a module is imported by.
-fn module_name(file: &Path) -> String {
-    let stem = file.file_stem().unwrap_or_default();
-    let named = match stem == "__init__" {
-        true => file.parent().and_then(Path::file_name).unwrap_or_default(),
-        false => stem,
-    };
-    named.to_string_lossy().into_owned()
 }
 
 /// The files that reach the name through something.
