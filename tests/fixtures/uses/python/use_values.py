@@ -70,7 +70,7 @@ except (AppError, ValueError) as e:  # =AppError
     pass
 
 pick(1)  # =pick
-pick("a")  # =pick
+pick(chosen="a")  # =pick =chosen
 counter  # =counter
 pc.counter = 5  # =counter
 

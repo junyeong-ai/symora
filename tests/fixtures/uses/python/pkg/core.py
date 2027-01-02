@@ -105,11 +105,11 @@ def deco(fn):  # !deco
 
 
 @overload
-def pick(a: int) -> int: ...  # !pick
+def pick(chosen: int) -> int: ...  # !pick !chosen
 @overload
-def pick(a: str) -> str: ...  # !pick
-def pick(a):  # !pick
-    return a
+def pick(chosen: str) -> str: ...  # !pick !chosen
+def pick(chosen):  # !pick !chosen
+    return chosen  # =chosen
 
 
 Rate = NewType(  # !Rate

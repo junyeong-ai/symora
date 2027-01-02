@@ -26,8 +26,8 @@ pub use module_imports::{ModuleImport, imports_name, module_imports, names_in};
 pub use names::can_hold_name;
 pub use python_exports::{PythonModule, module_name, words_of_imports};
 pub use qualified_names::{
-    Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify, parameter_of,
-    qualified_at, qualified_names,
+    Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify,
+    parameter_in_overloads, parameter_of, qualified_at, qualified_names,
 };
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, WrittenName, final_generic_classes, is_brought_in_at,

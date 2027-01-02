@@ -13,7 +13,9 @@ use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
-use crate::infra::ast::{WrittenName, identifier_at, names_in, unread_names};
+use crate::infra::ast::{
+    WrittenName, identifier_at, names_in, parameter_in_overloads, unread_names,
+};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Range};
@@ -37,7 +39,8 @@ pub(super) struct Declared {
     pub at: Location,
     /// Its other declarations: in C and C++ that of a class declared ahead of its
     /// definition, where clangd leads from either to the other and from a use to the
-    /// definition, and in Python those of [`declared_as_one_with`].
+    /// definition, and in Python those of [`declared_as_one_with`] and of the parameters
+    /// of an overloaded function.
     others: Vec<Location>,
     pub name: String,
 }
@@ -83,7 +86,13 @@ impl Declared {
                     .await?;
                 definitions(client, &at.file, &content, place).await?
             }
-            Language::Python => declared_as_one_with(client, &at, &content, &name).await?,
+            Language::Python => {
+                let overloads = parameter_in_overloads(&content, place).into_iter();
+                let in_file = |(line, column)| Location::point(at.file.clone(), line, column);
+                let mut others = declared_as_one_with(client, &at, &content, &name).await?;
+                others.extend(overloads.map(in_file));
+                others
+            }
             _ => Vec::new(),
         };
         others.retain(|other| !other.is_at(&at));

@@ -73,6 +73,61 @@ pub fn parameter_of(content: &str, (line, column): (u32, u32), name: &str) -> Op
         .map(|parameter| WrittenName::of(content, parameter))
 }
 
+/// Where the other declarations of an `@overload`ed function name the parameter declared
+/// at a position. They are one function, whose every declaration a call may run by.
+pub fn parameter_in_overloads(content: &str, (line, column): (u32, u32)) -> Vec<(u32, u32)> {
+    let Some(tree) = parse(content, Language::Python) else {
+        return Vec::new();
+    };
+    let text = |node: Node| &content[node.byte_range()];
+    let found = || {
+        let at = LineStarts::new(content).byte(line, column)?;
+        let asked = (tree.root_node()).named_descendant_for_byte_range(at, at + 1)?;
+        let function = enclosing(asked, "function_definition")?;
+        let name = function.child_by_field_name("name").map(text)?;
+        let is_statement = |node: &Node| {
+            node.parent()
+                .is_some_and(|above| above.kind() != "decorated_definition")
+        };
+        let block = std::iter::successors(Some(function), Node::parent)
+            .find(is_statement)?
+            .parent()?;
+        let mut cursor = block.walk();
+        let declared = block.named_children(&mut cursor).filter_map(|statement| {
+            let function = match statement.kind() {
+                "decorated_definition" => statement.child_by_field_name("definition")?,
+                _ => statement,
+            };
+            let is_named = (function.child_by_field_name("name")).is_some_and(|n| text(n) == name);
+            (function.kind() == "function_definition" && is_named).then(|| {
+                let mut cursor = statement.walk();
+                let mut decorators = statement.named_children(&mut cursor);
+                let is_overload = decorators.any(|node| {
+                    let named = node.named_child(0).filter(|_| node.kind() == "decorator");
+                    named.and_then(python_callee).map(text) == Some("overload")
+                });
+                (function, is_overload)
+            })
+        });
+        let declared: Vec<(Node, bool)> = declared.collect();
+        let is_one = parameters(function).contains(&asked)
+            && declared
+                .iter()
+                .rev()
+                .skip(1)
+                .all(|(_, is_overload)| *is_overload);
+        let others = (declared.iter())
+            .flat_map(|(function, _)| parameters(*function))
+            .filter(|parameter| is_one && *parameter != asked && text(*parameter) == text(asked));
+        Some(
+            others
+                .map(|parameter| scalar_start(content, parameter))
+                .collect(),
+        )
+    };
+    found().unwrap_or_default()
+}
+
 /// The names of the parameters of a function or a lambda.
 fn parameters(function: Node) -> Vec<Node> {
     let Some(parameters) = function.child_by_field_name("parameters") else {
