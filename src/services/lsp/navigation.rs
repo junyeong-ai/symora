@@ -315,6 +315,7 @@ pub(super) async fn find_implementations(
 
                 let mut conv = PositionConverter::new(client.position_encoding().await)
                     .with_content(&file, &content);
+                place_at_names(&mut locs, &mut conv);
                 // ty and tsc list a declaration among its own implementations,
                 // and rust-analyzer one it derives as often as it is derived.
                 let mut found: Vec<Location> = Vec::with_capacity(locs.len());

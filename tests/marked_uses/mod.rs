@@ -198,6 +198,22 @@ impl Sample {
             .collect()
     }
 
+    /// The declarations of a `page` placed where what they are members of is written,
+    /// as at the `self` of `self.level = 0`.
+    fn misplaced(&self, page: &Value) -> Vec<String> {
+        let items = page["items"].as_array().unwrap_or_else(|| panic!("{page}"));
+        let is_misplaced = |item: &&Value| {
+            let at = |field: &str| item[field].as_u64().unwrap() as usize - 1;
+            let text = (self.files[item["file"].as_str().unwrap()].lines()).nth(at("line"));
+            let mut named = text.unwrap().chars().skip(at("column"));
+            named.find(|c| !c.is_alphanumeric() && *c != '_') == Some('.')
+        };
+        let misplaced = items.iter().filter(is_misplaced);
+        misplaced
+            .map(|item| format!("does not place a name: {item}"))
+            .collect()
+    }
+
     /// Have `root` hold this sample and nothing another of it left there.
     fn write(&self, root: &Path, before: Option<&Self>) {
         for (name, content) in &self.files {
@@ -337,8 +353,9 @@ fn compare(
             ("implementations", &marked.implementations),
         ] {
             if !lines.is_empty() {
-                let answered = lines_of(&session.ask(&[command, &marked.at, "--limit", "99"]));
-                found.push((command, sample.differences(&answered, lines)));
+                let page = session.ask(&[command, &marked.at, "--limit", "99"]);
+                found.push((command, sample.differences(&lines_of(&page), lines)));
+                found.push((command, sample.misplaced(&page)));
             }
         }
 

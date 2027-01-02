@@ -151,14 +151,14 @@ class Meter:
 
 class Gauge(Meter):
     def __init__(self):
-        self.level, self.scale = 5, 1  # =level +Dial.level
+        self.level, self.scale = 5, 1  # =level +Dial.level <level
 
     def fall(self) -> int:
         return self.level - 1  # =level +Dial.level
 
 
 class Dial(Gauge):
-    level = 7  # !Dial.level +level
+    level = 7  # !Dial.level +level <level
 
 
 if sys.platform == "win32":

@@ -341,10 +341,9 @@ pub(super) fn parse_location_response(
 }
 
 /// [`parse_location_response`] of an answer that names definitions, each where
-/// its name is written. ty (1.5.0) gives all of `self.price` for an attribute
-/// that is only assigned so, and tsc (7.1.2) the function itself for a member
-/// that is assigned one. clangd (21.0.0) names the using-declaration that brings a
-/// name in before what the name is of, which alone is declared.
+/// its name is written ([`place_at_names`]). clangd (21.0.0) names the
+/// using-declaration that brings a name in before what the name is of, which alone is
+/// declared.
 pub(super) fn parse_definitions(
     answer: serde_json::Value,
     converter: &mut PositionConverter,
@@ -358,7 +357,15 @@ pub(super) fn parse_definitions(
             false => declared,
         };
     }
-    for at in &mut named {
+    place_at_names(&mut named, converter);
+    Ok(named)
+}
+
+/// Have each of the `declared` places start where its name does. ty (1.5.0) gives all
+/// of `self.price` for an attribute that is only assigned so, and tsc (7.1.2) the
+/// function itself for a member that is assigned one.
+pub(super) fn place_at_names(declared: &mut [LspLocation], converter: &mut PositionConverter) {
+    for at in declared {
         let file = uri_to_path(&at.uri);
         at.range.start = match Language::from_path(&file) {
             Language::Python => converter.last_name(&file, &at.range),
@@ -368,7 +375,6 @@ pub(super) fn parse_definitions(
             _ => continue,
         };
     }
-    Ok(named)
 }
 
 fn is_brought_in(at: &LspLocation, converter: &mut PositionConverter) -> bool {
