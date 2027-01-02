@@ -7,6 +7,7 @@ pub mod limit;
 pub mod manager;
 pub mod protocol;
 pub mod servers;
+pub mod stamps;
 pub mod transport;
 pub mod watch;
 

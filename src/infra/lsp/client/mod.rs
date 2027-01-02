@@ -1762,6 +1762,12 @@ impl LspClient {
     /// Tell the server about the changes on disk its watchers asked for.
     /// They join its [`Backlog`], so the caller never waits on the server and
     /// no budget of anyone's cuts them off while it lives.
+    /// Whether the server asked to be told of one of `changes`.
+    pub fn watches(&self, changes: &[FileChange]) -> bool {
+        let watched = self.watched_files.lock();
+        !(watched.expect("watch registry poisoned").select(changes)).is_empty()
+    }
+
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
         self.held_projects.note(changes);
         self.joined_modules.note(changes);

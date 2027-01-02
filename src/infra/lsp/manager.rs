@@ -11,7 +11,8 @@ use tokio::sync::{OnceCell, mpsc, watch};
 use super::client::LspClient;
 use super::limit::{Command, ServerLimit};
 use super::servers::{self, ServerConfig, ServerId, ServerLaunch};
-use super::watch::{Batch, Markers, RawEvent, WorkspaceWatcher};
+use super::stamps::Stamps;
+use super::watch::{Batch, FileChange, Markers, RawEvent, WorkspaceWatcher};
 use crate::error::{LspError, UnreadInput};
 use crate::infra::environment::{self, Environment};
 use crate::models::symbol::Language;
@@ -148,6 +149,9 @@ pub struct LspManager {
     watcher: OnceCell<Mutex<WorkspaceWatcher>>,
     /// Those of that watch.
     markers: OnceLock<Arc<Markers>>,
+    /// Since that watch began. Held while what they tell is passed on, so that a
+    /// command that finds the sources as they were finds the servers told of them.
+    stamps: tokio::sync::Mutex<Option<Stamps>>,
 }
 
 impl LspManager {
@@ -168,6 +172,7 @@ impl LspManager {
             runtime_config,
             watcher: OnceCell::new(),
             markers: OnceLock::new(),
+            stamps: tokio::sync::Mutex::default(),
         }
     }
 
@@ -333,7 +338,8 @@ impl LspManager {
                 let start = move || {
                     let (mut watcher, events, watch_root) = WorkspaceWatcher::start(&root)?;
                     let markers = Arc::new(watcher.watch_markers(&runtime_dir)?);
-                    Ok::<_, notify::Error>((watcher, (events, watch_root, markers)))
+                    let stamps = Stamps::read(&root);
+                    Ok::<_, notify::Error>((watcher, (events, watch_root, markers, stamps)))
                 };
                 let (watcher, rest) = tokio::task::spawn_blocking(start)
                     .await
@@ -344,7 +350,8 @@ impl LspManager {
             .await;
         // Forwarding begins once the watcher is in place to follow what the
         // events report; until then they wait in the channel.
-        if let Some((events, watch_root, markers)) = installed {
+        if let Some((events, watch_root, markers, stamps)) = installed {
+            *self.stamps.lock().await = Some(stamps);
             tokio::spawn(forward_file_changes(
                 Arc::downgrade(self),
                 events,
@@ -368,66 +375,93 @@ impl LspManager {
     /// Wait until the servers are told what changed on disk before this call, so
     /// that a command run right after an edit is answered from it. Nothing is
     /// watched before the first server starts, which reads the disk as it is.
-    async fn catch_up(&self) -> Result<(), LspError> {
+    async fn catch_up(self: &Arc<Self>) -> Result<(), LspError> {
         if let Some(markers) = self.markers.get() {
             markers.catch_up().await?;
+            self.pass_on(Vec::new(), true).await;
         }
         Ok(())
     }
 
+    /// Tell the servers what was `reported` of the files that are no source of the
+    /// project, as what a build writes, and how the sources differ from what they were
+    /// told last: asked for by a command, or where a report is of one. Returns whether a
+    /// server was to hear any of the former, which nothing else tells of.
+    async fn pass_on(self: &Arc<Self>, reported: Vec<FileChange>, is_asked: bool) -> bool {
+        let this = Arc::clone(self);
+        // It ends whoever stops waiting: what differs is found once.
+        let passing = tokio::spawn(async move {
+            let mut held = this.stamps.lock().await;
+            let Some(mut stamps) = held.take() else {
+                return false;
+            };
+            let (stamps, others, differing) = tokio::task::spawn_blocking(move || {
+                let (others, of_sources): (Vec<_>, Vec<_>) =
+                    (reported.into_iter()).partition(|change| stamps.leave_out(&change.path));
+                let differing = match is_asked || !of_sources.is_empty() {
+                    true => stamps.compare(),
+                    false => Vec::new(),
+                };
+                (stamps, others, differing)
+            })
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+            *held = Some(stamps);
+            let mut clients = this.pooled_clients().into_iter();
+            let is_heard = clients.any(|(_, client)| client.watches(&others));
+            this.apply_file_changes([differing, others].concat());
+            is_heard
+        });
+        (passing.await).unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+    }
+
     /// Keep the watch over what a batch reports: follow what changed and
     /// report the files of each directory that appeared
-    /// (`WorkspaceWatcher::follow`), or watch the tree afresh after a loss.
-    fn follow(&self, batch: Batch, watch_root: &Path) -> Batch {
+    /// (`WorkspaceWatcher::follow`), and watch the tree afresh after a loss.
+    fn follow(&self, mut batch: Batch, watch_root: &Path) -> Batch {
         let Some(watcher) = self.watcher.get() else {
             return batch;
         };
         let mut watcher = watcher.lock().expect("watcher lock poisoned");
-        match batch {
-            Batch::Changes(mut changes) => {
-                watcher.follow(&mut changes, watch_root, &self.root);
-                Batch::Changes(changes)
-            }
-            Batch::Rescan => {
-                if let Err(e) = watcher.rewatch(watch_root) {
-                    tracing::warn!(
-                        "Cannot watch {} again ({e}); language servers will not see files \
-                         change on disk",
-                        self.root.display()
-                    );
-                }
-                Batch::Rescan
+        watcher.follow(&mut batch.changes, watch_root, &self.root);
+        if batch.is_short
+            && let Err(e) = watcher.rewatch(watch_root)
+        {
+            tracing::warn!(
+                "Cannot watch {} again ({e}); language servers will not see every file \
+                 change on disk",
+                self.root.display()
+            );
+        }
+        batch
+    }
+
+    fn apply_file_changes(&self, changes: Vec<FileChange>) {
+        if changes.is_empty() {
+            return;
+        }
+        super::client::note_workspace_content_changed();
+        for (server, client) in self.pooled_clients() {
+            if client.is_outdated_by(&changes) {
+                // It stops with the last request it is answering, and
+                // the next one starts another.
+                self.withdraw(server, &client);
+            } else {
+                client.did_change_watched_files(&changes);
             }
         }
     }
 
-    async fn apply_file_changes(&self, batch: Batch) {
-        match batch {
-            Batch::Changes(changes) if changes.is_empty() => {}
-            Batch::Changes(changes) => {
-                super::client::note_workspace_content_changed();
-                for (server, client) in self.pooled_clients() {
-                    if client.is_outdated_by(&changes) {
-                        // It stops with the last request it is answering, and
-                        // the next one starts another.
-                        self.withdraw(server, &client);
-                    } else {
-                        client.did_change_watched_files(&changes);
-                    }
-                }
-            }
-            Batch::Rescan => {
-                tracing::warn!(
-                    "File watcher lost events under {}; restarting language servers",
-                    self.root.display()
-                );
-                super::client::note_workspace_content_changed();
-                // A start still in flight is spared, in the pool or not: its
-                // server has registered no file watcher, so none of the lost
-                // events was its to receive.
-                self.stop(ClientState::follows_the_disk).await;
-            }
-        }
+    /// Stop the servers that were not told of a change that nothing tells of again.
+    async fn start_over(&self) {
+        tracing::warn!(
+            "File watcher lost events under {}; restarting language servers",
+            self.root.display()
+        );
+        super::client::note_workspace_content_changed();
+        // A start still in flight is spared, in the pool or not: its server has
+        // registered no file watcher, so none of the lost events was its to receive.
+        self.stop(ClientState::follows_the_disk).await;
     }
 
     async fn shutdown_client(&self, server: ServerId) -> Result<(), LspError> {
@@ -635,6 +669,10 @@ async fn forward_file_changes(
     watch_root: PathBuf,
     markers: Arc<Markers>,
 ) {
+    // Since a marker last passed: whether reports were lost, and whether a server was to
+    // hear of a file that is no source. Those lost may have been of one, as where
+    // packages are installed, and the sources are compared whatever is reported.
+    let (mut is_short, mut is_heard) = (false, false);
     while let Some(first) = events.recv().await {
         let mut batch = vec![first];
         while let Ok(next) = events.try_recv() {
@@ -650,9 +688,15 @@ async fn forward_file_changes(
         let followed = tokio::task::spawn_blocking(move || following.follow(reduced, &root))
             .await
             .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
-        manager.apply_file_changes(followed).await;
+        is_short |= followed.is_short;
+        is_heard |= manager.pass_on(followed.changes, followed.is_short).await;
+        if is_short && is_heard {
+            manager.start_over().await;
+            (is_short, is_heard) = (false, false);
+        }
         if let Some(marker) = marker {
             markers.pass(marker);
+            (is_short, is_heard) = (false, false);
         }
     }
 }
@@ -1207,15 +1251,15 @@ exec sleep 600
                 Arc::new(crate::config::LspRuntimeConfig::from(&config)),
                 fake.daemon(&ServerLimit::new(1)),
             ));
-            let linked = Batch::Changes(vec![FileChange {
+            let linked = vec![FileChange {
                 path: fake.dir.path().join("node_modules/core"),
                 change: FileChangeType::Created,
                 kind: PathKind::File,
-            }]);
+            }];
             let asked = bounded(manager.of_symbols(Language::TypeScript))
                 .await
                 .unwrap();
-            manager.apply_file_changes(linked).await;
+            manager.apply_file_changes(linked);
             let next = bounded(manager.of_symbols(Language::TypeScript))
                 .await
                 .unwrap();
@@ -1393,11 +1437,11 @@ exec sleep 600
         }
 
         #[tokio::test]
-        async fn lost_events_restart_started_servers_but_not_one_still_starting() {
+        async fn starting_over_stops_started_servers_but_not_one_still_starting() {
             let fake = FakeServer::new();
             let manager = fake.manager("exits", 0);
             let started = bounded(manager.of_symbols(Language::Go)).await.unwrap();
-            manager.apply_file_changes(Batch::Rescan).await;
+            manager.start_over().await;
             assert!(!started.is_running().await, "a started server is stopped");
 
             fake.hold();
@@ -1411,7 +1455,7 @@ exec sleep 600
                 }
             })
             .await;
-            manager.apply_file_changes(Batch::Rescan).await;
+            manager.start_over().await;
             fake.release();
             let finished = bounded(starting).await.unwrap().unwrap();
 
@@ -1524,7 +1568,7 @@ exec sleep 600
         }
 
         #[tokio::test]
-        async fn a_change_on_disk_reaches_the_server_watching_for_it() {
+        async fn a_change_on_disk_reaches_the_server_with_the_next_command() {
             let fake = FakeServer::new();
             let manager = fake.manager("watch", 0);
             let client = bounded(manager.of_symbols(Language::Go)).await.unwrap();
@@ -1532,6 +1576,7 @@ exec sleep 600
 
             std::fs::write(fake.dir.path().join("notes.txt"), "").unwrap();
             std::fs::write(fake.dir.path().join("main.go"), "package main\n").unwrap();
+            bounded(manager.of_symbols(Language::Go)).await.unwrap();
             bounded(fake.until_received("main.go")).await;
 
             let received = std::fs::read_to_string(fake.received()).unwrap();
@@ -1736,6 +1781,7 @@ exec sleep 600
             std::fs::create_dir(outside.path().join("pkg")).unwrap();
             std::fs::write(outside.path().join("pkg/main.go"), "package pkg\n").unwrap();
             std::fs::rename(outside.path().join("pkg"), fake.dir.path().join("pkg")).unwrap();
+            bounded(manager.of_symbols(Language::Go)).await.unwrap();
             bounded(fake.until_received("pkg/main.go")).await;
 
             drop((client, manager));

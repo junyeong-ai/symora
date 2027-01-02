@@ -8,6 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use globset::{GlobBuilder, GlobMatcher};
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode};
@@ -282,11 +283,11 @@ fn compact(events: &mut Vec<FileEvent>) {
 }
 
 /// One batch of watcher output, reduced to what a server must be told.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Batch {
-    Changes(Vec<FileChange>),
-    /// The watcher dropped events, so no list of changes is complete.
-    Rescan,
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Batch {
+    pub changes: Vec<FileChange>,
+    /// Whether the watcher dropped events, which leaves `changes` short.
+    pub is_short: bool,
 }
 
 /// Tells when a watch has reported every change made before a moment. Changes
@@ -296,7 +297,13 @@ pub struct Markers {
     /// Where they are written, as events name it.
     directory: PathBuf,
     reported: watch::Sender<u64>,
+    /// The last one waited for in vain.
+    unseen: AtomicU64,
 }
+
+/// How long a marker is waited for. One reported later than this comes from a system
+/// that is behind by seconds, or is lost.
+const MARKER_WAIT: Duration = Duration::from_secs(1);
 
 /// How many markers this process has written, whatever watch they were for.
 static MARKERS: AtomicU64 = AtomicU64::new(0);
@@ -308,15 +315,9 @@ fn marker_prefix() -> String {
 }
 
 impl Markers {
-    /// Wait until every change made before this call has been reported. FSEvents
-    /// gives what it reports together in no order, so one may still follow the
-    /// first marker, and none follows a marker written once that has passed.
+    /// Wait until the changes made before this call have been reported, save where the
+    /// watch is behind: until a marker passes again, none is waited for.
     pub async fn catch_up(&self) -> std::io::Result<()> {
-        self.mark().await?;
-        self.mark().await
-    }
-
-    async fn mark(&self) -> std::io::Result<()> {
         let marker = MARKERS.fetch_add(1, Ordering::AcqRel) + 1;
         // Removed when dropped, by a caller that stops waiting too.
         let _file = tempfile::Builder::new()
@@ -324,16 +325,18 @@ impl Markers {
             .rand_bytes(0)
             .tempfile_in(&self.directory)?;
         let mut reported = self.reported.subscribe();
-        let _ = reported.wait_for(|reported| *reported >= marker).await;
+        if *reported.borrow_and_update() < self.unseen.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let passed = reported.wait_for(|reported| *reported >= marker);
+        if tokio::time::timeout(MARKER_WAIT, passed).await.is_err() {
+            self.unseen.fetch_max(marker, Ordering::AcqRel);
+        }
         Ok(())
     }
 
-    /// The last marker `events` report, or the last written where some were
-    /// lost, which may have been its.
+    /// The last marker `events` report.
     pub fn last_in(&self, events: &[RawEvent]) -> Option<u64> {
-        if (events.iter().flatten()).any(notify::Event::need_rescan) {
-            return Some(MARKERS.load(Ordering::Acquire));
-        }
         let paths = events.iter().flatten().flat_map(|event| &event.paths);
         let names = paths.filter_map(|path| path.strip_prefix(&self.directory).ok()?.to_str());
         let prefix = marker_prefix();
@@ -415,6 +418,7 @@ impl WorkspaceWatcher {
         Ok(Markers {
             directory,
             reported: watch::Sender::new(0),
+            unseen: AtomicU64::new(0),
         })
     }
 
@@ -601,7 +605,7 @@ fn subdirectories(dir: &Path, watch_root: &Path) -> Vec<PathBuf> {
 }
 
 /// Every file below `dir`, not through a link and not into an excluded store.
-fn files_under(dir: &Path, watch_root: &Path) -> Vec<PathBuf> {
+pub(super) fn files_under(dir: &Path, watch_root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![dir.to_path_buf()];
     while let Some(dir) = pending.pop() {
@@ -684,13 +688,17 @@ impl Seen {
 pub fn reduce(events: Vec<RawEvent>, watch_root: &Path, root: &Path) -> Batch {
     let mut order: Vec<PathBuf> = Vec::new();
     let mut seen: HashMap<PathBuf, Seen> = HashMap::new();
+    let mut is_short = false;
 
     for event in events {
         // An error is a path the watch could not cover, not an event it
         // lost: what it does cover is still reported in full.
         let event = match event {
             Ok(event) if !event.need_rescan() => event,
-            Ok(_) => return Batch::Rescan,
+            Ok(_) => {
+                is_short = true;
+                continue;
+            }
             Err(e) => {
                 tracing::warn!("File watcher error: {e}");
                 continue;
@@ -781,7 +789,7 @@ pub fn reduce(events: Vec<RawEvent>, watch_root: &Path, root: &Path) -> Batch {
             }),
         }
     }
-    Batch::Changes(changes)
+    Batch { changes, is_short }
 }
 
 fn is_excluded(relative: &Path) -> bool {
@@ -1055,16 +1063,13 @@ mod tests {
     }
 
     fn reduced(events: Vec<RawEvent>, root: &Path) -> Vec<(String, FileChangeType)> {
-        match reduce(events, root, root) {
-            Batch::Changes(changes) => changes
-                .into_iter()
-                .map(|c| {
-                    let name = c.path.strip_prefix(root).unwrap().display().to_string();
-                    (name, c.change)
-                })
-                .collect(),
-            Batch::Rescan => panic!("unexpected rescan"),
-        }
+        let batch = reduce(events, root, root);
+        assert!(!batch.is_short);
+        let named = batch.changes.into_iter().map(|c| {
+            let name = c.path.strip_prefix(root).unwrap().display().to_string();
+            (name, c.change)
+        });
+        named.collect()
     }
 
     #[test]
@@ -1145,7 +1150,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir(root.join("kept")).unwrap();
-        let Batch::Changes(changes) = reduce(
+        let changes = reduce(
             vec![
                 event(
                     EventKind::Remove(RemoveKind::Folder),
@@ -1163,9 +1168,8 @@ mod tests {
             ],
             root,
             root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         let kinds: Vec<(String, FileChangeType, PathKind)> = changes
             .into_iter()
             .map(|c| {
@@ -1211,7 +1215,7 @@ mod tests {
         }
         let at = |name: &str| root.join(name);
         let renamed = |mode| EventKind::Modify(ModifyKind::Name(mode));
-        let Batch::Changes(changes) = reduce(
+        let changes = reduce(
             vec![
                 // inotify: renamed away, and a directory made in its place.
                 event(renamed(RenameMode::From), &at("renamed_away")),
@@ -1244,9 +1248,8 @@ mod tests {
             ],
             root,
             root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         let kinds: Vec<(String, FileChangeType, PathKind)> = changes
             .into_iter()
             .map(|c| {
@@ -1347,39 +1350,36 @@ mod tests {
         );
         assert_eq!(
             batch,
-            Batch::Changes(vec![FileChange {
-                path: alias.join("a.py"),
-                change: FileChangeType::Changed,
-                kind: PathKind::File,
-            }])
+            Batch {
+                changes: vec![FileChange {
+                    path: alias.join("a.py"),
+                    change: FileChangeType::Changed,
+                    kind: PathKind::File,
+                }],
+                is_short: false,
+            }
         );
     }
 
     #[test]
-    fn only_a_dropped_event_demands_a_rescan() {
+    fn only_a_dropped_event_leaves_a_batch_short() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::write(root.join("a.py"), "").unwrap();
-        let dropped =
-            Ok(notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan));
-        assert_eq!(reduce(vec![dropped], root, root), Batch::Rescan);
-
-        let uncovered = Err(notify::Error::new(notify::ErrorKind::MaxFilesWatch));
-        assert_eq!(
-            reduce(
-                vec![
-                    uncovered,
-                    event(EventKind::Modify(ModifyKind::Any), &root.join("a.py"))
-                ],
-                root,
-                root
-            ),
-            Batch::Changes(vec![FileChange {
+        let dropped = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
+        let uncovered = notify::Error::new(notify::ErrorKind::MaxFilesWatch);
+        for (told, is_short) in [(Ok(dropped), true), (Err(uncovered), false)] {
+            let edited = event(EventKind::Modify(ModifyKind::Any), &root.join("a.py"));
+            let changes = vec![FileChange {
                 path: root.join("a.py"),
                 change: FileChangeType::Changed,
                 kind: PathKind::File,
-            }])
-        );
+            }];
+            assert_eq!(
+                reduce(vec![told, edited], root, root),
+                Batch { changes, is_short }
+            );
+        }
     }
 
     #[test]
@@ -1450,16 +1450,15 @@ mod tests {
 
         // A rename reports both paths, and neither as a file or a directory.
         let renamed = EventKind::Modify(ModifyKind::Name(RenameMode::Any));
-        let Batch::Changes(mut changes) = reduce(
+        let mut changes = reduce(
             vec![
                 event(renamed, &watch_root.join("pkg")),
                 event(renamed, &watch_root.join("pkg2")),
             ],
             &watch_root,
             &root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         watcher.follow(&mut changes, &watch_root, &root);
 
         let registry = registry(serde_json::json!({
@@ -1510,7 +1509,7 @@ mod tests {
         // As inotify reports `pkg`, and FSEvents `lib` and a file it saw
         // written in the new `pkg`.
         let renamed = |mode| EventKind::Modify(ModifyKind::Name(mode));
-        let Batch::Changes(mut changes) = reduce(
+        let mut changes = reduce(
             vec![
                 event(renamed(RenameMode::From), &watch_root.join("pkg")),
                 event(
@@ -1525,9 +1524,8 @@ mod tests {
             ],
             &watch_root,
             &root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         watcher.follow(&mut changes, &watch_root, &root);
 
         let registry = registry(serde_json::json!({
@@ -1596,43 +1594,38 @@ mod tests {
         false
     }
 
-    /// What changed before a command asked is reported by the time its wait
-    /// ends, and losing events ends it too.
+    /// A marker passes once the watch has reported it, and one that it never reports
+    /// holds up no command but the first.
     #[tokio::test]
-    async fn a_marker_passes_after_what_changed_before_it() {
+    async fn a_marker_passes_or_is_given_up() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let (mut watcher, mut events, _) = WorkspaceWatcher::start(&root).unwrap();
         let runtime_dir = tempfile::tempdir().unwrap();
         let markers = &watcher.watch_markers(runtime_dir.path()).unwrap();
-        let (passed, reported) = watch::channel(HashSet::new());
-        let follow = async move {
-            let mut reported = HashSet::new();
-            loop {
-                let event = events.recv().await.expect("the watch goes on");
-                reported.extend(event.iter().flat_map(|event| event.paths.clone()));
+        let unreported = MARKERS.load(Ordering::Acquire);
+        markers.catch_up().await.unwrap();
+        let waited_for = markers.unseen.load(Ordering::Acquire);
+        assert!(waited_for > unreported);
+        let second = tokio::time::timeout(MARKER_WAIT / 2, markers.catch_up());
+        second.await.expect("no second wait").unwrap();
+
+        // Any of those written may be lost, and a later one tells as much.
+        let pass = async {
+            while let Some(event) = events.recv().await {
                 if let Some(marker) = markers.last_in(&[event]) {
-                    passed.send_replace(reported.clone());
-                    markers.pass(marker);
+                    return markers.pass(marker);
                 }
             }
         };
-        let change = async {
-            for round in 0..5 {
-                let changed = root.join(format!("{round}.py"));
-                std::fs::write(&changed, "").unwrap();
+        let write = async {
+            loop {
                 markers.catch_up().await.unwrap();
-                assert!(reported.borrow().contains(&changed), "{round}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
             }
         };
-        tokio::select! {
-            () = follow => {}
-            () = change => {}
-        }
-
-        let lost = notify::Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
-        let written = MARKERS.load(Ordering::Acquire);
-        assert!(markers.last_in(&[Ok(lost)]) >= Some(written));
+        tokio::select! { () = pass => {} () = write => {} }
+        assert!(*markers.reported.borrow() > unreported);
     }
 
     /// Reading the tree queues nothing: inotify's queue holds only events
@@ -1789,7 +1782,7 @@ mod tests {
         std::fs::create_dir(root.join("f")).unwrap();
 
         let from = EventKind::Modify(ModifyKind::Name(RenameMode::From));
-        let Batch::Changes(mut changes) = reduce(
+        let mut changes = reduce(
             vec![
                 event(from, &root.join("d")),
                 event(EventKind::Create(CreateKind::File), &root.join("d")),
@@ -1798,9 +1791,8 @@ mod tests {
             ],
             &watch_root,
             &root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         watcher.follow(&mut changes, &watch_root, &root);
 
         let kinds: Vec<(String, FileChangeType, PathKind)> = changes
@@ -1840,7 +1832,7 @@ mod tests {
         std::fs::rename(root.join("pkg"), away.path().join("pkg")).unwrap();
         std::fs::create_dir_all(root.join("pkg/new")).unwrap();
 
-        let Batch::Changes(mut changes) = reduce(
+        let mut changes = reduce(
             vec![
                 event(
                     EventKind::Modify(ModifyKind::Name(RenameMode::From)),
@@ -1850,9 +1842,8 @@ mod tests {
             ],
             &watch_root,
             &root,
-        ) else {
-            panic!("unexpected rescan");
-        };
+        )
+        .changes;
         watcher.follow(&mut changes, &watch_root, &root);
         std::fs::write(root.join("pkg/new/a.go"), "").unwrap();
 

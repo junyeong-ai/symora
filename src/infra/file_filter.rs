@@ -36,12 +36,13 @@
 //! depend on per-user, per-clone configuration that is never committed.
 
 use std::collections::HashMap;
+use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
-use ignore::{Match, WalkBuilder, WalkState};
+use ignore::{DirEntry, Match, WalkBuilder, WalkState};
 
 use super::git::{self, Tracked, last_written};
 
@@ -269,6 +270,11 @@ impl FileFilter {
         self.inner.is_ignored(path, path.is_dir())
     }
 
+    /// [`Self::is_ignored`] of a path that may be gone, which then was either kind.
+    pub fn leaves_out(&self, path: &Path) -> bool {
+        self.inner.is_ignored(path, false) || self.inner.is_ignored(path, true)
+    }
+
     /// Every file under the root the policy keeps, sorted. With a non-empty
     /// `extensions` list only those extensions are returned; an empty list keeps
     /// every kept file regardless of extension.
@@ -282,14 +288,65 @@ impl FileFilter {
     /// longer than it computes, on a busy machine or behind a security agent
     /// that inspects it, and one thread would wait for them in turn.
     pub fn discover_files(&self, extensions: &[&str]) -> Discovery {
+        let found = Mutex::new(Discovery::default());
+        self.walk(&Arc::default(), |entry| match entry {
+            Ok(entry) => {
+                let is_file = entry.file_type().is_some_and(|t| t.is_file());
+                if is_file && (extensions.is_empty() || has_extension(entry.path(), extensions)) {
+                    found.lock().unwrap().files.push(entry.into_path());
+                }
+            }
+            Err(e) => {
+                tracing::debug!("Skipping unreadable tree entry: {e}");
+                // An entry that went away while the walk was running holds
+                // nothing the answer can be short of — the same line every
+                // surface that reads files draws.
+                if e.io_error().is_none_or(crate::infra::hides_content) {
+                    let path = walk_error_path(&e).unwrap_or_else(|| self.inner.root.clone());
+                    found.lock().unwrap().unreadable.push(path);
+                }
+            }
+        });
+        let mut found = found.into_inner().unwrap();
+        // Threads finish in any order, and explicit paths can overlap.
+        for paths in [&mut found.files, &mut found.unreadable] {
+            paths.sort();
+            paths.dedup();
+        }
+        found
+    }
+
+    /// Every file, link and directory the policy keeps, each with what the disk says of
+    /// it, and the directories it leaves out of those, in no order.
+    pub fn entries(&self) -> (Vec<(PathBuf, Metadata)>, Vec<PathBuf>) {
+        let kept = Mutex::new(Vec::new());
+        let left_out = Arc::default();
+        self.walk(&left_out, |entry| {
+            let Ok(entry) = entry else { return };
+            if let Ok(metadata) = entry.metadata() {
+                kept.lock().unwrap().push((entry.into_path(), metadata));
+            }
+        });
+        let left_out = std::mem::take(&mut *left_out.lock().unwrap());
+        (kept.into_inner().unwrap(), left_out)
+    }
+
+    /// Visit the tree with the policy as the only filter, in no order, and add to
+    /// `left_out` the directories that are not entered.
+    fn walk(
+        &self,
+        left_out: &Arc<Mutex<Vec<PathBuf>>>,
+        visit: impl Fn(Result<DirEntry, ignore::Error>) + Sync,
+    ) {
         let policy = self.inner.clone();
+        let left_out = Arc::clone(left_out);
         let roots = self
             .inner
             .explicit_paths
             .as_deref()
             .unwrap_or_else(|| std::slice::from_ref(&self.inner.root));
         let Some(first) = roots.first() else {
-            return Discovery::default();
+            return;
         };
         let mut builder = WalkBuilder::new(first);
         for root in &roots[1..] {
@@ -304,44 +361,20 @@ impl FileFilter {
             .standard_filters(false)
             .filter_entry(move |entry| {
                 let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
-                !policy.is_ignored(entry.path(), is_dir)
+                let is_ignored = policy.is_ignored(entry.path(), is_dir);
+                if is_ignored && is_dir {
+                    left_out.lock().unwrap().push(entry.path().to_path_buf());
+                }
+                !is_ignored
             })
             .build_parallel();
 
-        let found = Mutex::new(Discovery::default());
         walker.run(|| {
             Box::new(|entry| {
-                match entry {
-                    Ok(entry) => {
-                        let is_file = entry.file_type().is_some_and(|t| t.is_file());
-                        if is_file
-                            && (extensions.is_empty() || has_extension(entry.path(), extensions))
-                        {
-                            found.lock().unwrap().files.push(entry.into_path());
-                        }
-                    }
-                    Err(e) => {
-                        tracing::debug!("Skipping unreadable tree entry: {e}");
-                        // An entry that went away while the walk was running holds
-                        // nothing the answer can be short of — the same line every
-                        // surface that reads files draws.
-                        if e.io_error().is_none_or(crate::infra::hides_content) {
-                            let path =
-                                walk_error_path(&e).unwrap_or_else(|| self.inner.root.clone());
-                            found.lock().unwrap().unreadable.push(path);
-                        }
-                    }
-                }
+                visit(entry);
                 WalkState::Continue
             })
         });
-        let mut found = found.into_inner().unwrap();
-        // Threads finish in any order, and explicit paths can overlap.
-        for paths in [&mut found.files, &mut found.unreadable] {
-            paths.sort();
-            paths.dedup();
-        }
-        found
     }
 
     /// Whether the built-in defaults are suppressed because the project declares
@@ -590,6 +623,27 @@ fn matches_default_pattern(name: &str) -> bool {
             name == *p
         }
     })
+}
+
+/// The directories in `directory`, or itself, that packages are installed into: those
+/// of a virtual environment lie in the `lib` of each Python it is for.
+pub(crate) fn package_directories(directory: &Path) -> Vec<PathBuf> {
+    let name = directory.file_name().unwrap_or_default();
+    if INSTALLED_INTO.iter().any(|installed| name == *installed) {
+        return vec![directory.to_path_buf()];
+    }
+    if !directory.join("pyvenv.cfg").is_file() {
+        return Vec::new();
+    }
+    let of_windows = directory.join("Lib/site-packages");
+    let pythons = std::fs::read_dir(directory.join("lib"))
+        .into_iter()
+        .flatten();
+    (pythons.flatten())
+        .map(|python| python.path().join("site-packages"))
+        .chain([of_windows])
+        .filter(|installed| installed.is_dir())
+        .collect()
 }
 
 /// Where Node and Python look for what is installed. A virtual environment need not be
