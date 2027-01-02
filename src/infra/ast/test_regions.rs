@@ -18,7 +18,7 @@
 
 use std::ops::RangeInclusive;
 
-use tree_sitter::{Node, Parser};
+use tree_sitter::{Node, Parser, Tree};
 
 use crate::models::symbol::Language;
 
@@ -37,21 +37,43 @@ pub fn has_test_regions(language: Language) -> bool {
     matches!(language, Language::Rust)
 }
 
-fn rust_test_regions(content: &str) -> Vec<RangeInclusive<u32>> {
-    let mut parser = Parser::new();
-    if parser
-        .set_language(&tree_sitter_rust::LANGUAGE.into())
-        .is_err()
-    {
-        return Vec::new();
+/// Whether Rust `content` declares the module `name`, which another file holds, for tests
+/// alone; `None` where it does not declare it.
+pub fn declares_module_for_tests(content: &str, name: &str) -> Option<bool> {
+    if !content.contains(&format!("mod {name}")) {
+        return None;
     }
-    let Some(tree) = parser.parse(content, None) else {
-        return Vec::new();
-    };
+    let tree = parse_rust(content)?;
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let is_declared = node.kind() == "mod_item"
+            && node.child_by_field_name("body").is_none()
+            && (node.child_by_field_name("name"))
+                .is_some_and(|named| text_of(named, content.as_bytes()) == name);
+        if is_declared {
+            let line = node.start_position().row as u32 + 1;
+            let regions = rust_test_regions(content);
+            return Some(regions.iter().any(|region| region.contains(&line)));
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    None
+}
 
-    let source = content.as_bytes();
+fn parse_rust(content: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .ok()?;
+    parser.parse(content, None)
+}
+
+fn rust_test_regions(content: &str) -> Vec<RangeInclusive<u32>> {
     let mut regions = Vec::new();
-    collect_rust_regions(tree.root_node(), source, &mut regions);
+    if let Some(tree) = parse_rust(content) {
+        collect_rust_regions(tree.root_node(), content.as_bytes(), &mut regions);
+    }
     regions
 }
 

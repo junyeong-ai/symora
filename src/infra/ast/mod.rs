@@ -46,7 +46,7 @@ pub use supertypes::{
 };
 pub use syntax_errors::syntax_error_made;
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
-pub use test_regions::{has_test_regions, test_regions};
+pub use test_regions::{declares_module_for_tests, has_test_regions, test_regions};
 pub use unread_names::{may_leave_names_unread, unread_names};
 
 pub fn is_identifier_char(c: char) -> bool {

@@ -22,7 +22,7 @@ use std::collections::HashMap;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
-use crate::infra::ast::{has_test_regions, test_regions};
+use crate::infra::ast::{declares_module_for_tests, has_test_regions, test_regions};
 use crate::models::config::TestConfig;
 use crate::models::symbol::Language;
 
@@ -90,7 +90,7 @@ impl TestScope {
     }
 
     fn matches_custom_patterns(&self, path: &Path) -> bool {
-        let path_str = path.to_string_lossy().to_lowercase();
+        let path_str = rooted(path);
         let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
         for pattern in &self.custom_dir_patterns {
@@ -135,6 +135,8 @@ impl TestClassifier<'_> {
         self.file_regions(file).iter().any(|r| r.contains(&line))
     }
 
+    /// The lines of `file` that are test material: all of them where it is a Rust module
+    /// that is declared for tests alone, as `tests.rs` is by `#[cfg(test)] mod tests;`.
     fn file_regions(&mut self, file: &Path) -> &[RangeInclusive<u32>] {
         self.regions
             .entry(file.to_path_buf())
@@ -142,6 +144,9 @@ impl TestClassifier<'_> {
                 let language = Language::from_path(file);
                 if !has_test_regions(language) {
                     return Vec::new();
+                }
+                if is_test_module(file) {
+                    return std::iter::once(1..=u32::MAX).collect();
                 }
                 std::fs::read_to_string(file)
                     .map(|content| test_regions(&content, language))
@@ -151,16 +156,43 @@ impl TestClassifier<'_> {
     }
 }
 
+/// Whether the Rust module at `file`, or one that it is in, is declared for tests alone. One
+/// that a `#[path]` leads to is not followed.
+fn is_test_module(file: &Path) -> bool {
+    let of_directory = file.file_stem().is_some_and(|stem| stem == "mod");
+    let module = match of_directory {
+        true => file.parent().map(Path::to_path_buf),
+        false => Some(file.with_extension("")),
+    };
+    let Some((name, directory)) = (module.as_deref())
+        .and_then(|module| Some((module.file_name()?.to_str()?, module.parent()?)))
+    else {
+        return false;
+    };
+    let beside = ["mod.rs", "lib.rs", "main.rs"].map(|root| directory.join(root));
+    let declaring = beside.into_iter().chain([directory.with_extension("rs")]);
+    declaring.filter(|above| above != file).any(|above| {
+        let content = std::fs::read_to_string(&above).unwrap_or_default();
+        match declares_module_for_tests(&content, name) {
+            Some(is_for_tests) => is_for_tests || is_test_module(&above),
+            None => false,
+        }
+    })
+}
+
+/// `path` in lower case after a slash, so that a pattern finds its first directory too.
+fn rooted(path: &Path) -> String {
+    format!("/{}", path.to_string_lossy().to_lowercase())
+}
+
 fn is_test_file_default(path: &Path) -> bool {
-    let path_str = path.to_string_lossy().to_lowercase();
+    let path_str = rooted(path);
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
 
     if path_str.contains("/tests/")
         || path_str.contains("/test/")
         || path_str.contains("/__tests__/")
         || path_str.contains("/spec/")
-        || path_str.starts_with("tests/")
-        || path_str.starts_with("test/")
     {
         return true;
     }
@@ -286,6 +318,9 @@ mod tests {
         assert!(scope.is_test_file(Path::new("src/foo.test.ts")));
         assert!(scope.is_test_file(Path::new("src/FooTest.java")));
         assert!(scope.is_test_file(Path::new("src/FooSpec.kt")));
+        for directory in ["tests", "test", "spec", "__tests__"] {
+            assert!(scope.is_test_file(&Path::new(directory).join("support/orders.rb")));
+        }
 
         assert!(!scope.is_test_file(Path::new("src/main.rs")));
         assert!(!scope.is_test_file(Path::new("src/service.kt")));
@@ -313,6 +348,7 @@ mod tests {
         let scope = TestScope::from_config(&config);
 
         assert!(scope.is_test_file(Path::new("src/verification/foo.rs")));
+        assert!(scope.is_test_file(Path::new("verification/foo.rs")));
         assert!(scope.is_test_file(Path::new("tests/foo.rs")));
     }
 
@@ -347,6 +383,29 @@ mod tests {
         let mut classifier = scope.classifier();
         assert!(!classifier.is_test_code(&path, 1));
         assert!(classifier.is_test_code(&path, 5));
+    }
+
+    #[test]
+    fn a_rust_module_declared_for_tests_is_test_code_as_a_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, content) in [
+            ("src/lib.rs", "mod orders;\n#[cfg(test)]\nmod checks;\n"),
+            ("src/orders.rs", "#[cfg(test)]\nmod exercise;\nmod rates;\n"),
+            ("src/orders/exercise.rs", "use super::total;\n"),
+            ("src/orders/rates.rs", "use super::total;\n"),
+            ("src/checks/mod.rs", "pub mod given;\n"),
+            ("src/checks/given.rs", "use crate::orders::total;\n"),
+        ] {
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, content).unwrap();
+        }
+        let scope = TestScope::new();
+        let mut classifier = scope.classifier();
+        let mut is_test = |file: &str| classifier.is_test_code(&dir.path().join(file), 3);
+        assert!(is_test("src/orders/exercise.rs"));
+        assert!(is_test("src/checks/mod.rs") && is_test("src/checks/given.rs"));
+        assert!(!is_test("src/orders/rates.rs") && !is_test("src/orders.rs"));
     }
 
     #[test]
