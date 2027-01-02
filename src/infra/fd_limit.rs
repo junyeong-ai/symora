@@ -216,7 +216,11 @@ mod tests {
             },
         );
         let output = command.output().unwrap();
-        assert!(output.status.success());
+        assert!(
+            output.status.success(),
+            "{output:?} {lower} {}",
+            own.rlim_cur
+        );
         assert_eq!(
             String::from_utf8_lossy(&output.stdout).trim(),
             lower.to_string()

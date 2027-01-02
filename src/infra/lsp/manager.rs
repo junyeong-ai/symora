@@ -774,8 +774,9 @@ pub(crate) mod tests {
     /// exception, for a test about the pool rather than about stopping.
     /// Each keeps its stdout open for as long as it runs (`3>&1`), since the
     /// client takes a closed stdout for a server that exited. `deaf` stops
-    /// reading before it answers `initialize`, so the client's `initialized`
-    /// meets a closed pipe. `stall` is `watch` reading nothing after it
+    /// reading a while before it answers `initialize`, so the client's `initialized`
+    /// meets a closed pipe: a child that another test forks holds every pipe of this
+    /// process until it runs its program. `stall` is `watch` reading nothing after it
     /// registers until the test resumes it ([`FakeServer::resume`]), as a
     /// server busy with one long request reads nothing. `record` writes
     /// down everything it is sent. Any of them holds its answer while the test
@@ -820,7 +821,7 @@ esac
 IFS= read -r _
 [ "$3" = 0 ] || sleep "$3"
 while [ -e "${1%/*}/hold" ]; do sleep 0.05; done
-[ "$2" = deaf ] && exec 0<&-
+[ "$2" = deaf ] && exec 0<&- && sleep 0.2
 printf 'Content-Length: %s\r\n\r\n%s' "${#body}" "$body"
 [ "$2" = record ] && exec cat 3>&1 >"$4"
 if [ "$2" = watch ] || [ "$2" = stall ]; then
@@ -1459,20 +1460,25 @@ exec sleep 600
             fake.assert_all_gone().await;
         }
 
+        /// On macOS a child that another test starts as the pipe is made keeps it for
+        /// good, and the handshake then succeeds. Such a start is made again.
         #[tokio::test]
         async fn a_handshake_that_fails_after_admission_leaves_no_client_pooled() {
-            let fake = FakeServer::new();
-            let manager = fake.manager("deaf", 0);
-            assert!(bounded(manager.of_symbols(Language::Go)).await.is_err());
-            assert!(
-                manager
-                    .peek_client(ServerId::symbols(Language::Go))
-                    .is_none(),
-                "the failed start left its client in the pool"
-            );
+            for _ in 0..5 {
+                let fake = FakeServer::new();
+                let manager = fake.manager("deaf", 0);
+                let is_started = bounded(manager.of_symbols(Language::Go)).await.is_ok();
+                let pooled = manager.peek_client(ServerId::symbols(Language::Go));
+                let is_pooled = pooled.is_some();
 
-            drop(manager);
-            fake.assert_all_gone().await;
+                drop((pooled, manager));
+                fake.assert_all_gone().await;
+                if !is_started {
+                    assert!(!is_pooled, "the failed start left its client in the pool");
+                    return;
+                }
+            }
+            panic!("no handshake failed");
         }
 
         /// A rescan stops the servers that may have missed events, and a
