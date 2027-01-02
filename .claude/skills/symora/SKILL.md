@@ -22,6 +22,7 @@ symora callees src/api.py:12 --to src/db.py:80                 # the calls that 
 symora diff-impact "$(git merge-base main HEAD)" --callers     # what a branch reaches, and the tests that reference it
 ```
 
+- Run it at the top of the repository: it reads the directory it runs in, and from one below, a use elsewhere is not counted.
 - `search symbols` finds declarations by name in the files as they are now, so a zero with neither `incomplete` nor `coverage_gaps` means none has that name. Use `rg` for any other text.
 - A new file in a hidden or an ignored directory (`.github/scripts/x.py`) is not read until git tracks it: `git add` it before you trace or rename what it uses.
 - `refs`, `callers`, `callees`, `implementations`, `context` and `impact` read `file:line` as the declaration on that line or around it. Given a line, `def`, `hover` and `typedef` need the column the name starts at too, and `rename` does unless the line declares one symbol.

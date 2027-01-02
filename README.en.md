@@ -198,7 +198,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `truncated` | Only some items are printed; `count` is exact | Use the option `hints` names to see the rest |
 | `incomplete` · `coverage_gaps` | Something could not be read, so `count` is a lower bound | Fix the cause `hints` names first |
 | `indexing: "unconfirmed"` | The server cannot say it has read the whole project, so `count` is a lower bound. Every server but rust-analyzer and ty carries this | Retrying does not clear it. Do not read a zero as "none" |
-| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, or the package they import is not installed, or leads to its built declarations or to another checkout's copy and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do. Without one, search the name with `rg` |
+| `indexing: "partial"` | Some files that use the name are not counted: the server could not read them, they lie outside the directory the command ran in, or the package they import is not installed, or leads to its built declarations or to another checkout's copy and not to the source. `count` is a lower bound | Follow `hints`, which names the files and what to do. Without one, search the name with `rg` |
 | `indexing: "timed_out"` | The wait ended before the server was ready | Retry shortly |
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
@@ -249,9 +249,10 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python it also renames an attribute that a subclass sets through `self` and the same parameter of an overriding method, and `hints` says where the old name stays. In Go, a method that implements a renamed interface method may be left, and `hints` names it |
 | Renaming a name declared once for each system or build | In Go and Python, `rename` also changes the declarations that the same uses run, and `hints` name one that keeps its name. In Rust and C/C++ it changes the declaration the current build takes in, and `hints` name the files that hold the others |
 | The new name cannot be used, or is in use | A name the language cannot hold is refused. Where the same place already has one of that name, `hints` says where |
+| Renaming what a library declares, or a module, in Python | Changing the uses alone would break them, so `rename` refuses and says where the name comes from |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
-| You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. Search the old name with `rg --hidden` |
-| You want to check the result | `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
+| You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. In Python, `hints` name the strings and the lines of configuration files that write the path of what was renamed. For the rest, search the old name with `rg --hidden` |
+| You want to check the result | Where an edit leaves a syntax error in a file that had none, `edit` gives the place in `syntax_error`. `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
 One file is replaced atomically. `rename` can touch several, and that is not one transaction: if a write fails partway, the error names the files already changed.
 
@@ -269,7 +270,9 @@ This installs the Claude Code skill, as the install script already does. The ski
 
 ## Which files are read
 
-Symora reads the files git tracks. One git does not track is skipped where `.gitignore` matches it or it is hidden and, where the directory you run it in has no `.gitignore`, in a directory with a name that seldom holds source, such as `node_modules`, `build` or `tmp`. An untracked hidden file is read when you name its path, as in `search symbols render --path .storybook`. To leave out a tracked file, list it in `.symora/ignore`.
+Symora reads the files git tracks below the directory you run it in, so run it at the top of the repository. In a directory of one, uses in the rest are not counted: for Python, TypeScript, JavaScript, Go and Rust, `hints` name the files outside that may hold one, and `rename` and `edit delete --expect-no-references` refuse.
+
+A file git does not track is skipped where `.gitignore` matches it or it is hidden and, where the directory you run it in has no `.gitignore`, in a directory with a name that seldom holds source, such as `node_modules`, `build` or `tmp`. An untracked hidden file is read when you name its path, as in `search symbols render --path .storybook`. To leave out a tracked file, list it in `.symora/ignore`.
 
 References and calls in a skipped file are not counted. Where a language server finds a use in one, `hints` names the file, and `rename` edits it too. In Java, C#, PHP and Ruby, those in a hidden directory are not counted even where git tracks the file, nor in Go unless that directory is a module of its own.
 
