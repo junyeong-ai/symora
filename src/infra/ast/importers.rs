@@ -55,17 +55,25 @@ pub fn files_reached<'a>(
             _ => packages.names_of(&file),
         };
         for importer in words.iter().flat_map(|word| importing(word)) {
-            if !reached.contains_key(importer) && imported(importer).iter().any(&names) {
+            let known = reached.get(importer).copied();
+            let is_news = known.is_none() || known == Some(false) && is_direct;
+            if is_news
+                && imported(importer)
+                    .iter()
+                    .any(|named| names(importer, named))
+            {
                 reached.insert(Arc::clone(importer), is_direct);
-                pending.push(Arc::clone(importer));
+                if known.is_none() {
+                    pending.push(Arc::clone(importer));
+                }
             }
         }
     }
     reached
 }
 
-/// What tells that an import, as [`modules_imported`] gives it, names a module.
-type Names = Box<dyn Fn(&PathBuf) -> bool>;
+/// What tells that an import of a file, as [`modules_imported`] gives it, names a module.
+type Names = Box<dyn Fn(&Path, &Path) -> bool>;
 
 /// The words of which an import of the Python module `file` holds one, and what tells it.
 fn names_in_python(file: &Path) -> (Vec<String>, Names) {
@@ -77,7 +85,7 @@ fn names_in_python(file: &Path) -> (Vec<String>, Names) {
     let words = vec![word.to_string_lossy().into_owned()];
     let package = module.parent().unwrap_or(&module).to_path_buf();
     // `from shop import core` names the package, and the module as what it takes.
-    let names = move |named: &PathBuf| module.ends_with(named) || package.ends_with(named);
+    let names = move |_: &Path, named: &Path| module.ends_with(named) || package.ends_with(named);
     (words, Box::new(names))
 }
 
@@ -87,7 +95,9 @@ struct Packages(HashMap<PathBuf, Option<String>>);
 
 impl Packages {
     /// As [`names_in_python`], of a module of TypeScript or JavaScript, which a package is
-    /// named for where it may give what the module declares.
+    /// named for where it may give what the module declares. What names no package is led
+    /// by a configuration, which is taken to put a directory in place of its first part, as
+    /// `@lib/core` is led by `"@lib/*": ["src/*"]`.
     fn names_of(&mut self, file: &Path) -> (Vec<String>, Names) {
         let mut words = names_of_module(file);
         let paths: Vec<PathBuf> = (words.iter().map(PathBuf::from))
@@ -95,9 +105,9 @@ impl Packages {
             .collect();
         let package = file.parent().and_then(|directory| self.around(directory));
         words.extend(package.clone());
-        let names = move |named: &PathBuf| {
+        let names = move |importer: &Path, named: &Path| {
             if named.is_absolute() {
-                return paths.contains(named);
+                return paths.iter().any(|path| path == named);
             }
             let ends = |tail: &Path| paths.iter().any(|path| path.ends_with(tail));
             let text = named.to_string_lossy();
@@ -107,10 +117,17 @@ impl Packages {
                 // `@/prices` and `#prices` are named by what a configuration says.
                 false => Ok(Path::new(text.trim_start_matches(['@', '~', '#', '/']))),
             };
+            let is_led = || {
+                package_of(&text).is_some_and(|package| !is_installed(package, importer))
+                    && text
+                        .split_once('/')
+                        .is_some_and(|(_, rest)| ends(Path::new(rest)))
+            };
             ends(named)
                 || within.is_ok_and(|within| {
                     is_of_package && within.as_os_str().is_empty() || ends(within)
                 })
+                || is_led()
         };
         (words, Box::new(names))
     }
@@ -129,6 +146,12 @@ impl Packages {
     }
 }
 
+/// Whether `package` is installed where `importer` finds it.
+fn is_installed(package: &str, importer: &Path) -> bool {
+    let mut above = importer.ancestors().skip(1);
+    above.any(|directory| directory.join("node_modules").join(package).is_dir())
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -144,8 +167,10 @@ mod tests {
         std::fs::write(at("prices/package.json"), r#"{"name": "@shop/prices"}"#).unwrap();
         let names = |module: &str, importer: &str, content: &str| {
             let (_, names) = Packages::default().names_of(&at(module));
-            modules_imported(&at(importer), content).iter().any(names)
+            let imported = modules_imported(&at(importer), content);
+            imported.iter().any(|named| names(&at(importer), named))
         };
+        std::fs::create_dir_all(at("node_modules/tools")).unwrap();
         let core = "prices/src/core.ts";
         for content in [
             "import { a } from \"../prices/src/core.ts\";",
@@ -154,6 +179,8 @@ mod tests {
             "import a from \"@shop/prices/core\";",
             "import a from \"@/src/core\";",
             "const a = require(\"#core.js\");",
+            "import a from \"@lib/core\";",
+            "import a from \"lib/src/core\";",
         ] {
             assert!(names(core, "app/a.ts", content), "{content}");
         }
@@ -163,6 +190,7 @@ mod tests {
             "import a from \"@/lib/core\";",
             "import a from \"@shop/prices/more\";",
             "import a from \"prices\";",
+            "import a from \"tools/core\";",
         ] {
             assert!(!names(core, "app/a.ts", content), "{content}");
         }
@@ -182,6 +210,10 @@ mod tests {
             ("/w/hub.py", "import shop.core as c\n"),
             ("/w/far.py", "from hub import make\n"),
             ("/w/top.py", "def go():\n    from shop import Order\n"),
+            (
+                "/w/both.py",
+                "from hub import make\nfrom shop import Order\n",
+            ),
             ("/w/other/core.py", ""),
             (
                 "/w/apart.py",
@@ -213,6 +245,7 @@ mod tests {
         assert_eq!(
             reached,
             [
+                ("/w/both.py", true),
                 ("/w/far.py", false),
                 ("/w/hub.py", true),
                 ("/w/lib/shop/__init__.py", true),

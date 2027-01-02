@@ -1,6 +1,7 @@
 //! Reading the project's files as they are now, for the searches that answer
 //! from their text.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -116,6 +117,12 @@ pub fn spells_identifier(text: &str, name: &str) -> bool {
         let after = text[at + name.len()..].chars().next();
         !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
     })
+}
+
+/// Whether one of `names` occurs in `text` as a whole identifier.
+pub fn spells_one_of(text: &str, names: &BTreeSet<String>) -> bool {
+    let mut words = text.split(|c| !is_identifier_char(c));
+    words.any(|word| names.contains(word))
 }
 
 struct SetOnDrop(Arc<AtomicBool>);

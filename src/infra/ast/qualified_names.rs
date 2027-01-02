@@ -13,7 +13,7 @@ use crate::models::symbol::Language;
 
 /// The functions that copy an object with the attributes their keywords name
 /// changed: of `dataclasses` and `copy`, and of `attrs`.
-const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
+pub const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
 
 /// The functions given an object and the name of one of its attributes: the
 /// builtins, `setattr` of `pytest`'s `monkeypatch` and `object` of `mock.patch`.
@@ -342,33 +342,43 @@ pub fn keywords_given_by_value(content: &str, called: &BTreeSet<String>) -> Vec<
 pub fn names_called_by(content: &str, called: &BTreeSet<String>) -> BTreeSet<String> {
     let mut names = called.clone();
     if let Some(tree) = parse(content, Language::Python) {
-        let stand_ins = called
-            .iter()
-            .flat_map(|name| stand_ins(content, &tree, name));
-        names.extend(stand_ins.map(|(name, _)| name));
+        let found = stand_ins(content, &tree, called);
+        names.extend(found.into_iter().map(|found| found.name));
     }
     names
 }
 
-/// The names by which other files may call the function or class `name` through `content`:
-/// one that it is assigned or handed to there, and that of a function that gives it its own
-/// keywords, as `make` in `def make(**given): return Order(**given)`.
-pub fn stand_ins_for(content: &str, name: &str) -> Vec<String> {
-    let may_stand = content.match_indices(name).any(|(at, _)| {
+/// What a module has stand for a function or class of another.
+pub struct StandIn {
+    pub name: String,
+    /// Whether it is a class derived from that one, and made as it is.
+    pub is_derived: bool,
+    is_global: bool,
+}
+
+/// What other files may call one of the functions and classes `names` by through
+/// `content`: what one is assigned, handed to or imported as there, a class derived from
+/// it, and a function that gives it its own keywords, as `make` in
+/// `def make(**given): return Order(**given)`.
+pub fn stand_ins_for(content: &str, names: &BTreeSet<String>) -> Vec<StandIn> {
+    let words = content.split(|c| !is_identifier_char(c));
+    let may_stand = words.filter(|word| names.contains(*word)).any(|word| {
+        let at = word.as_ptr() as usize - content.as_ptr() as usize;
         let line = &content[content[..at].rfind('\n').map_or(0, |end| end + 1)..at];
-        line.contains('=') && !content[at + name.len()..].starts_with('(')
+        let after = &content[at + word.len()..];
+        line.contains('=') && !after.starts_with('(')
+            || line.trim_start().starts_with("class ")
+            || after.starts_with(" as ")
     });
     if !may_stand && !content.contains("**") {
         return Vec::new();
     }
     let tree = parse(content, Language::Python);
-    let found = tree.iter().flat_map(|tree| stand_ins(content, tree, name));
-    let global = found.filter(|(_, is_global)| *is_global);
-    global.map(|(name, _)| name).collect()
+    let found = tree.iter().flat_map(|tree| stand_ins(content, tree, names));
+    found.filter(|found| found.is_global).collect()
 }
 
-/// What stands for `name` in a module, and whether other files reach it.
-fn stand_ins(content: &str, tree: &Tree, name: &str) -> Vec<(String, bool)> {
+fn stand_ins(content: &str, tree: &Tree, names: &BTreeSet<String>) -> Vec<StandIn> {
     let text = |node: Node| &content[node.byte_range()];
     let is_called = |node: Node| {
         let call = std::iter::successors(node.parent(), Node::parent)
@@ -381,8 +391,12 @@ fn stand_ins(content: &str, tree: &Tree, name: &str) -> Vec<(String, bool)> {
     let mut found = Vec::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
-        let named = Some(node).filter(|node| node.kind() == "identifier" && text(*node) == name);
-        let handing = named.filter(|node| is_called(*node)).and_then(|node| {
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+        if node.kind() != "identifier" || !names.contains(text(node)) {
+            continue;
+        }
+        let handing = || {
             let call = enclosing(node, "call").filter(|call| given_by_value(*call).is_some())?;
             let function = enclosing(call, "function_definition")?;
             let name = function.child_by_field_name("name")?;
@@ -392,25 +406,38 @@ fn stand_ins(content: &str, tree: &Tree, name: &str) -> Vec<(String, bool)> {
                 }
                 _ => Some(name),
             }
-        });
-        let assigned = named.filter(|node| !is_called(*node)).and_then(|node| {
+        };
+        let assigned = || {
             let assignment = enclosing(node, "assignment")?;
             let right = assignment.child_by_field_name("right")?;
             assignment
                 .child_by_field_name("left")
                 .filter(|left| left.kind() == "identifier")
                 .filter(|_| right.byte_range().contains(&node.start_byte()))
-        });
-        let alias = (named.and_then(|node| node.parent()?.parent()))
-            .filter(|import| import.kind() == "aliased_import")
-            .and_then(|import| import.child_by_field_name("alias"));
-        found.extend(handing.map(|name| (text(name).to_string(), true)));
-        found.extend([assigned, alias].into_iter().flatten().map(|name| {
-            let is_global = enclosing(name, "function_definition").is_none();
-            (text(name).to_string(), is_global)
+        };
+        let derived = || {
+            let bases = std::iter::successors(node.parent(), Node::parent)
+                .find(|above| !matches!(above.kind(), "attribute" | "subscript"))?;
+            let class = bases.parent()?;
+            (class.child_by_field_name("superclasses") == Some(bases))
+                .then(|| class.child_by_field_name("name"))?
+        };
+        let alias = || {
+            let import = node.parent()?.parent()?;
+            (import.kind() == "aliased_import").then(|| import.child_by_field_name("alias"))?
+        };
+        let (stand_in, is_handing, is_derived) = match is_called(node) {
+            true => (handing(), true, false),
+            false => match derived() {
+                Some(class) => (Some(class), false, true),
+                None => (alias().or_else(assigned), false, false),
+            },
+        };
+        found.extend(stand_in.map(|name| StandIn {
+            name: text(name).to_string(),
+            is_derived,
+            is_global: is_handing || enclosing(name, "function_definition").is_none(),
         }));
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor));
     }
     found
 }
@@ -745,6 +772,30 @@ pub fn hands_keywords_to(content: &str, (line, column): (u32, u32)) -> Vec<(u32,
         Some(handed)
     };
     handing().unwrap_or_default()
+}
+
+/// Where the annotation of what a function gives, whose name stands at a position, names
+/// something.
+pub fn returned_names(content: &str, (line, column): (u32, u32)) -> Vec<(u32, u32)> {
+    let named = || {
+        let tree = parse(content, Language::Python)?;
+        let at = LineStarts::new(content).byte(line, column)?;
+        let function = (tree.root_node())
+            .named_descendant_for_byte_range(at, at + 1)?
+            .parent()
+            .filter(|function| function.kind() == "function_definition")?;
+        let mut names = Vec::new();
+        let mut pending = vec![function.child_by_field_name("return_type")?];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "identifier" {
+                names.push(scalar_start(content, node));
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        Some(names)
+    };
+    named().unwrap_or_default()
 }
 
 /// Whether the variable declared at a position is made of `name`, as `pay` is after
@@ -1233,6 +1284,9 @@ sent = logged(pay)
         ];
         assert_eq!(given, expected);
         assert_eq!(hands_keywords_to(content, (1, 5)), [(3, 14)]);
+        let given = "def a() -> \"m.B\" | m.C: ...\ndef d(): ...\n";
+        assert_eq!(returned_names(given, (1, 5)), [(1, 22), (1, 20)]);
+        assert!(returned_names(given, (2, 5)).is_empty());
         assert!(is_made_of(content, (6, 1), "pay") && !is_made_of(content, (6, 1), "log"));
     }
 

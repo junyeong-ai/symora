@@ -97,12 +97,13 @@ pub fn names_of_module(file: &Path) -> Vec<String> {
 
 /// What tells which module `specifier` names where `file` imports it: the path to it of
 /// a relative one, and of another, which a configuration or a package leads to its
-/// module, the last part. Neither has the extension of a source file.
+/// module, the last part without a sign before it, as `#core` has. Neither has the
+/// extension of a source file.
 fn word_of(file: &Path, specifier: &str) -> String {
     let specifier = without_extension(specifier);
     let (path, name) = specifier.rsplit_once('/').unwrap_or(("", specifier));
     if !is_relative(specifier) {
-        return name.to_string();
+        return name.trim_start_matches(['@', '~', '#']).to_string();
     }
     let mut module = file.parent().unwrap_or(Path::new("")).to_path_buf();
     for part in path.split('/').chain([name]) {

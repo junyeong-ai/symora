@@ -9,7 +9,7 @@ use crate::infra::ast::{
 };
 use crate::infra::cargo_workspaces::crate_around;
 use crate::models::symbol::{Language, Location, Symbol};
-use crate::services::source_scan::spells_identifier;
+use crate::services::source_scan::{spells_identifier, spells_one_of};
 use crate::services::symbols::SymbolExtractor;
 
 /// What the text of a file that uses a symbol holds.
@@ -24,8 +24,12 @@ pub(super) struct Traces {
     /// taken of an object, and a parameter given to what stands for its function, which
     /// either may come from another module.
     pub is_reached_through_others: bool,
-    /// The names of what takes it as a keyword, which a `**value` may hold unseen.
+    /// What takes it as a keyword, which a `**value` may hold unseen, as it is declared.
+    pub called_as: Option<String>,
+    /// The names by which a file may call that.
     pub called: BTreeSet<String>,
+    /// Whether a copy of an object may be given it so, whatever the file calls.
+    is_field: bool,
     /// Whether a use of it spells one of `called`.
     is_given_by_name: bool,
 }
@@ -95,10 +99,8 @@ impl Traces {
             holder,
             Some(Holder::Class(_) | Holder::Callable(_) | Holder::Object)
         );
-        let called = match is_python {
-            true => called_with(content, place).into_iter().collect(),
-            false => BTreeSet::new(),
-        };
+        let called_as = called_with(content, place).filter(|_| is_python);
+        let is_field = called_as.is_some() && matches!(holder, Some(Holder::Class(_)));
         // A class is made by a name of its own, or by that of one derived from it.
         let is_given_by_name = matches!(&holder, Some(Holder::Callable(function))
             if !function.name.starts_with("__"));
@@ -106,7 +108,9 @@ impl Traces {
             spelled,
             imported,
             is_reached_through_others,
-            called,
+            called: called_as.iter().cloned().collect(),
+            called_as,
+            is_field,
             is_given_by_name,
         };
         let is_alone = match (language, holder) {
@@ -141,19 +145,19 @@ impl Traces {
     }
 
     pub fn are_spelled_in(&self, text: &str) -> bool {
-        let mut called = self.called.iter();
-        let is_called = called.any(|name| spells_identifier(text, name));
+        let is_called = spells_one_of(text, &self.called);
         let is_spelled = self
             .spelled
             .iter()
             .all(|name| spells_identifier(text, name));
-        is_spelled && (is_called || !self.is_given_by_name) || is_called && self.may_be_given(text)
+        is_spelled && (is_called || !self.is_given_by_name)
+            || (is_called || self.is_field) && self.may_be_given(text)
     }
 
     /// Whether a call in `text` may give it by a `**value`.
     fn may_be_given(&self, text: &str) -> bool {
         let mut given = keywords_given_by_value(text, &self.called).into_iter();
-        given.any(|given| given.form == Form::Keyword)
+        given.any(|given| given.form == Form::Keyword || self.is_field)
     }
 }
 

@@ -15,7 +15,7 @@ use tokio::sync::Mutex;
 
 use super::LspService;
 use super::projects::files_matching;
-use super::qualified::names_calling;
+use super::qualified::CalledNames;
 use super::traces::Traces;
 use super::written_paths::WrittenPath;
 use crate::error::LspError;
@@ -163,9 +163,15 @@ impl SurroundingsLspService {
         let files = (files.into_iter()).filter(|file| !file.starts_with(&self.root));
         let files: Vec<PathBuf> = files.map(|file| file.to_path_buf()).collect();
         let name = identifier_at(&content, (at.line, at.column)).unwrap_or_default();
-        for called in std::mem::take(&mut traces.called) {
-            traces.called.extend(around.names_calling(called).await?);
+        let mut calling = CalledNames::of(traces.called_as.clone());
+        while !calling.unread.is_empty() {
+            let spelling = around.spelling(|spelled| {
+                let mut names = calling.unread.iter();
+                names.any(|name| spelled.may_hold(name))
+            });
+            calling.read_in(spelling).await?;
         }
+        traces.called = calling.names;
         let mut files = files_matching(&files, move |text| traces.are_spelled_in(text)).await?;
         if language == Language::Python
             && let Ok(path) = WrittenPath::to(name, std::iter::once(at), &self.top).await
@@ -266,12 +272,6 @@ impl Surroundings {
             let mut words = path.words();
             words.any(|words| words.iter().all(|word| spelled.may_hold(word)))
         })
-    }
-
-    /// The names by which a file may call what is `called`.
-    async fn names_calling(&self, called: String) -> Result<BTreeSet<String>, LspError> {
-        let files = self.spelling(|spelled| spelled.may_hold(&called));
-        names_calling(files, called).await
     }
 
     fn spelling(&self, is_asked: impl Fn(&Spelled) -> bool) -> Vec<PathBuf> {

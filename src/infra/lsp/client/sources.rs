@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use super::LspClient;
@@ -30,6 +30,8 @@ pub(super) struct Sources {
     changed: Mutex<BTreeSet<PathBuf>>,
     /// Counts the times a file came, went or imported something else.
     reshaped: AtomicU64,
+    /// Whether a manifest changed that may name a package of JavaScript otherwise.
+    may_be_renamed: AtomicBool,
     read: tokio::sync::Mutex<Option<ReadSources>>,
 }
 
@@ -61,6 +63,12 @@ enum Names {
 
 impl Sources {
     pub(super) fn note(&self, changes: &[FileChange], language: Language) {
+        if changes
+            .iter()
+            .any(|change| change.path.ends_with("package.json"))
+        {
+            self.may_be_renamed.store(true, Ordering::Release);
+        }
         let concerns = |change: &FileChange| {
             change.kind != PathKind::File || is_told_of(&change.path, language)
         };
@@ -169,13 +177,15 @@ impl LspClient {
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
                 if is_reshaped {
                     self.sources.reshaped.fetch_add(1, Ordering::AcqRel);
-                    (sources.reached.lock())
-                        .expect("reached files lock poisoned")
-                        .clear();
+                    self.sources.may_be_renamed.store(true, Ordering::Release);
                 }
                 sources
             }
         };
+        if self.sources.may_be_renamed.swap(false, Ordering::AcqRel) {
+            let mut reached = sources.reached.lock().expect("reached files lock poisoned");
+            reached.clear();
+        }
         answer(read.insert(sources))
     }
 }

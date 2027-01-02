@@ -35,10 +35,10 @@ pub use python_exports::{
     PythonModule, leads_to, module_name, python_modules_giving, words_of_python_imports,
 };
 pub use qualified_names::{
-    Form, Holder, QualifiedName, Through, attributes_read_past, called_with, hands_keywords_to,
-    holder_of, is_made_of, keywords_given_by_value, names_called_by, parameter_in_overloads,
-    parameter_of, qualified_at, qualified_names, reads_by_name, stand_ins_for, taken_of,
-    takes_any_keyword,
+    COPIES_WITH_CHANGES, Form, Holder, QualifiedName, StandIn, Through, attributes_read_past,
+    called_with, hands_keywords_to, holder_of, is_made_of, keywords_given_by_value,
+    names_called_by, parameter_in_overloads, parameter_of, qualified_at, qualified_names,
+    reads_by_name, returned_names, stand_ins_for, taken_of, takes_any_keyword,
 };
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, WrittenName, final_generic_classes, is_brought_in_at,

@@ -66,6 +66,20 @@ const OBJECTS: [(&str, &str, &str, &str); 14] = [
     ),
 ];
 
+/// The ways to come by an object of which a copy is made with changes that the file does
+/// not show: as many as a hint names.
+const COPIED: [&str; 9] = [
+    "through_a_module",
+    "given",
+    "passed_on",
+    "looped",
+    "held",
+    "awaited",
+    "untyped",
+    "of_any_type",
+    "own",
+];
+
 /// A way to use the field `{n}` of the object `{o}`.
 const FORMS: [(&str, &str); 8] = [
     ("dot", "print({o}.{n})"),
@@ -91,7 +105,7 @@ const FORMS: [(&str, &str); 8] = [
 ];
 
 /// A way to come by the function `pay`.
-const FUNCTIONS: [(&str, &str, &str); 7] = [
+const FUNCTIONS: [(&str, &str, &str); 8] = [
     ("imported", "from shop.core import {f}", "{f}"),
     ("through_a_module", "import shop.core as c", "c.{f}"),
     ("renamed", "from shop.core import {f} as pay", "pay"),
@@ -103,10 +117,28 @@ const FUNCTIONS: [(&str, &str, &str); 7] = [
         "forward_{f}",
     ),
     ("local", "from shop.core import {f}\nf = {f}", "f"),
+    (
+        "renamed_before",
+        "from app.alias import build_{f}",
+        "build_{f}",
+    ),
+];
+
+/// A way to come by what makes a `Ticket`.
+const MAKERS: [(&str, &str, &str); 5] = [
+    ("itself", "from shop.core import Ticket", "Ticket"),
+    ("derived", "from app.hub import Pass", "Pass"),
+    ("derived_again", "from app.alias import DayPass", "DayPass"),
+    (
+        "wrapped",
+        "from app.hub import logged_ticket",
+        "logged_ticket",
+    ),
+    ("renamed_before", "from app.alias import Seated", "Seated"),
 ];
 
 /// A way to give the function `{f}` its parameter `{n}`.
-const GIVEN: [(&str, &str); 6] = [
+const GIVEN: [(&str, &str); 7] = [
     ("keyword", "{f}({n}=2)"),
     ("written", "{f}(**{'{n}': 2})"),
     ("mapping", "options = {'{n}': 2}\n{f}(**options)"),
@@ -121,6 +153,10 @@ const GIVEN: [(&str, &str); 6] = [
     (
         "runner",
         "def run(job, **given):\n    return job(**given)\n\n\nrun({f}, {n}=2)",
+    ),
+    (
+        "unseen",
+        "from app.given import rate\n{f}(**rate('unseen'))",
     ),
 ];
 
@@ -150,7 +186,7 @@ const PATHS: [(&str, &str); 9] = [
 ];
 
 /// As [`OBJECTS`], of TypeScript, and of JavaScript where the file's extension says so.
-const TYPED_OBJECTS: [(&str, &str, &str); 7] = [
+const TYPED_OBJECTS: [(&str, &str, &str); 8] = [
     (
         "made.ts",
         "import { Order } from '../lib/core.ts';",
@@ -181,6 +217,11 @@ const TYPED_OBJECTS: [(&str, &str, &str); 7] = [
         "loaded.ts",
         "const { fetchIt } = await import('./hub.ts');",
         "fetchIt()",
+    ),
+    (
+        "aliased.ts",
+        "import { Order } from '@shop/core.ts';\nconst made = (): any => new Order();",
+        "made()",
     ),
 ];
 
@@ -229,7 +270,8 @@ impl Combined {
             (
                 "tsconfig.json",
                 "{\"compilerOptions\": {\"module\": \"nodenext\", \"target\": \"esnext\", \
-                 \"allowJs\": true, \"noEmit\": true, \"allowImportingTsExtensions\": true}, \
+                 \"allowJs\": true, \"noEmit\": true, \"allowImportingTsExtensions\": true, \
+                 \"paths\": {\"@shop/*\": [\"./lib/*\"]}}, \
                  \"include\": [\"lib\", \"app\"]}\n",
             ),
             (
@@ -271,7 +313,18 @@ impl Combined {
                 }
             }
         }
+        fields += "    copied: int = 1\n";
+        for (way, opening, object, around) in OBJECTS {
+            if COPIED.contains(&way) {
+                let used = format!("dataclasses.replace({object}, **member())");
+                let opening =
+                    format!("{opening}\nimport dataclasses\nfrom app.given import member");
+                let body = format!("{opening}\n\n{}\n", around.replace("{}", &used));
+                all.add(&format!("app/u_copied_{way}.py"), "copied", body);
+            }
+        }
         let (mut functions, mut others) = (String::new(), String::new());
+        let mut aliases = String::new();
         for (given, code) in GIVEN {
             let (function, name) = (format!("pay_{given}"), format!("rate_{given}"));
             functions += &format!("def {function}({name}: int = 1) -> int:\n    return 1\n\n\n");
@@ -279,11 +332,21 @@ impl Combined {
                 "again_{function} = {function}\nlogged_{function} = logged({function})\n\n\n\
                  def forward_{function}(**given):\n    return {function}(**given)\n\n\n"
             );
+            aliases += &format!("from shop.core import {function} as build_{function}\n");
             for (way, opening, called) in FUNCTIONS {
                 let called = called.replace("{f}", &function);
                 let code = code.replace("{f}", &called).replace("{n}", &name);
                 let body = format!("{}\n\n{code}\n", opening.replace("{f}", &function));
                 all.add(&format!("app/u_{given}_{way}.py"), &name, body);
+            }
+        }
+        for (way, opening, called) in MAKERS {
+            for (given, code) in [
+                ("keyword", "{f}(seat=2)"),
+                ("unseen", "from app.given import place\n{f}(**place())"),
+            ] {
+                let body = format!("{opening}\n\n{}\n", code.replace("{f}", called));
+                all.add(&format!("app/u_seat_{given}_{way}.py"), "seat", body);
             }
         }
         for (way, code) in PATHS {
@@ -297,6 +360,7 @@ impl Combined {
         all.add("app/entry.toml", "settle", entry);
         let core = format!(
             "from dataclasses import dataclass\n\n\n@dataclass\nclass Order:\n{fields}\n\n\
+             class Ticket:\n    def __init__(self, seat: int = 1) -> None:\n        pass\n\n\n\
              {functions}def settle() -> int:\n    return 1\n"
         );
         let hub = format!(
@@ -309,7 +373,12 @@ impl Combined {
              class Holder:\n    def __init__(self) -> None:\n        self.held = Order()\n\n\n\
              class Special(Order): ...\n\n\n\
              def logged(job):\n    @functools.wraps(job)\n    def run(*a, **given):\n        \
-             return job(*a, **given)\n\n    return run\n\n\n{others}"
+             return job(*a, **given)\n\n    return run\n\n\n\
+             class Pass(Ticket): ...\n\n\nlogged_ticket = logged(Ticket)\n{others}"
+        );
+        let alias = format!(
+            "from app.hub import Pass\nfrom shop.core import Ticket as Seated\n{aliases}\n\n\
+             class DayPass(Pass): ...\n"
         );
         for (file, content) in [
             ("ty.toml", "[environment]\nroot = [\"lib\", \".\"]\n"),
@@ -321,6 +390,13 @@ impl Combined {
             ("lib/shop/core.py", &core),
             ("app/__init__.py", ""),
             ("app/hub.py", &hub),
+            ("app/alias.py", &alias),
+            (
+                "app/given.py",
+                "def rate(of: str) -> dict:\n    return {'rate_' + of: 2}\n\n\n\
+                 def member() -> dict:\n    return {'cop' + 'ied': 5}\n\n\n\
+                 def place() -> dict:\n    return {'se' + 'at': 2}\n",
+            ),
             (
                 "app/far.py",
                 "from app.hub import fetch\n\n\ndef fetch_far():\n    return fetch()\n",
