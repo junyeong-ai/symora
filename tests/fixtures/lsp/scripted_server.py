@@ -2,7 +2,8 @@ import json
 import pathlib
 import sys
 
-source = pathlib.Path(sys.argv[1])
+# As symora names it, which resolves the links of its root.
+source = pathlib.Path(sys.argv[1]).resolve()
 mode = sys.argv[2]
 concurrent = mode == "concurrent-rename"
 pending = None

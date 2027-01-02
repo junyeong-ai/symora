@@ -24,7 +24,7 @@ use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
     Holder, PythonModule, QualifiedName, Through, WrittenName, attribute_at, can_hold_name,
-    declared_in_package_too, holder_of, identifier_at, imports_name, is_alias_at,
+    declared_in_package_too, holder_of, identifier_at, identifier_start, imports_name, is_alias_at,
     is_identifier_char, module_name, qualified_at, qualified_names,
 };
 use crate::infra::file_filter::{FileFilter, has_extension};
@@ -86,7 +86,11 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     let ctx = &app.output;
     let loc = args.loc.resolve(app).await?.resolve(Some(app.root()))?;
     let loc = match loc.column_explicit {
-        true => loc,
+        true => {
+            let content = std::fs::read_to_string(&loc.file)?;
+            let column = identifier_start(&content, (loc.line, loc.column));
+            ParsedLocation { column, ..loc }
+        }
         false => declared_on(app, loc).await?,
     };
 
@@ -374,6 +378,16 @@ async fn whole_rename(
     let Some(renamed) = answer.data.as_mut() else {
         return Ok((answer, Vec::new()));
     };
+    let source = ProjectSource::of(app.root());
+    if let Some(declared) = declared_by_another(lsp, &source, loc, renamed).await? {
+        return Err(keeps_its_declaration(
+            app.root(),
+            loc,
+            &declared,
+            renamed,
+            new_name,
+        ));
+    }
     if language == Language::Go {
         let unused = add_other_builds(app, loc, new_name, renamed).await?;
         let implementing = kept_implementations(app, loc, renamed).await?;
@@ -386,10 +400,10 @@ async fn whole_rename(
     let symbols = lsp.find_symbols(&loc.file, options.clone()).await?;
     let anchor = anchor_at(lsp, loc, &symbols, loc.line, loc.column, options).await?;
     let declared = Location::point(anchor.file, anchor.line, anchor.column);
-    if !renamed.edits(&declared) || !declared.file.starts_with(app.root()) {
+    if !renamed.edits(&declared) {
         let Some((alias, name)) = alias_among(app.root(), renamed, new_name) else {
             let declaring = declaring_name(lsp, loc, &declared).await?;
-            if let Some(at) = declaring.filter(|at| at.file.starts_with(app.root()))
+            if let Some(at) = declaring.filter(|at| source.holds(&at.file))
                 && let (answer, kept) = Box::pin(whole_rename(app, &at, new_name)).await?
                 && answer.data.is_some()
             {
@@ -459,6 +473,44 @@ async fn whole_rename(
     };
     kept.extend(kept_in_text(app.root(), renamed, name, &holders));
     Ok((answer, kept))
+}
+
+/// Where a file that is no source of the project, as one of an installed library is not,
+/// declares what `renamed` would give another name there, or leave behind: every server
+/// writes wherever it finds the name. What such a file only uses is renamed with the rest.
+async fn declared_by_another(
+    lsp: &dyn LspService,
+    source: &ProjectSource,
+    loc: &ParsedLocation,
+    renamed: &RenameResult,
+) -> Result<Option<Location>, LspError> {
+    let declared = |file, line, column| async move {
+        match lsp.goto_definition(file, line, column).await {
+            Ok(named) => Ok(named.data.map(|named| named.location)),
+            Err(error) if error.is_unsupported() => Ok(None),
+            Err(error) => Err(error),
+        }
+    };
+    let others = renamed.changes.iter();
+    for change in others.filter(|change| !source.holds(&change.file)) {
+        for edit in &change.edits {
+            let (line, column) = (edit.range.start.line + 1, edit.range.start.character + 1);
+            let named = declared(&change.file, line, column).await?;
+            if named.is_none_or(|named| !source.holds(&named.file)) {
+                let at = Location::point(change.file.clone(), line, column);
+                return Ok(Some(at));
+            }
+        }
+    }
+    // Python's is told with what an import may be given in its place, and tsc gives one.
+    if matches!(
+        Language::from_path(&loc.file),
+        Language::Python | Language::TypeScript | Language::JavaScript
+    ) {
+        return Ok(None);
+    }
+    let named = declared(&loc.file, loc.line, loc.column).await?;
+    Ok(named.filter(|at| !source.holds(&at.file)))
 }
 
 /// Where `renamed` writes `new_name`.
@@ -602,8 +654,8 @@ async fn add_uses_through_module(
     Ok(())
 }
 
-/// The refusal of a rename that edits what uses a name and not what declares it: a module,
-/// which its file names, or what lies outside the project. ty (1.5.0) renames both.
+/// The refusal of a rename of what the project does not declare by that name: a module,
+/// which its file names, or what a library declares.
 fn keeps_its_declaration(
     root: &Path,
     loc: &ParsedLocation,
@@ -625,8 +677,8 @@ fn keeps_its_declaration(
              uses alone would break them."
         ),
         _ => format!(
-            "`{name}` is declared in {file}, which the rename does not edit, so its uses would \
-             not find it."
+            "`{name}` is declared in {file}, which is no source of this project, and a rename \
+             would part it from what else uses it."
         ),
     };
     let instead = match is_imported {

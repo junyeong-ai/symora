@@ -55,8 +55,23 @@ pub fn is_identifier_char(c: char) -> bool {
 pub fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> {
     let start = LineStarts::new(content).byte(line, column)?;
     let rest = &content[start..];
-    let end = rest
-        .find(|character: char| !is_identifier_char(character) && character != '$')
-        .unwrap_or(rest.len());
+    let end = rest.find(ends_identifier).unwrap_or(rest.len());
     (end > 0).then(|| &rest[..end])
+}
+
+/// The column where the identifier that a position is in begins: the position's own
+/// outside any.
+pub fn identifier_start(content: &str, (line, column): (u32, u32)) -> u32 {
+    let text = content.lines().nth(line as usize - 1).unwrap_or_default();
+    let before: Vec<char> = text.chars().take(column as usize - 1).collect();
+    let is_in_one = text
+        .chars()
+        .nth(before.len())
+        .is_some_and(|c| !ends_identifier(c));
+    let within = before.iter().rev().take_while(|c| !ends_identifier(**c));
+    column - if is_in_one { within.count() as u32 } else { 0 }
+}
+
+fn ends_identifier(character: char) -> bool {
+    !is_identifier_char(character) && character != '$'
 }

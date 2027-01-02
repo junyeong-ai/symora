@@ -1005,6 +1005,92 @@ fn a_python_name_whose_declaration_stays_is_not_renamed() {
     assert_eq!(page["items"][0]["edit_count"], 2, "{page}");
 }
 
+/// Every server finds the name in the files of a library kept below the root, where no git
+/// gives them back, and writes the new one over it or over the uses alone.
+#[test]
+#[ignore = "requires language servers; run: cargo test --test lang_fixtures -- --ignored"]
+fn what_a_library_below_the_root_declares_is_not_renamed() {
+    let cases: [(&str, &str, &[(&str, &str)]); 5] = [
+        (
+            "ty",
+            "app.py:3:1",
+            &[
+                ("ty.toml", "[environment]\nextra-paths = [\"deps\"]\n"),
+                ("deps/lib1.py", "def greet(): ...\n"),
+                ("app.py", "from lib1 import greet\n\ngreet()\n"),
+            ],
+        ),
+        (
+            "tsc",
+            "app.ts:2:5",
+            &[
+                ("tsconfig.json", "{\"files\": [\"app.ts\"]}"),
+                ("deps/lib1.ts", "export function greet() {}\n"),
+                (
+                    "app.ts",
+                    "import * as l from \"./deps/lib1\";\nl.greet();\n",
+                ),
+            ],
+        ),
+        (
+            "gopls",
+            "main.go:5:21",
+            &[
+                ("go.mod", "module ex.com/app\n\ngo 1.24\n"),
+                ("deps/lib1/a.go", "package lib1\n\nfunc Greet() {}\n"),
+                (
+                    "main.go",
+                    "package main\n\nimport \"ex.com/app/deps/lib1\"\n\nfunc main() { lib1.Greet() }\n",
+                ),
+            ],
+        ),
+        (
+            "rust-analyzer",
+            "src/main.rs:1:19",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"app\"\nedition = \"2024\"\n[dependencies]\nlib1.path = \"deps/lib1\"\n",
+                ),
+                (
+                    "deps/lib1/Cargo.toml",
+                    "[package]\nname = \"lib1\"\nedition = \"2024\"\n",
+                ),
+                ("deps/lib1/src/lib.rs", "pub fn greet() {}\n"),
+                ("src/main.rs", "fn main() { lib1::greet(); }\n"),
+            ],
+        ),
+        (
+            "clangd",
+            "main.cpp:2:21",
+            &[
+                ("deps/lib1.h", "int greet();\n"),
+                (
+                    "main.cpp",
+                    "#include \"deps/lib1.h\"\nint main() { return greet(); }\n",
+                ),
+            ],
+        ),
+    ];
+    for (server, at, sources) in cases {
+        require(server);
+        let repo = repository(sources);
+        std::fs::write(repo.path().join(".gitignore"), "deps\ntarget\n").unwrap();
+        let session = Session::new(&format!("a_library_read_by_{server}"), repo.path());
+        session.ask(&["symbols", at.split(':').next().unwrap()]);
+        let page = session.ask(&["rename", at, "Renamed", "--accept-unconfirmed"]);
+        let message = page["error"]["message"].as_str().unwrap_or_default();
+        assert!(
+            message.contains("no source of this project"),
+            "{server}: {page}"
+        );
+        for (file, content) in sources {
+            let now = std::fs::read_to_string(repo.path().join(file)).unwrap();
+            assert_eq!(now, *content, "{server} wrote {file}");
+        }
+    }
+}
+
 /// A module and the stub beside it declare one thing, which runs by the one and is
 /// checked by the other. ty counts the uses for the stub alone, and renames the two apart.
 #[test]
