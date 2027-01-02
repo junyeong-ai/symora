@@ -1,7 +1,7 @@
 ---
 name: symora
 metadata:
-  version: 0.53.0
+  version: 0.54.0
 description: Use before Grep or rg to find where a function, class or method is declared, used or called, what changing it breaks or what a diff reaches, and to edit or rename it by declaration. The symora CLI tells which declaration each use belongs to, which a text search cannot where names repeat.
 allowed-tools: Bash(symora search *), Bash(symora symbols *), Bash(symora def *), Bash(symora refs *), Bash(symora typedef *), Bash(symora implementations *), Bash(symora callers *), Bash(symora callees *), Bash(symora hover *), Bash(symora context *), Bash(symora impact *), Bash(symora diff-impact *), Bash(symora diagnostics *), Bash(symora edit *), Bash(symora rename *), Bash(symora doctor *), Bash(symora daemon restart --project*)
 ---
