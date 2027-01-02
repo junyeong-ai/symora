@@ -301,9 +301,9 @@ pub struct Markers {
     unseen: AtomicU64,
 }
 
-/// How long a marker is waited for. One reported later than this comes from a system
-/// that is behind by seconds, or is lost.
-const MARKER_WAIT: Duration = Duration::from_secs(1);
+/// How long a marker is waited for, which every command may have to where the system is
+/// behind. What it tells of then is no source, and seldom changes between two commands.
+const MARKER_WAIT: Duration = Duration::from_millis(300);
 
 /// How many markers this process has written, whatever watch they were for.
 static MARKERS: AtomicU64 = AtomicU64::new(0);
@@ -319,11 +319,13 @@ impl Markers {
     /// watch is behind: until a marker passes again, none is waited for.
     pub async fn catch_up(&self) -> std::io::Result<()> {
         let marker = MARKERS.fetch_add(1, Ordering::AcqRel) + 1;
-        // Removed when dropped, by a caller that stops waiting too.
-        let _file = tempfile::Builder::new()
-            .prefix(&format!("{}{marker}", marker_prefix()))
-            .rand_bytes(0)
-            .tempfile_in(&self.directory)?;
+        // Reported all the same once it is gone, and left behind by no process that ends.
+        drop(
+            tempfile::Builder::new()
+                .prefix(&format!("{}{marker}", marker_prefix()))
+                .rand_bytes(0)
+                .tempfile_in(&self.directory)?,
+        );
         let mut reported = self.reported.subscribe();
         if *reported.borrow_and_update() < self.unseen.load(Ordering::Acquire) {
             return Ok(());
@@ -1607,8 +1609,8 @@ mod tests {
         markers.catch_up().await.unwrap();
         let waited_for = markers.unseen.load(Ordering::Acquire);
         assert!(waited_for > unreported);
-        let second = tokio::time::timeout(MARKER_WAIT / 2, markers.catch_up());
-        second.await.expect("no second wait").unwrap();
+        markers.catch_up().await.unwrap();
+        assert_eq!(markers.unseen.load(Ordering::Acquire), waited_for);
 
         // Any of those written may be lost, and a later one tells as much.
         let pass = async {
