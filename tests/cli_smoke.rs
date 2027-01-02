@@ -1607,6 +1607,8 @@ fn an_edit_of_a_first_line_keeps_the_mark_a_file_opens_with() {
 
     let (answer, _) = edited(&["edit", "delete", "m.py", "--symbol", "A/run"]);
     assert_eq!(answer["syntax_error"]["line"], 1, "{answer}");
+    let confirm = "symora diagnostics -- 'm.py'";
+    assert_eq!(answer["syntax_error"]["confirm"], confirm, "{answer}");
     let pattern = "(function_definition) @f";
     let edit = [
         "edit",
@@ -1619,6 +1621,9 @@ fn an_edit_of_a_first_line_keeps_the_mark_a_file_opens_with() {
     ];
     let (answer, _) = edited(&[&edit[..], &["--text", "def ("]].concat());
     assert_eq!(answer["syntax_error"]["line"], 2, "{answer}");
+    let (answer, _) = edited(&[&edit[..], &["--text", "def (", "--dry-run"]].concat());
+    assert_eq!(answer["syntax_error"]["line"], 2, "{answer}");
+    assert!(answer["syntax_error"].get("confirm").is_none(), "{answer}");
 }
 
 /// A statement that declares several names is the whole declaration of

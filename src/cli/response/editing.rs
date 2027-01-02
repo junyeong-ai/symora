@@ -3,7 +3,7 @@
 use serde::Serialize;
 
 use super::lsp::DiagnosticOutput;
-use super::{LocationOutput, PositionOutput, Section};
+use super::{LocationOutput, Section};
 
 /// The one output shape every `edit` subcommand emits. One splice, one
 /// record: symbol-targeted operations carry `target_*`; pattern
@@ -34,7 +34,7 @@ pub struct EditOutput {
     /// Where the file as edited first reads as a syntax error, when it held none
     /// before. A pattern says it once for the file.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub syntax_error: Option<PositionOutput>,
+    pub syntax_error: Option<SyntaxErrorOutput>,
     /// `delete` only: references outside the deleted span that would
     /// dangle, at their positions in the file as the response leaves it, so
     /// an applied delete's same-file references below the span move up by
@@ -58,6 +58,16 @@ pub struct EditOutput {
     /// Closes the read->edit->verify loop across the blast radius in one call.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub caller_verification: Option<CallerVerification>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SyntaxErrorOutput {
+    pub line: u32,
+    pub column: u32,
+    /// The command that asks the language's own server: a grammar reads syntax newer than
+    /// itself as an error. Absent on a dry run, which leaves nothing to ask about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirm: Option<String>,
 }
 
 /// Diagnostics for the files that reference the edited symbol — the one-hop

@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::app::App;
 use crate::cli::OutputError;
 use crate::cli::response::disclosure::name_some;
-use crate::cli::response::{EditOutput, LineRange, PositionOutput, Section};
+use crate::cli::response::{EditOutput, LineRange, Section, SyntaxErrorOutput};
 use crate::infra::ast::grammar;
 use crate::infra::ast::pattern::{PatternError, PatternMatch, matches_of};
 use crate::infra::file_filter::has_extension;
@@ -185,13 +185,13 @@ pub(super) async fn pattern_edit(
         #[serde(skip_serializing_if = "Option::is_none")]
         preview_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
-        syntax_error: Option<PositionOutput>,
+        syntax_error: Option<SyntaxErrorOutput>,
         #[serde(flatten)]
         section: Section<EditOutput>,
     }
     app.output.print_success(PatternOutput {
         preview_id,
-        syntax_error: syntax_error_made(&abs_path, &doc.content, &new_content),
+        syntax_error: syntax_error_made(app, &abs_path, &doc.content, &new_content, dry_run),
         section,
     });
     finish(app, &abs_path, dry_run).await;

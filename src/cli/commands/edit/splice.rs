@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result};
 
 use crate::app::App;
-use crate::cli::response::{EditOutput, LineRange, PositionOutput};
+use crate::cli::response::{EditOutput, LineRange, SyntaxErrorOutput};
+use crate::cli::utils::shell_arg;
 use crate::models::symbol::Language;
 
 use super::EditPreview;
@@ -162,7 +163,7 @@ impl FileDocument {
             dry_run,
             preview,
             preview_id,
-            syntax_error: syntax_error_made(&self.file, &self.content, &new_content),
+            syntax_error: syntax_error_made(app, &self.file, &self.content, &new_content, dry_run),
             dangling_references: None,
             references_status: None,
             diagnostics: None,
@@ -171,14 +172,25 @@ impl FileDocument {
     }
 }
 
-/// Where `after` first holds a syntax error that an edit of `before` made.
-pub(super) fn syntax_error_made(file: &Path, before: &str, after: &str) -> Option<PositionOutput> {
+/// Where `after`, which `file` holds unless the edit of `before` is a dry run, first has a
+/// syntax error that the edit made.
+pub(super) fn syntax_error_made(
+    app: &App,
+    file: &Path,
+    before: &str,
+    after: &str,
+    dry_run: bool,
+) -> Option<SyntaxErrorOutput> {
     let language = Language::from_path(file);
     let (line, column) = crate::infra::ast::syntax_error_made(before, after, language)?;
-    Some(PositionOutput {
+    let confirm = || {
+        let file = shell_arg(&app.output.relative_path(file));
+        format!("symora diagnostics -- {file}")
+    };
+    Some(SyntaxErrorOutput {
         line,
         column,
-        degraded_column: None,
+        confirm: (!dry_run).then(confirm),
     })
 }
 

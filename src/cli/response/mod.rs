@@ -24,7 +24,7 @@ pub use analysis::{
 };
 pub use editing::{
     CallerFileDiagnostics, CallerVerification, EditDiagnostics, EditOutput, FileChangeOutput,
-    LineRange,
+    LineRange, SyntaxErrorOutput,
 };
 pub use lsp::{
     CallHierarchyOutput, CallSite, DefinitionOutput, DiagnosticOutput, DisclosesIndexing,

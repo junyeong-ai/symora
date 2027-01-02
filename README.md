@@ -252,7 +252,7 @@ flowchart LR
 | 라이브러리가 선언한 이름이나 Python 모듈의 이름을 바꿀 때 | 사용처만 바뀌면 코드가 깨지므로 거부하고, 이름이 정해지는 곳을 알려 줍니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`일 때만 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용할 수 있습니다. `timed_out`이면 다시 실행하고, `partial`이면 `hint`대로 빠진 파일을 해결합니다 |
 | 이름을 바꾼 뒤 옛 이름이 남았는지 볼 때 | 타입을 알 수 없는 값, 문자열, 주석에는 옛 이름이 남을 수 있고, 진단에도 나오지 않습니다. Python에서는 바꾼 선언의 경로를 적은 문자열과 설정 파일의 줄을 `hints`에 적습니다. 나머지는 `rg --hidden`으로 옛 이름을 찾으세요 |
-| 고친 뒤 확인할 때 | `edit`은 문법에 맞던 파일이 편집으로 깨지면 그 위치를 `syntax_error`에 적습니다(C/C++ 제외). `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
+| 고친 뒤 확인할 때 | `edit`은 문법에 맞던 파일이 편집으로 깨지면 그 위치를 `syntax_error`에 적습니다(C/C++ 제외). 문법 해석기가 아직 모르는 새 문법도 오류로 읽으므로, `confirm`에 적힌 명령으로 확인하세요. `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
 
 파일 하나는 원자적으로 바뀌지만, 여러 파일을 고치는 `rename`은 하나의 트랜잭션이 아닙니다. 중간에 실패하면 오류가 이미 바뀐 파일을 알려 줍니다.
 
