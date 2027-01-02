@@ -8,7 +8,8 @@
 //! [`projects`]: super::projects
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
 
 use futures::future::try_join_all;
 
@@ -26,6 +27,8 @@ use crate::models::symbol::Language;
 struct Import {
     file: PathBuf,
     at: (u32, u32),
+    /// What the name is of, by its path without an extension.
+    of: PathBuf,
 }
 
 /// The files that may use what `declared` declares by such an import, beside those of
@@ -40,7 +43,7 @@ pub(super) async fn importing_unresolved(
         return Ok(Vec::new());
     }
     let content = tokio::fs::read_to_string(module).await?;
-    let Some(traces) = Traces::of(&declared.at, &content) else {
+    let Some(traces) = Traces::of(&declared.at, &content, client.root()) else {
         return Ok(Vec::new());
     };
     let known: BTreeSet<PathBuf> = known.iter().map(|at| uri_to_path(&at.uri)).collect();
@@ -56,11 +59,11 @@ pub(super) async fn importing_unresolved(
             continue;
         };
         for (name, at) in python_modules_giving(&content, &imported) {
-            if may_name(name, module) {
+            if let Some(of) = named_on(name, module) {
                 let directory = file.parent().unwrap_or(Path::new("")).to_path_buf();
                 let alike = imports.entry((name.to_string(), directory)).or_default();
                 let file = file.clone();
-                alike.push(Import { file, at });
+                alike.push(Import { file, at, of });
             }
         }
     }
@@ -85,15 +88,16 @@ pub(super) async fn importing_unresolved(
 }
 
 /// The files of `alike`, imports of one name from one directory, where it leads to
-/// nothing. An example in a docstring reads as an import, and leads nowhere either.
+/// nothing from any. An example in a docstring reads as an import, and leads nowhere
+/// either.
 async fn unresolved_among(client: &LspClient, alike: &[Import]) -> Result<Vec<PathBuf>, LspError> {
     let mut files = Vec::new();
     for import in alike {
         let Ok(content) = tokio::fs::read_to_string(&import.file).await else {
             continue;
         };
-        if files.is_empty() && is_resolved(client, import, &content).await? {
-            return Ok(files);
+        if is_resolved(client, import, &content).await? {
+            return Ok(Vec::new());
         }
         if PythonModule::read(&content).is_some_and(|module| module.is_imported_at(import.at)) {
             files.push(import.file.clone());
@@ -116,21 +120,26 @@ async fn is_resolved(client: &LspClient, import: &Import, content: &str) -> Resu
     if leads(import.at).await? {
         return Ok(true);
     }
-    for at in taken() {
-        if leads(at).await? {
+    let taken = taken();
+    for at in &taken {
+        if leads(*at).await? {
             return Ok(true);
         }
     }
-    Ok(false)
+    // A star takes nothing of such a directory.
+    Ok(taken.is_empty() && import.of.is_dir() && !import.of.join("__init__.py").is_file())
 }
 
-/// Whether the dotted `name` can be of the module at `path` or of a package that holds
-/// it: its words follow one another on the path.
-fn may_name(name: &str, path: &Path) -> bool {
+/// What the dotted `name` is of where it can be of the module at `path` or of a package
+/// that holds it: its words follow one another on the path.
+fn named_on(name: &str, path: &Path) -> Option<PathBuf> {
     let path = path.with_extension("");
-    let steps: Vec<_> = (path.components())
-        .map(|step| step.as_os_str().to_string_lossy().into_owned())
-        .collect();
+    let steps: Vec<_> = path.components().collect();
     let words: Vec<&str> = name.split('.').map(str::trim).collect();
-    steps.windows(words.len()).any(|steps| steps == words)
+    let is_named = |steps: &[Component]| {
+        let steps = steps.iter().map(|step| step.as_os_str());
+        steps.eq(words.iter().map(OsStr::new))
+    };
+    let begins = steps.windows(words.len()).rposition(is_named)?;
+    Some(steps[..begins + words.len()].iter().collect())
 }

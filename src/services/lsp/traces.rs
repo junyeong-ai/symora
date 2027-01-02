@@ -7,7 +7,7 @@ use crate::infra::ast::{
     Holder, holder_of, identifier_at, is_identifier_char, module_export, module_name,
     names_of_module, star_of,
 };
-use crate::infra::cargo_workspaces::crate_name;
+use crate::infra::cargo_workspaces::crate_around;
 use crate::models::symbol::{Language, Location, Symbol};
 use crate::services::source_scan::spells_identifier;
 use crate::services::symbols::SymbolExtractor;
@@ -23,9 +23,9 @@ pub(super) struct Traces {
 }
 
 impl Traces {
-    /// Those of what is declared at `at`; `None` where no other file can use it, or its
-    /// language's imports are not read.
-    pub fn of(at: &Location, content: &str) -> Option<Self> {
+    /// Those of what is declared at `at`, below `root`; `None` where no file outside can
+    /// use it, or its language's imports are not read.
+    pub fn of(at: &Location, content: &str, root: &Path) -> Option<Self> {
         let language = Language::from_path(&at.file);
         let place = (at.line, at.column);
         let name = identifier_at(content, place)?.to_string();
@@ -40,13 +40,16 @@ impl Traces {
                     _ => true,
                 }
         };
+        let of_crate = crate_around(&at.file).filter(|_| language == Language::Rust);
         // Of a declaration listed, and not of a parameter or a local.
         let may_be_visible = || {
             let listed = symbols.iter().find(|symbol| symbol.location.is_at(at));
+            // The rest of its crate names what no other can.
+            let is_crate_outside = (of_crate.as_ref()).is_some_and(|(at, _)| !at.starts_with(root));
             listed.is_some_and(|symbol| {
                 let visibility = SymbolExtractor::shared()
                     .declaration_visibility(&at.file, content, language, symbol);
-                visibility != Some(false)
+                is_crate_outside || visibility != Some(false)
             })
         };
         let mut spelled = vec![name.clone()];
@@ -67,8 +70,8 @@ impl Traces {
                 ]
                 .into()
             }
-            Language::Rust => (crate_name(&at.file).into_iter())
-                .map(|name| star_of(&name))
+            Language::Rust => (of_crate.iter())
+                .map(|(_, name)| star_of(name))
                 .chain([module_name(&at.file)])
                 .collect(),
             _ => return None,
@@ -135,8 +138,13 @@ mod tests {
         let file = root.path().join("src/order.rs");
         let content = "pub struct Order;\nfn parse() {}\npub(crate) fn own() {}\n\
                        pub fn made() {}\nimpl Clone for Order {\n    fn clone(&self) -> Self {}\n}\n";
-        let traces =
-            |line, column| Traces::of(&Location::point(file.clone(), line, column), content);
+        let traces = |line, column| {
+            Traces::of(
+                &Location::point(file.clone(), line, column),
+                content,
+                root.path(),
+            )
+        };
         for hidden in [(2, 4), (3, 15)] {
             assert!(traces(hidden.0, hidden.1).is_none(), "{hidden:?}");
         }

@@ -66,10 +66,13 @@ fn words_of_rust_paths(content: &str) -> BTreeSet<String> {
         let after = &after[..after.find(is_end).unwrap_or(after.len())];
         let named = after.split(|c| !is_identifier_char(c));
         words.extend(named.chain([&content[before..at]]).map(str::to_string));
-        if content[at + separator.len()..].starts_with('*') {
-            let path = content[..at].trim_end_matches(|c| is_identifier_char(c) || c == ':');
-            let path = &content[path.len()..at];
-            words.extend(path.split("::").next().map(star_of));
+    }
+    for (at, keyword) in content.match_indices("use ") {
+        let named = &content[at + keyword.len()..];
+        let named = &named[..named.find(';').unwrap_or(named.len())];
+        if named.contains('*') {
+            let path = named.trim_start().trim_start_matches("::");
+            words.extend(path.split(|c| !is_identifier_char(c)).next().map(star_of));
         }
     }
     words
@@ -112,7 +115,10 @@ mod tests {
             &["shop", "prices", "Price", "pay", "charge"],
             &["own", "shop.*"],
         );
-        words("a.rs", "use shop::prices::*;\n", &["shop.*"], &["prices.*"]);
+        for glob in ["shop::prices::*", "shop::{prices::*, Price}", "::shop::{*}"] {
+            let content = format!("pub use {glob};\n");
+            words("a.rs", &content, &["shop.*"], &["prices.*"]);
+        }
     }
 
     /// A relative path tells which module it is of.

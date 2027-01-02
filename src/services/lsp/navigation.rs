@@ -66,8 +66,9 @@ pub(super) async fn find_references(
 
                 let mut locations = parse_location_response(result)?;
                 let at = (line, column);
-                if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
-                    let more = beyond(&client, &declared, &locations).await?;
+                let declared = Declared::at(&client, &file, &content, at).await?;
+                if let Some(declared) = &declared {
+                    let more = beyond(&client, declared, &locations).await?;
                     locations.extend(more.uses);
                     given.left_out.extend(more.left_out);
                 }
@@ -78,6 +79,9 @@ pub(super) async fn find_references(
                     .iter()
                     .map(|l| convert_location(l, &mut conv))
                     .collect();
+                if let Some(declared) = &declared {
+                    uses.retain(|at| !declared.is_written_twice_at(at));
+                }
                 given
                     .left_out
                     .extend(ProjectSource::of(manager.root()).narrow(
@@ -292,9 +296,22 @@ pub(super) async fn find_implementations(
                     add_locations(&mut locs, parse_location_response(answer)?);
                 }
                 let at = (line, column);
-                if let Some(declared) = Declared::at(&client, &file, &content, at).await? {
-                    let more = implementing_in_other_builds(&client, &declared).await?;
+                let declared = Declared::at(&client, &file, &content, at).await?;
+                if let Some(declared) = &declared {
+                    let more = implementing_in_other_builds(&client, declared).await?;
                     add_locations(&mut locs, more);
+                    let encoding = client.position_encoding().await;
+                    for at in &declared.beside {
+                        let content = read_file_validated(&at.file, max_file_size).await?;
+                        let params = TextDocumentPositionParams {
+                            text_document: TextDocumentIdentifier::new(path_to_uri(&at.file)),
+                            position: to_lsp_position(at.line, at.column, &content, encoding),
+                        };
+                        let answer = client
+                            .request(IMPLEMENTATIONS, Some(serde_json::to_value(params)?))
+                            .await?;
+                        add_locations(&mut locs, parse_location_response(answer)?);
+                    }
                 }
                 let derived = derived_by_using(&client, &file, &content, (line, column)).await?;
                 add_locations(&mut locs, derived);
@@ -320,7 +337,9 @@ pub(super) async fn find_implementations(
                 // and rust-analyzer one it derives as often as it is derived.
                 let mut found: Vec<Location> = Vec::with_capacity(locs.len());
                 for at in locs.iter().map(|l| convert_location(l, &mut conv)) {
-                    let is_itself = at.covers(&file, line, column);
+                    let is_itself = at.covers(&file, line, column)
+                        || (declared.as_ref())
+                            .is_some_and(|declared| declared.is_written_twice_at(&at));
                     if !is_itself && !found.iter().any(|known| at.is_at(known)) {
                         found.push(at);
                     }

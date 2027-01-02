@@ -75,20 +75,23 @@ impl SurroundingsLspService {
         named: BTreeSet<PathBuf>,
     ) -> Indexed<T> {
         let mut files = named;
-        let definition = match self.inner.goto_definition(file, line, column).await {
-            Ok(definition) => definition.data,
-            Err(error) if error.is_unsupported() => None,
+        let asked = || Location::point(file.to_path_buf(), line, column);
+        let declared = match self.inner.goto_definition(file, line, column).await {
+            Ok(definition) => {
+                let named = definition.data.map(|definition| definition.location);
+                Some(named.unwrap_or_else(asked))
+            }
+            Err(error) if error.is_unsupported() => Some(asked()),
             // The answer stands, and which files outside it leaves out is not known.
             Err(error) => {
                 tracing::warn!("what is asked about is not placed: {error}");
                 answer.indexing = answer.indexing.max(Some(IndexingDegradation::Partial));
-                return answer;
+                None
             }
         };
-        let asked = || Location::point(file.to_path_buf(), line, column);
-        let declared = definition.map_or_else(asked, |definition| definition.location);
         // What is declared elsewhere is asked about for its uses in this directory.
-        if declared.file.starts_with(&self.root) {
+        let declared = declared.filter(|at| at.file.starts_with(&self.root));
+        if let Some(declared) = declared {
             for part in &mut answer.left_out {
                 if part.cause == LeftOutCause::NotSource {
                     files.extend(part.files.extract_if(.., |file| self.is_outside(file)));
@@ -114,7 +117,7 @@ impl SurroundingsLspService {
         let Ok(content) = tokio::fs::read_to_string(&at.file).await else {
             return Vec::new();
         };
-        let Some(traces) = Traces::of(at, &content) else {
+        let Some(traces) = Traces::of(at, &content, &self.root) else {
             return Vec::new();
         };
         let importing = self.importing(Language::from_path(&at.file)).await;

@@ -1014,22 +1014,24 @@ fn a_python_module_and_its_stub_are_renamed_as_one() {
     let repo = repository(&[
         (
             "shop.py",
-            "class Box:\n    def weigh(self, unit): ...\n\n\ndef pay(amount): ...\n",
+            "class Box:\n    def weigh(self, unit): ...\n\n\ndef pay(amount): ...\ndef lonely(): ...\n",
         ),
         (
             "shop.pyi",
-            "def pay(amount: int) -> int: ...\nclass Box:\n    def weigh(self, unit: str) -> int: ...\n",
+            "def pay(amount: int) -> int: ...\nclass Box:\n    def weigh(self, unit: str) -> int: ...\n\
+             def lonely() -> None: ...\n",
         ),
         (
             "app.py",
-            "from shop import Box, pay\n\npay(amount=1)\nBox().weigh(unit=\"g\")\n",
+            "from shop import Box, pay\n\npay(amount=1)\nBox().weigh(unit=\"g\")\n\n\n\
+             class Crate(Box):\n    def weigh(self, unit): ...\n",
         ),
     ]);
     let session = Session::new("a_module_and_its_stub", repo.path());
     for (places, edits) in [
         (["shop.py:5:5", "shop.pyi:1:5", "app.py:3:1"], 2),
         (["shop.py:5:9", "shop.pyi:1:9", "app.py:3:5"], 1),
-        (["shop.py:2:9", "shop.pyi:3:9", "app.py:4:7"], 1),
+        (["shop.py:2:9", "shop.pyi:3:9", "app.py:4:7"], 2),
     ] {
         for at in places {
             let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
@@ -1043,6 +1045,10 @@ fn a_python_module_and_its_stub_are_renamed_as_one() {
             let counted = ["shop.py", "shop.pyi", "app.py"].map(count);
             assert_eq!(counted, [1, 1, edits], "{at}: {page}");
         }
+    }
+    for at in ["shop.py:6:5", "shop.pyi:4:5"] {
+        let page = session.ask(&["refs", at]);
+        assert_eq!(page["count"], 0, "{page}");
     }
 }
 
@@ -1068,6 +1074,10 @@ fn python_uses_behind_an_import_that_leads_to_nothing_are_told() {
         (
             "tools/own.py",
             "from rack import bins\n\n\nclass Own:\n    def make(self): ...\n",
+        ),
+        (
+            "other/own.py",
+            "from rack import *\n\n\nclass Own:\n    def make(self): ...\n",
         ),
         (
             "example.py",

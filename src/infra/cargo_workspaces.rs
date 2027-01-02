@@ -236,14 +236,17 @@ async fn read_workspace(root: PathBuf, manifest: PathBuf) -> Option<CargoWorkspa
     })
 }
 
-/// The name that other crates import the one holding `file` by.
-pub fn crate_name(file: &Path) -> Option<String> {
-    let manifests = file.ancestors().skip(1).map(|above| above.join(MANIFEST));
-    let manifest = std::fs::read_to_string(manifests.into_iter().find(|path| path.is_file())?);
-    let table: toml::Table = manifest.ok()?.parse().ok()?;
+/// The directory of the crate that holds `file`, and the name others import it by.
+pub fn crate_around(file: &Path) -> Option<(&Path, String)> {
+    let above = file.ancestors().skip(1);
+    let directory = above
+        .into_iter()
+        .find(|above| above.join(MANIFEST).is_file())?;
+    let manifest = std::fs::read_to_string(directory.join(MANIFEST)).ok()?;
+    let table: toml::Table = manifest.parse().ok()?;
     let named = |section: &str| table.get(section)?.get("name")?.as_str();
     let name = named("lib").or_else(|| named("package"))?;
-    Some(name.replace('-', "_"))
+    Some((directory, name.replace('-', "_")))
 }
 
 /// The packages a workspace's `[patch]` puts in place of published ones, which

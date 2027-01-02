@@ -44,6 +44,8 @@ pub(super) struct Declared {
     /// definition, and in Python those of [`declared_as_one_with`], of the parameters
     /// of an overloaded function and of a stub ([`declared_beside`]).
     others: Vec<Location>,
+    /// Those of `others` that [`declared_beside`] gives.
+    pub beside: Vec<Location>,
     pub name: String,
 }
 
@@ -85,6 +87,7 @@ impl Declared {
         let Some(name) = identifier_at(&content, place).map(str::to_string) else {
             return Ok(None);
         };
+        let mut beside = Vec::new();
         let mut others = match Language::from_path(&at.file) {
             Language::Cpp => {
                 // clangd answers of a file that is open alone.
@@ -98,13 +101,30 @@ impl Declared {
                 let in_file = |(line, column)| Location::point(at.file.clone(), line, column);
                 let mut others = declared_as_one_with(client, &at, &content, &name).await?;
                 others.extend(overloads.map(in_file));
-                others.extend(declared_beside(&at, &content, &name).await);
+                beside = declared_beside(&at, &content, &name).await;
+                // A class that derives from either is known to the server by that one.
+                for at in &beside {
+                    let content = tokio::fs::read_to_string(&at.file).await?;
+                    others.extend(declared_as_one_with(client, at, &content, &name).await?);
+                }
+                others.extend(beside.iter().cloned());
                 others
             }
             _ => Vec::new(),
         };
         others.retain(|other| !other.is_at(&at));
-        Ok(Some(Self { at, others, name }))
+        Ok(Some(Self {
+            at,
+            others,
+            beside,
+            name,
+        }))
+    }
+
+    /// Whether `at` is where a declaration written twice is written, which is no use of it.
+    pub(super) fn is_written_twice_at(&self, at: &Location) -> bool {
+        let mut twice = self.beside.iter().chain([&self.at]);
+        !self.beside.is_empty() && twice.any(|place| place.is_at(at))
     }
 
     /// Whether a name that leads to `to` is of what this declares.
