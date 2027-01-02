@@ -447,7 +447,8 @@ async fn whole_rename(
     let files = std::iter::once(&declared).chain(&family.members);
     let files: BTreeSet<&Path> = files.map(|at| at.file.as_path()).collect();
     kept.extend(add_alternatives(app, files, name, new_name, renamed).await?);
-    let places = add_strings(lsp, app.root(), renamed, new_name).await?;
+    let mut places = add_strings(lsp, app.root(), renamed, new_name).await?;
+    places.extend(imported_beside(renamed, name));
     kept.extend(kept_alternatives(app, renamed, &places, name, new_name).await?);
     let holders = match holder {
         Some(Holder::Class(_)) => {
@@ -762,6 +763,28 @@ fn leads_to(text: &str, name: &str, holders: &BTreeSet<String>) -> bool {
         let steps: Vec<&str> = path.split(['.', ':']).collect();
         (steps.windows(2)).any(|pair| pair[1] == name && holders.contains(pair[0]))
     })
+}
+
+/// Where a module that a renamed import gives the global `old_name` is given it by another
+/// import too, as under the other side of a condition.
+fn imported_beside(renamed: &RenameResult, old_name: &str) -> Vec<Location> {
+    let mut beside = Vec::new();
+    for change in &renamed.changes {
+        let Ok(content) = std::fs::read_to_string(&change.file) else {
+            continue;
+        };
+        let Some(module) = PythonModule::read(&content) else {
+            continue;
+        };
+        let imports = module.globals_imported(old_name).into_iter();
+        let imports =
+            imports.map(|(line, column)| Location::point(change.file.clone(), line, column));
+        let (given, kept): (Vec<_>, Vec<_>) = imports.partition(|at| renamed.edits(at));
+        if !given.is_empty() {
+            beside.extend(kept);
+        }
+    }
+    beside
 }
 
 /// A hint of the declarations of `old_name` that one of the renamed `places` may

@@ -177,6 +177,21 @@ impl<'a> PythonModule<'a> {
                 named
                     .filter(|entry| globals.contains(&text(*entry)))
                     .map(|entry| WrittenName::of(self.content, entry)),
+    /// Where a `from … import name` binds a global to `name`, as it is given.
+    pub fn globals_imported(&self, name: &str) -> Vec<(u32, u32)> {
+        let mut found = Vec::new();
+        self.each_statement(|node| {
+            if node.kind() == "import_from_statement" {
+                let mut cursor = node.walk();
+                let given = node.children_by_field_name("name", &mut cursor);
+                let given = given.filter(|given| &self.content[given.byte_range()] == name);
+                found.extend(given.map(|given| scalar_start(self.content, given)));
+            }
+        });
+        found.sort();
+        found
+    }
+
             );
         });
         entries.sort_by_key(|entry| (entry.line, entry.column));

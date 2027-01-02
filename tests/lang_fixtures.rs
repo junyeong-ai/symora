@@ -904,6 +904,21 @@ fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
     assert_eq!(hints("a.py:10:9"), "null");
     let alone = hints("a.py:21:9");
     assert!(alone.contains("symora rename -- 'a.py:23:9'"), "{alone}");
+
+    let repo = repository(&[
+        ("win.py", "def slot(): ...\n"),
+        ("nix.py", "def slot(): ...\n"),
+        (
+            "slots.py",
+            "import sys\nif sys.platform == \"win32\":\n    from win import slot\nelse:\n    \
+             from nix import slot\n",
+        ),
+    ]);
+    let session = Session::new("a_python_name_either_import_gives", repo.path());
+    for (at, other) in [("win.py:1:5", "nix.py:1:5"), ("nix.py:1:5", "win.py:1:5")] {
+        let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
+        assert!(page["hints"].to_string().contains(other), "{page}");
+    }
 }
 
 /// What a program does with text cannot be told, so a rename says where the old name
