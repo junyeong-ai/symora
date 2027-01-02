@@ -256,7 +256,7 @@ fn run_install_server(
         status: DepStatus::Failed,
         note: Some(
             "install command succeeded but symora still cannot resolve the server on PATH — \
-             open a new shell (and run `symora daemon restart`), then re-check with `symora doctor`"
+             open a new shell, then re-check with `symora doctor`"
                 .to_string(),
         ),
     }

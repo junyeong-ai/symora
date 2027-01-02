@@ -47,9 +47,8 @@
 //! is not flagged, since the server may still reach it through
 //! `environment.extra-paths` or `environment.root`, which this does not
 //! read; a setting that is no string is not read; and `$VIRTUAL_ENV` is read from
-//! the process running the command, while a daemon's servers run with the
-//! daemon's own, fixed when it started. A workspace declared by anything
-//! but uv is not read.
+//! the process running the command, while a server that runs already has that of
+//! the one that started it. A workspace declared by anything but uv is not read.
 
 use std::path::{Path, PathBuf};
 
@@ -491,19 +490,20 @@ impl PythonMembers {
     /// selection stands: a link to another environment is replaced rather
     /// than synced, which would rewrite that environment's own installs.
     fn remedy(&self) -> String {
-        let restart = "then restart the project's server with `symora daemon restart --project`";
         let own = self.root.join(".venv");
         match &self.interpreter {
-            Interpreter::Settings(_) => format!(
+            Interpreter::Settings(_) => {
                 "Point lsp.servers.python.settings.ty.configuration.environment.python at this \
                  tree's own environment (`uv sync` at the project root builds .venv) or remove \
-                 it, {restart}."
-            ),
-            Interpreter::ProjectConfiguration(path) if !path.starts_with(&own) => format!(
+                 it."
+                .to_string()
+            }
+            Interpreter::ProjectConfiguration(path) if !path.starts_with(&own) => {
                 "Install the members from here into the environment `environment.python` of the \
                  project's ty configuration names, or remove that setting and build this tree's \
-                 own (`uv sync` at the project root), {restart}."
-            ),
+                 own (`uv sync` at the project root)."
+                    .to_string()
+            }
             Interpreter::ProjectConfiguration(path) | Interpreter::ProjectEnvironment(path) => {
                 let venv = match path.starts_with(&own) {
                     true => own,
@@ -519,19 +519,19 @@ impl PythonMembers {
                     Some(target) => format!(
                         "{named} is a link to {}, another environment: replace the link, not \
                          its target, with this tree's own (`rm {named} && uv sync` at the project \
-                         root), {restart}.",
+                         root).",
                         target.display()
                     ),
-                    None => format!(
-                        "Build this tree's environment so it installs the members from here \
-                         (`uv sync` at the project root), {restart}."
-                    ),
+                    None => "Build this tree's environment so it installs the members from here \
+                         (`uv sync` at the project root)."
+                        .to_string(),
                 }
             }
-            Interpreter::ServerDefault => format!(
+            Interpreter::ServerDefault => {
                 "Build this tree's own environment (`uv sync` at the project root), whose .venv \
-                 symora then hands the server, {restart}."
-            ),
+                 symora then hands the server."
+                    .to_string()
+            }
         }
     }
 }
