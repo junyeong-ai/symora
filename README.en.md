@@ -252,7 +252,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | Renaming what a library declares, or a module, in Python | Changing the uses alone would break them, so `rename` refuses and says where the name comes from |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |
 | You want to know what kept the old name | It can stay on a value of unknown type, in a string or in a comment, and diagnostics do not report it. In Python, `hints` name the strings and the lines of configuration files that write the path of what was renamed. For the rest, search the old name with `rg --hidden` |
-| You want to check the result | Where an edit leaves a syntax error in a file that had none, `edit` gives the place in `syntax_error`. `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
+| You want to check the result | Where an edit leaves a syntax error in a file that had none, `edit` gives the place in `syntax_error`, but for C and C++. `--with-diagnostics` on `edit` checks the file; `--verify-callers` on `edit replace-body` and `insert-*` also checks the files that reference the symbol |
 
 One file is replaced atomically. `rename` can touch several, and that is not one transaction: if a write fails partway, the error names the files already changed.
 
