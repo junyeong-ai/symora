@@ -22,7 +22,7 @@ pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, me
 pub use grammar::grammar;
 pub use import_aliases::{import_aliases, is_alias_at};
 pub use line_starts::LineStarts;
-pub use module_exports::{module_export, name_given_to};
+pub use module_exports::{is_listed_export, module_export, name_given_to};
 pub use module_imports::{
     ModuleImport, imported_at, imports_by_path, imports_name, module_imports, names_in,
     names_of_module, words_of_module_imports,

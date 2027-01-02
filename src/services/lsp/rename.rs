@@ -3,10 +3,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::error::LspError;
+use crate::infra::ast::is_listed_export;
 use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding};
 use crate::infra::lsp::{LspClient, LspFeature};
 use crate::models::lsp::{
-    FileChangeWithEdits, Indexed, PrepareRenameResult, RenameResult, path_to_uri, uri_to_path,
+    FileChangeWithEdits, Indexed, PrepareRenameResult, RenameResult, TextEdit, path_to_uri,
+    uri_to_path,
 };
 use crate::models::symbol::{Language, Location};
 
@@ -167,6 +169,7 @@ pub(super) async fn rename(
                 let mut renamed = RenameResult {
                     changes: changes_of(&result, encoding, &snapshots)?,
                 };
+                rename_with_importers(&client, &mut renamed, &new_name, &snapshots).await?;
                 let at = (line, column);
                 // An alias is renamed where it is written alone.
                 if let Some(declared) = Declared::at(&client, &file, &content, at).await?
@@ -238,6 +241,61 @@ pub(super) fn changes_of(
         )));
     }
     parse_workspace_edit_snapshot(result, encoding, snapshots)
+}
+
+/// Rename with what it stands for each name that a list of a TypeScript or JavaScript
+/// module's exports gives, where the importers of it are renamed. tsc (7.1.2) goes on
+/// exporting the old name, as in `export { charge as pay }`, and renames them all the
+/// same where the module exports the same thing by `default` too.
+async fn rename_with_importers(
+    client: &LspClient,
+    renamed: &mut RenameResult,
+    new_name: &str,
+    snapshots: &HashMap<PathBuf, String>,
+) -> Result<(), LspError> {
+    let encoding = client.position_encoding().await;
+    let keeps_old = format!("{new_name} as ");
+    let mut listed = Vec::new();
+    for change in &renamed.changes {
+        let language = Language::from_path(&change.file);
+        let is_read = matches!(language, Language::TypeScript | Language::JavaScript);
+        let Some(content) = snapshots.get(&change.file).filter(|_| is_read) else {
+            continue;
+        };
+        for edit in &change.edits {
+            let at = (edit.range.start.line + 1, edit.range.start.character + 1);
+            if edit.new_text.starts_with(&keeps_old) && is_listed_export(content, language, at) {
+                let position = to_lsp_position(at.0, at.1, content, encoding);
+                listed.push((change.file.clone(), edit.range.clone(), position));
+            }
+        }
+    }
+    for (file, range, position) in listed {
+        let result = request_rename(client, &file, position, new_name).await?;
+        let snapshots = client.validate_workspace_edit(&result).await?;
+        let importers = RenameResult {
+            changes: changes_of(&result, encoding, &snapshots)?,
+        };
+        let is_of_importer = |change: &FileChangeWithEdits, edit: &TextEdit| {
+            (&change.file, &edit.range) != (&file, &range)
+                && (renamed.changes.iter())
+                    .filter(|known| known.file == change.file)
+                    .any(|known| known.edits.iter().any(|known| known.range == edit.range))
+        };
+        let are_renamed = (importers.changes.iter())
+            .any(|change| (change.edits.iter()).any(|edit| is_of_importer(change, edit)));
+        if !are_renamed {
+            continue;
+        }
+        renamed.add(importers);
+        let edits = (renamed.changes.iter_mut())
+            .filter(|change| change.file == file)
+            .flat_map(|change| &mut change.edits);
+        for edit in edits.filter(|edit| edit.range == range) {
+            edit.new_text = new_name.to_string();
+        }
+    }
+    Ok(())
 }
 
 /// The edits that rename a symbol in the crates or the build `other` stands

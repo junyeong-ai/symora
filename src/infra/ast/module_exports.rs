@@ -53,6 +53,20 @@ pub fn module_export(
     found
 }
 
+/// Whether the name at a position (1-indexed line and Unicode-scalar column) stands in a
+/// list of what the module exports of its own scope, not of another module.
+pub fn is_listed_export(content: &str, language: Language, at: (u32, u32)) -> bool {
+    let listed = || {
+        let at = LineStarts::new(content).byte(at.0, at.1)?;
+        let tree = parse_module(content, language)?;
+        let name = (tree.root_node()).named_descendant_for_byte_range(at, at + 1)?;
+        let listed = (name.parent()).filter(|parent| parent.kind() == "export_specifier")?;
+        let statement = listed.parent()?.parent()?;
+        Some(statement.child_by_field_name("source").is_none())
+    };
+    listed().unwrap_or(false)
+}
+
 /// Where the name stands of a function or class that begins at a position
 /// without one: what it is assigned to, as in `grow = () => 1`, or the `default`
 /// of an `export default`, which begins with the statement or with its value.

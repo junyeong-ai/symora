@@ -2234,3 +2234,43 @@ fn every_marked_use_is_answered_in_cpp() {
     require("clangd");
     assert_marked_uses("cpp", "//", false, marked_uses::write_compile_commands);
 }
+/// tsc renames the importers of what a module exports by its name and by `default` too,
+/// and goes on exporting it by the old name.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_typescript_export_is_renamed_with_its_importers() {
+    require("tsc");
+    let repo = repository(&[
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"*.ts\"]}\n",
+        ),
+        (
+            "a.ts",
+            "function pay() {}\nexport { pay };\nexport default pay;\n\
+             function kept() {}\nexport { kept };\n",
+        ),
+        (
+            "b.ts",
+            "import given, { kept, pay } from \"./a.js\";\ngiven();\nkept();\npay();\n",
+        ),
+        ("c.ts", "export { pay } from \"./a.js\";\n"),
+    ]);
+    let session = Session::new("an_export_renamed_with_its_importers", repo.path());
+    for (at, name) in [("a.ts:1:10", "charge"), ("a.ts:4:10", "held")] {
+        let page = session.ask(&["rename", at, name, "--accept-unconfirmed"]);
+        assert!(page["count"].as_u64() > Some(0), "{page}");
+    }
+    let read = |file: &str| std::fs::read_to_string(repo.path().join(file)).unwrap();
+    assert_eq!(
+        read("a.ts"),
+        "function charge() {}\nexport { charge };\nexport default charge;\n\
+         function held() {}\nexport { held as kept };\n"
+    );
+    assert_eq!(
+        read("b.ts"),
+        "import given, { kept, charge } from \"./a.js\";\ngiven();\nkept();\ncharge();\n"
+    );
+    assert_eq!(read("c.ts"), "export { charge as pay } from \"./a.js\";\n");
+}
+
