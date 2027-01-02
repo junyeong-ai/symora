@@ -113,43 +113,6 @@ impl<'a> PythonModule<'a> {
         found
     }
 
-    /// The modules that absolute imports name to take one of `names`, as they are
-    /// written, and where the last word of each stands.
-    pub fn modules_giving(&self, names: &BTreeSet<String>) -> Vec<(&'a str, (u32, u32))> {
-        let text = |node: Node| &self.content[node.byte_range()];
-        let mut found = Vec::new();
-        self.each_node(|statement| {
-            let mut cursor = statement.walk();
-            let named = statement.named_children(&mut cursor).map(|name| {
-                let aliased = name.child_by_field_name("name");
-                aliased.unwrap_or(name)
-            });
-            let named: Vec<Node> = named.filter(|name| name.kind() == "dotted_name").collect();
-            let gives = |name: &Node| {
-                let last = text(*name).rsplit('.').next().unwrap_or_default();
-                names.contains(last.trim())
-            };
-            let modules: Vec<Node> = match statement.kind() {
-                "import_statement" => named.into_iter().filter(gives).collect(),
-                "import_from_statement" => {
-                    let module = statement.child_by_field_name("module_name");
-                    let is_given = named.iter().any(gives);
-                    let absolute = module.filter(|module| module.kind() == "dotted_name");
-                    absolute.filter(|_| is_given).into_iter().collect()
-                }
-                _ => return,
-            };
-            for module in modules {
-                if let Some(last) =
-                    module.named_child(module.named_child_count().wrapping_sub(1) as u32)
-                {
-                    found.push((text(module), scalar_start(self.content, last)));
-                }
-            }
-        });
-        found
-    }
-
     /// Whether what stands at a position is what an import takes, or a module it names.
     pub fn is_imported_at(&self, (line, column): (u32, u32)) -> bool {
         let at = LineStarts::new(self.content).byte(line, column);
@@ -161,17 +124,11 @@ impl<'a> PythonModule<'a> {
     }
 
     fn each_identifier(&self, mut visit: impl FnMut(Node<'_>)) {
-        self.each_node(|node| {
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
             if node.kind() == "identifier" {
                 visit(node);
             }
-        });
-    }
-
-    fn each_node(&self, mut visit: impl FnMut(Node<'_>)) {
-        let mut pending = vec![self.tree.root_node()];
-        while let Some(node) = pending.pop() {
-            visit(node);
             let mut cursor = node.walk();
             pending.extend(node.named_children(&mut cursor));
         }
@@ -320,49 +277,115 @@ impl<'a> PythonModule<'a> {
     }
 }
 
-/// Every word of the imports of the code of `file`, told without parsing it: those of a
-/// line that opens with `import` or `from`, and to the end of a bracket it opens or a
-/// backslash goes on from. Of the relative imports, those of a module outside `within`
-/// are passed over, where that is given.
+/// An import as it is written.
+struct ImportStatement<'a> {
+    /// Its first line, counted from 1.
+    line: u32,
+    /// Its lines without their comments, the first from its margin on.
+    code: Vec<&'a str>,
+}
+
+impl<'a> ImportStatement<'a> {
+    fn words(&self) -> impl Iterator<Item = &'a str> {
+        let words = (self.code.iter()).flat_map(|code| code.split(|c| !is_identifier_char(c)));
+        words.filter(|word| !word.is_empty())
+    }
+
+    /// The modules it names by dotted names, each with the byte of the first line it
+    /// starts at: the one it takes names from, or those it imports.
+    fn modules(&self) -> Vec<(&'a str, usize)> {
+        let first = self.code[0];
+        let opens = first.trim_start();
+        let margin = first.len() - opens.len();
+        let (rest, is_one) = match (opens.strip_prefix("from "), opens.strip_prefix("import ")) {
+            (Some(rest), _) => (rest, true),
+            (_, Some(rest)) => (rest, false),
+            _ => return Vec::new(),
+        };
+        let mut at = margin + opens.len() - rest.len();
+        let mut modules = Vec::new();
+        for part in rest.split(',').take(if is_one { 1 } else { usize::MAX }) {
+            if let Some(name) = part.split_whitespace().next() {
+                modules.push((name, at + part.len() - part.trim_start().len()));
+            }
+            at += part.len() + 1;
+        }
+        modules
+    }
+}
+
+/// The imports of `content`, told without parsing it: each from a line that opens with
+/// `import` or `from` to the end of a bracket it opens or a backslash goes on from.
+fn import_statements(content: &str) -> Vec<ImportStatement<'_>> {
+    let mut statements: Vec<ImportStatement> = Vec::new();
+    let (mut goes_on, mut is_bracketed) = (false, false);
+    for (index, line) in content.lines().enumerate() {
+        let opens = ["import ", "from "]
+            .iter()
+            .any(|word| line.trim_start().starts_with(word));
+        if !(opens || goes_on) {
+            continue;
+        }
+        let code = line.split('#').next().unwrap_or_default();
+        match statements.last_mut().filter(|_| goes_on) {
+            Some(statement) => statement.code.push(code),
+            None => statements.push(ImportStatement {
+                line: index as u32 + 1,
+                code: vec![code],
+            }),
+        }
+        is_bracketed = (is_bracketed || code.contains('(')) && !code.contains(')');
+        goes_on = is_bracketed || code.trim_end().ends_with('\\');
+    }
+    statements
+}
+
+/// Every word of the imports of the code of `file` ([`import_statements`]). Of the
+/// relative ones, those of a module outside `within` are passed over, where that is
+/// given.
 pub fn words_of_python_imports(
     file: &Path,
     content: &str,
     within: Option<&Path>,
 ) -> BTreeSet<String> {
-    let mut words = BTreeSet::new();
-    let (mut goes_on, mut is_bracketed, mut is_passed) = (false, false, false);
-    for line in content.lines() {
-        let line = line.trim();
-        let opens = ["import ", "from "]
-            .iter()
-            .any(|word| line.starts_with(word));
-        if !(opens || goes_on) {
-            continue;
+    let leads_within = |statement: &ImportStatement| {
+        let module = statement.modules().first().map(|(name, _)| *name);
+        match (within, module.and_then(|name| relative_module(file, name))) {
+            (Some(within), Some(module)) => may_lead_within(&module, within),
+            _ => true,
         }
-        let code = line.split('#').next().unwrap_or_default();
-        if !goes_on {
-            let module = relative_module(file, code);
-            is_passed = match (within, module) {
-                (Some(within), Some(module)) => !may_lead_within(&module, within),
-                _ => false,
-            };
-        }
-        let named = code.split(|c| !is_identifier_char(c));
-        words.extend(
-            named
-                .filter(|word| !(is_passed || word.is_empty()))
-                .map(str::to_string),
-        );
-        is_bracketed = (is_bracketed || code.contains('(')) && !code.contains(')');
-        goes_on = is_bracketed || code.ends_with('\\');
-    }
-    words
+    };
+    let statements = import_statements(content).into_iter().filter(leads_within);
+    statements
+        .flat_map(|statement| statement.words().map(str::to_string).collect::<Vec<_>>())
+        .collect()
 }
 
-/// The path, without an extension, of the module that `statement` of `file` imports from
-/// by a relative name.
-fn relative_module(file: &Path, statement: &str) -> Option<PathBuf> {
-    let named = statement.strip_prefix("from ")?.split_whitespace().next()?;
+/// The modules that the absolute imports of `content` that hold one of `names` are of,
+/// each with the 1-indexed line and Unicode-scalar column of the last word of its name.
+pub fn python_modules_giving<'a>(
+    content: &'a str,
+    names: &BTreeSet<String>,
+) -> Vec<(&'a str, (u32, u32))> {
+    let mut found = Vec::new();
+    for statement in import_statements(content) {
+        if !statement.words().any(|word| names.contains(word)) {
+            continue;
+        }
+        for (module, at) in statement.modules() {
+            if !module.starts_with('.') {
+                let last = at + module.rfind('.').map_or(0, |dot| dot + 1);
+                let column = statement.code[0][..last].chars().count() as u32 + 1;
+                found.push((module, (statement.line, column)));
+            }
+        }
+    }
+    found
+}
+
+/// The path, without an extension, of the module that an import of `file` names
+/// relatively, as `..models`.
+fn relative_module(file: &Path, named: &str) -> Option<PathBuf> {
     let name = named.trim_start_matches('.');
     let above = named.len() - name.len();
     let package = file.ancestors().nth(above).filter(|_| above > 0)?;

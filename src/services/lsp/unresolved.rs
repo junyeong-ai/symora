@@ -16,7 +16,7 @@ use super::beyond::Declared;
 use super::projects::{CONCURRENT_QUESTIONS, DEFINITION, files_matching, named_by_server};
 use super::traces::Traces;
 use crate::error::LspError;
-use crate::infra::ast::PythonModule;
+use crate::infra::ast::python_modules_giving;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::{LeftOut, LeftOutCause, uri_to_path};
@@ -44,7 +44,7 @@ pub(super) async fn importing_unresolved(
         return Ok(Vec::new());
     };
     let known: BTreeSet<PathBuf> = known.iter().map(|at| uri_to_path(&at.uri)).collect();
-    let mut files = client.importing(&traces.imported).await;
+    let mut files = (client.importing(&traces.imported, &traces.spelled)).await;
     files.retain(|file| file != module && !known.contains(file));
     let imported = traces.imported.clone();
     let files = files_matching(&files, move |text| traces.are_spelled_in(text)).await;
@@ -55,10 +55,7 @@ pub(super) async fn importing_unresolved(
         let Ok(content) = tokio::fs::read_to_string(&file).await else {
             continue;
         };
-        let Some(read) = PythonModule::read(&content) else {
-            continue;
-        };
-        for (name, at) in read.modules_giving(&imported) {
+        for (name, at) in python_modules_giving(&content, &imported) {
             if may_name(name, module) {
                 let directory = file.parent().unwrap_or(Path::new("")).to_path_buf();
                 let alike = imports.entry((name.to_string(), directory)).or_default();

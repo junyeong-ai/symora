@@ -4,16 +4,16 @@
 //! `package.json`, so it need not be the source in the tree. The imports are
 //! read here; where they lead is asked of the server.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::LspClient;
 use super::tsc_projects::source_extensions;
 use crate::infra::ast::{ModuleImport, module_imports};
-use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::file_filter::has_extension;
 use crate::infra::lsp::protocol::FileChangeType;
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::symbol::Language;
@@ -41,31 +41,40 @@ pub struct PackageImport {
 
 #[derive(Default)]
 pub(super) struct PackageImports {
-    /// Counts the changes that can lead an import elsewhere.
+    /// Counts the changes that can lead an import elsewhere, or name a package.
     resolutions: AtomicU64,
+    /// The files that changed since their imports were read.
+    edited: Mutex<BTreeSet<PathBuf>>,
     read: tokio::sync::Mutex<Read>,
 }
 
 #[derive(Default)]
 struct Read {
-    /// [`HeldProjects::changes`](super::tsc_projects::HeldProjects) when the
-    /// imports were read.
-    at: u64,
-    /// The imports of a package, by its directory.
-    imports: HashMap<PathBuf, Arc<Vec<PackageImport>>>,
-    /// [`PackageImports::resolutions`] when `lead_to_source` was started.
+    /// [`PackageImports::resolutions`] when the rest was started.
     resolved_at: u64,
+    /// The imports of a package, by its directory and then by file.
+    imports: HashMap<PathBuf, BTreeMap<PathBuf, Vec<PackageImport>>>,
     lead_to_source: HashSet<(String, PathBuf)>,
 }
 
 impl PackageImports {
+    /// What an editor wrote a file by way of is gone too, and has an extension.
     pub(super) fn note(&self, changes: &[FileChange]) {
-        let concerns = |change: &FileChange| {
-            change.kind != PathKind::File || has_extension(&change.path, &["json"])
+        let leads_elsewhere = |change: &FileChange| match change.kind {
+            PathKind::File => has_extension(&change.path, &["json"]),
+            PathKind::Directory => true,
+            PathKind::Unknown => {
+                change.path.extension().is_none() || is_package_place(&change.path)
+            }
         };
-        if changes.iter().any(concerns) {
+        if changes.iter().any(leads_elsewhere) {
             self.resolutions.fetch_add(1, Ordering::AcqRel);
         }
+        let edited = changes
+            .iter()
+            .filter(|change| has_extension(&change.path, &source_extensions()));
+        let mut known = self.edited.lock().expect("edited files lock poisoned");
+        known.extend(edited.map(|change| change.path.clone()));
     }
 }
 
@@ -171,41 +180,43 @@ pub(super) fn touches_package_link(changes: &[FileChange]) -> bool {
     })
 }
 
-/// The imports of `package` in the tree's files outside it.
-fn read_imports(root: &Path, package: &WorkspacePackage) -> Vec<PackageImport> {
+/// The imports of `package` in each of `files`, none for one of its own.
+fn read_imports(
+    root: &Path,
+    package: &WorkspacePackage,
+    files: Vec<PathBuf>,
+) -> Vec<(PathBuf, Vec<PackageImport>)> {
     let mut packages = Packages::of(root);
-    let files: Vec<(PathBuf, PathBuf)> = FileFilter::new(root)
-        .discover_files(&source_extensions())
-        .files
-        .into_iter()
-        .filter_map(|file| Some((packages.around(file.parent()?)?.directory, file)))
-        .filter(|(from, _)| *from != package.directory)
+    let files: Vec<(Option<PathBuf>, PathBuf)> = (files.into_iter())
+        .map(|file| {
+            let from = file
+                .parent()
+                .and_then(|directory| packages.around(directory));
+            let from = from.map(|package| package.directory);
+            (from.filter(|from| *from != package.directory), file)
+        })
         .collect();
     let subpath = format!("{}/", package.name);
     let is_wanted = |specifier: &str| specifier == package.name || specifier.starts_with(&subpath);
-    let mut imports: Vec<PackageImport> = crate::infra::in_shares(&files, |share| {
-        let mut found = Vec::new();
-        for (from, file) in share {
-            let Ok(content) = std::fs::read_to_string(file) else {
-                continue;
-            };
-            if !content.contains(&package.name) {
-                continue;
-            }
-            let imports = module_imports(&content, Language::from_path(file), is_wanted);
-            found.extend(imports.into_iter().map(|import| PackageImport {
-                file: file.clone(),
-                from: from.clone(),
-                import,
-            }));
-        }
-        found
-    })
-    .into_iter()
-    .flatten()
-    .collect();
-    imports.sort_by(|one, other| (&one.file, one.import.at).cmp(&(&other.file, other.import.at)));
-    imports
+    let imports_of = |from: &Path, file: &Path| {
+        let content = std::fs::read_to_string(file).unwrap_or_default();
+        let mut imports = module_imports(&content, Language::from_path(file), is_wanted);
+        imports.sort_by_key(|import| import.at);
+        let of_package = imports.into_iter().map(|import| PackageImport {
+            file: file.to_path_buf(),
+            from: from.to_path_buf(),
+            import,
+        });
+        of_package.collect()
+    };
+    let shares = crate::infra::in_shares(&files, |share| {
+        let read = share.map(|(from, file)| {
+            let imports = from.as_ref().map(|from| imports_of(from, file));
+            (file.clone(), imports.unwrap_or_default())
+        });
+        read.collect::<Vec<_>>()
+    });
+    shares.into_iter().flatten().collect()
 }
 
 impl LspClient {
@@ -216,34 +227,37 @@ impl LspClient {
         file: &Path,
     ) -> Option<(WorkspacePackage, Vec<PackageImport>)> {
         let mut read = self.package_imports.read.lock().await;
-        let changes = self.held_projects.changes();
-        if read.at != changes || !self.file_watching {
-            read.at = changes;
-            read.imports.clear();
-        }
         let resolutions = self.package_imports.resolutions.load(Ordering::Acquire);
         if read.resolved_at != resolutions || !self.file_watching {
-            read.resolved_at = resolutions;
-            read.lead_to_source.clear();
+            *read = Read {
+                resolved_at: resolutions,
+                ..Read::default()
+            };
+        }
+        let edited = std::mem::take(
+            &mut *(self.package_imports.edited.lock()).expect("edited files lock poisoned"),
+        );
+        for imports in read.imports.values_mut() {
+            imports.retain(|file, _| !edited.contains(file));
         }
         let package = Packages::of(&self.root).around(file.parent()?)?;
-        let imports = match read.imports.get(&package.directory) {
-            Some(imports) => Arc::clone(imports),
-            None => {
-                let (root, of) = (self.root.clone(), package.clone());
-                let imports = tokio::task::spawn_blocking(move || read_imports(&root, &of))
-                    .await
-                    .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
-                let imports = Arc::new(imports);
-                (read.imports).insert(package.directory.clone(), Arc::clone(&imports));
-                imports
-            }
-        };
+        let mut files = self.importing(&[package.name.clone()].into(), &[]).await;
+        let known = read.imports.entry(package.directory.clone()).or_default();
+        known.retain(|file, _| files.binary_search(file).is_ok());
+        files.retain(|file| !known.contains_key(file));
+        if !files.is_empty() {
+            let (root, of) = (self.root.clone(), package.clone());
+            let imports = tokio::task::spawn_blocking(move || read_imports(&root, &of, files))
+                .await
+                .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+            known.extend(imports);
+        }
         let is_unsettled = |import: &&PackageImport| {
             let resolution = (import.import.specifier.clone(), import.from.clone());
             !read.lead_to_source.contains(&resolution)
         };
-        let unsettled = imports.iter().filter(is_unsettled).cloned().collect();
+        let imports = read.imports[&package.directory].values().flatten();
+        let unsettled = imports.filter(is_unsettled).cloned().collect();
         Some((package, unsettled))
     }
 

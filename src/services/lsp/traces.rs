@@ -77,6 +77,8 @@ impl Traces {
                 }
                 false
             }
+            // Syntax calls it, as `+` does `__add__`, and names it nowhere.
+            (_, Some(Holder::Class(_))) if name.starts_with("__") => return None,
             (_, Some(Holder::Class(_) | Holder::Object)) => false,
             (_, None) if is_exported(place) => true,
             (_, None) => return None,

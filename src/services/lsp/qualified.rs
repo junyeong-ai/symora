@@ -150,7 +150,8 @@ impl Files {
                     given.extend(global.map(|global| global.name));
                 }
             }
-            let mut importing = client.importing(&given).await;
+            let spelled = std::slice::from_ref(&declared.name);
+            let mut importing = client.importing(&given, spelled).await;
             importing.retain(|file| !related.contains(file));
             let importing = files_matching(&importing, reaches.clone()).await;
             for asked in importing.chunks(CONCURRENT_QUESTIONS) {

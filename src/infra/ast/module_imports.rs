@@ -122,6 +122,14 @@ fn word_of(file: &Path, specifier: &str) -> String {
     module.to_string_lossy().into_owned()
 }
 
+/// The package that `specifier` names, by itself or a module of it: two parts of a
+/// scoped one, as `@acme/core`, and one of another.
+fn package_of(specifier: &str) -> Option<&str> {
+    let parts = 1 + usize::from(specifier.starts_with('@'));
+    let end = (specifier.match_indices('/').nth(parts - 1)).map_or(specifier.len(), |(at, _)| at);
+    (!is_relative(specifier)).then(|| &specifier[..end])
+}
+
 fn is_relative(specifier: &str) -> bool {
     matches!(specifier.split('/').next(), Some("." | ".."))
 }
@@ -153,8 +161,8 @@ pub fn imported_at(file: &Path, content: &str, names: &BTreeSet<String>) -> Vec<
     found
 }
 
-/// Every word that [`imported_at`] may find in the code of `file`, told without parsing
-/// it. Of the imports by a relative path, those of a module outside `within` are passed
+/// Every word that [`imported_at`] may find in the code of `file`, and the name of each
+/// package it imports from, told without parsing it. Of the imports by a relative path, those of a module outside `within` are passed
 /// over, where that is given.
 pub fn words_of_module_imports(
     file: &Path,
@@ -172,6 +180,7 @@ pub fn words_of_module_imports(
         let named = named.split(|c| !is_identifier_char(c));
         words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
         words.insert(module);
+        words.extend(package_of(specifier).map(str::to_string));
     }
     words
 }

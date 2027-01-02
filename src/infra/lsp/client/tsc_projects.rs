@@ -41,33 +41,31 @@ struct ProjectInfo {
 
 #[derive(Default)]
 pub(super) struct HeldProjects {
-    /// Counts the changes that can move a file from one project to another.
+    /// Counts the changes that can move a file from one project to another, but for
+    /// those of the sources ([`LspClient::sources_reshaped`]).
     changes: AtomicU64,
     last: tokio::sync::Mutex<Option<Held>>,
 }
 
 struct Held {
-    /// [`HeldProjects::changes`] when the projects were looked up.
-    at: u64,
+    /// The two counts of such changes when the projects were looked up.
+    at: (u64, u64),
     beyond: Arc<Vec<PathBuf>>,
 }
 
 impl HeldProjects {
-    pub(super) fn changes(&self) -> u64 {
-        self.changes.load(Ordering::Acquire)
-    }
-
     pub(super) fn outdate(&self) {
         self.changes.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Take note of changes on disk: a source or configuration file's, or a
-    /// path's that may have held some.
+    /// Take note of changes on disk: a configuration file's, or a directory's that
+    /// may have held one. What an editor wrote a file by way of is gone too, and has
+    /// an extension.
     pub(super) fn note(&self, changes: &[FileChange]) {
-        let concerns = |change: &FileChange| {
-            change.kind != PathKind::File
-                || has_extension(&change.path, &["json"])
-                || has_extension(&change.path, &source_extensions())
+        let concerns = |change: &FileChange| match change.kind {
+            PathKind::File => has_extension(&change.path, &["json"]),
+            PathKind::Directory => true,
+            PathKind::Unknown => change.path.extension().is_none(),
         };
         if changes.iter().any(concerns) {
             self.outdate();
@@ -129,7 +127,10 @@ impl LspClient {
     pub async fn hold_projects(&self) -> Result<Arc<Vec<PathBuf>>, LspError> {
         let mut last = self.held_projects.last.lock().await;
         self.refresh_drifted_overlays().await;
-        let changes = self.held_projects.changes();
+        let changes = (
+            self.held_projects.changes.load(Ordering::Acquire),
+            self.sources_reshaped().await,
+        );
         if let Some(held) = last.as_ref()
             && held.at == changes
             && self.file_watching

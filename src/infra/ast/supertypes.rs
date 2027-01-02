@@ -53,7 +53,9 @@ pub struct PythonProtocol {
 
 /// The names of the Python classes that are `@final` and generic.
 pub fn final_generic_classes(content: &str) -> Vec<WrittenName> {
-    if !content.contains("final") {
+    // A decorator opens its line, and most files that hold the word hold `finally`.
+    let may_be_final = |line: &str| line.trim_start().starts_with('@') && line.contains("final");
+    if !content.lines().any(may_be_final) {
         return Vec::new();
     }
     let Some(tree) = parse(content, Language::Python) else {

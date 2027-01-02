@@ -30,7 +30,9 @@ pub use module_imports::{
     names_of_module, words_of_module_imports,
 };
 pub use names::can_hold_name;
-pub use python_exports::{PythonModule, module_name, words_of_python_imports};
+pub use python_exports::{
+    PythonModule, module_name, python_modules_giving, words_of_python_imports,
+};
 pub use qualified_names::{
     Form, Holder, QualifiedName, Through, attributes_read_past, holder_of, may_qualify,
     parameter_in_overloads, parameter_of, qualified_at, qualified_names, taken_at, taken_of,
