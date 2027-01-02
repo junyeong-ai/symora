@@ -33,6 +33,11 @@ use super::{InitializeResult, LspClient, bump_content_generation};
 /// How long rust-analyzer is given to read a file before it is asked again whether it has.
 const READ_CHECK_INTERVAL: Duration = Duration::from_millis(2);
 
+/// How long it is given to show that it has read one. It takes some milliseconds for
+/// hundreds: one it shows otherwise for longer is not known to be read, and no later
+/// question waits for it.
+const READ_LIMIT: Duration = Duration::from_secs(5);
+
 /// The source rust-analyzer was told of last, until it is seen to have read it. It reads
 /// files in the order it is told of them, so this one speaks for those before it: for a
 /// manifest as well, which has it report that it is loading the workspace.
@@ -235,8 +240,10 @@ impl LspClient {
         self.held_projects.outdate();
     }
 
-    /// Wait until the server has read every source it was told of.
+    /// Wait until the server has read every source it was told of. Where that does not show
+    /// it answers unconfirmed until it reports itself ready again.
     pub(super) async fn await_read(&self) -> Result<(), LspError> {
+        let end = tokio::time::Instant::now() + READ_LIMIT;
         loop {
             let Some(path) = self.unread.source().clone() else {
                 return Ok(());
@@ -256,6 +263,10 @@ impl LspClient {
                 // Told of it again meanwhile, it is to read it again.
                 let mut unread = self.unread.source();
                 unread.take_if(|unread| Arc::ptr_eq(unread, &path));
+            } else if tokio::time::Instant::now() >= end {
+                tracing::warn!("rust-analyzer does not show {} as on disk", path.display());
+                self.unread.source().take();
+                self.apply_indexing_event(IndexingEvent::ServerUnconfirmed);
             } else {
                 tokio::time::sleep(READ_CHECK_INTERVAL).await;
             }
