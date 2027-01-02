@@ -1081,67 +1081,49 @@ impl Drop for ServeProcesses {
     }
 }
 
-/// A daemon resolves the paths it shares with its callers in a directory of
-/// its own, so a relative HOME or XDG_CONFIG_HOME would hand the two
-/// different sockets or configurations. Each such environment runs in
-/// process, as the direct run answers, without creating a daemon directory,
-/// and the lifecycle commands say which path stood in the way.
+/// A daemon resolves the path of its socket in a directory of its own, so a
+/// relative HOME would hand it another than its callers. Such an environment
+/// runs in process, as the direct run answers, without creating a daemon
+/// directory, and the lifecycle commands say which path stood in the way.
 #[test]
-fn an_environment_naming_its_paths_relatively_runs_in_process() {
+fn an_environment_with_a_relative_home_runs_in_process() {
     let root = tempfile::tempdir().unwrap();
     let exe = root.path().join("symora");
     copy_binary(&exe);
     let _serving = ServeProcesses(exe.clone());
     let project = root.path().join("project");
     write_project(&project);
-    let home = root.path().join("home");
-    std::fs::create_dir(&home).unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(&exe)
+            .args(args)
+            .current_dir(&project)
+            .env("HOME", "h")
+            .env("XDG_CONFIG_HOME", root.path())
+            .env_remove("SYMORA_NO_DAEMON")
+            .output()
+            .unwrap();
+        let value: serde_json::Value = common::parse_response(&out.stdout).unwrap();
+        (out.status.success(), value)
+    };
 
-    for (home_var, config_var, role) in [
-        (Path::new("h"), Path::new("h"), "socket path"),
-        (home.as_path(), Path::new("x"), "configuration directory"),
-    ] {
-        let run = |args: &[&str]| {
-            let out = Command::new(&exe)
-                .args(args)
-                .current_dir(&project)
-                .env("HOME", home_var)
-                .env("XDG_CONFIG_HOME", config_var)
-                .env_remove("SYMORA_NO_DAEMON")
-                .output()
-                .unwrap();
-            let value: serde_json::Value =
-                common::parse_response(&out.stdout).unwrap_or_else(|e| {
-                    panic!(
-                        "{role} {args:?}: {e}: {}{}",
-                        String::from_utf8_lossy(&out.stdout),
-                        String::from_utf8_lossy(&out.stderr)
-                    )
-                });
-            (out.status.success(), value)
-        };
+    let (succeeded, value) = run(LIST_FILE);
+    assert!(succeeded, "{value}");
+    assert_eq!(value["count"], 1, "{value}");
 
-        let (succeeded, value) = run(LIST_FILE);
-        assert!(succeeded, "{role}: {value}");
-        assert_eq!(value["count"], 1, "{role}: {value}");
+    let (succeeded, status) = run(&["daemon", "status"]);
+    assert!(succeeded && status.get("error").is_none(), "{status}");
+    assert_eq!(status["running"], false, "{status}");
+    let message = status["message"].as_str().unwrap();
+    assert!(message.contains("its socket path "), "{status}");
+    assert!(message.contains("is a relative path"), "{status}");
 
-        let (succeeded, status) = run(&["daemon", "status"]);
-        assert!(succeeded, "{role}: {status}");
-        assert!(status.get("error").is_none(), "{role}: {status}");
-        assert_eq!(status["running"], false, "{role}: {status}");
-        let message = status["message"].as_str().unwrap();
-        assert!(message.contains(&format!("its {role} ")), "{status}");
-        assert!(message.contains("is a relative path"), "{status}");
-
-        let (succeeded, start) = run(&["daemon", "start"]);
-        assert!(!succeeded, "{role}: {start}");
-        assert_eq!(start["error"]["code"], "precondition_failed", "{start}");
-        let hint = start["error"]["hint"].as_str().unwrap();
-        assert!(hint.contains("are absolute paths"), "{start}");
-        assert!(hint.contains("runs in process"), "{start}");
-    }
+    let (succeeded, start) = run(&["daemon", "start"]);
+    assert!(!succeeded, "{start}");
+    assert_eq!(start["error"]["code"], "precondition_failed", "{start}");
+    let hint = start["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("is an absolute path"), "{start}");
+    assert!(hint.contains("runs in process"), "{start}");
     assert!(!project.join("h").exists());
-    assert!(!home.join(".symora").exists());
 }
 
 /// A sandbox that forbids the daemon's directory still gets answers: the

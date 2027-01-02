@@ -186,15 +186,10 @@ impl std::fmt::Display for SocketPathTooLong {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unaddressable {
     SocketPathTooLong(SocketPathTooLong),
-    /// A path the daemon and its callers each derive from the environment
-    /// is relative. Each resolves it in its own working directory, and a
-    /// daemon runs in its installation's, so the two would name different
-    /// files: a socket no caller reaches, or a configuration other than the
-    /// one a direct run reads.
-    RelativePath {
-        role: &'static str,
-        path: PathBuf,
-    },
+    /// The path of its socket, which the daemon and its callers each derive from
+    /// HOME, is relative. Each resolves it in its own working directory, and a
+    /// daemon runs in its installation's, so no caller would reach it.
+    RelativePath(PathBuf),
 }
 
 impl Unaddressable {
@@ -205,11 +200,7 @@ impl Unaddressable {
                 "A daemon runs under a HOME at least {} bytes shorter.",
                 too_long.excess()
             ),
-            Self::RelativePath { .. } => {
-                "A daemon runs once HOME, and XDG_CONFIG_HOME where it is set, are absolute \
-                 paths."
-                    .to_string()
-            }
+            Self::RelativePath(_) => "A daemon runs once HOME is an absolute path.".to_string(),
         }
     }
 }
@@ -218,9 +209,9 @@ impl std::fmt::Display for Unaddressable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SocketPathTooLong(too_long) => too_long.fmt(f),
-            Self::RelativePath { role, path } => write!(
+            Self::RelativePath(path) => write!(
                 f,
-                "its {role} `{}` is a relative path, which a daemon would resolve in a \
+                "its socket path `{}` is a relative path, which a daemon would resolve in a \
                  directory other than its callers'",
                 path.display()
             ),
@@ -342,18 +333,8 @@ impl DaemonClient {
     /// started, when that is so.
     pub fn unaddressable(&self) -> Option<Unaddressable> {
         let socket = &self.config.socket_path;
-        let config = crate::services::dist::paths::config_dir();
         if socket.is_relative() {
-            return Some(Unaddressable::RelativePath {
-                role: "socket path",
-                path: socket.clone(),
-            });
-        }
-        if config.is_relative() {
-            return Some(Unaddressable::RelativePath {
-                role: "configuration directory",
-                path: config,
-            });
+            return Some(Unaddressable::RelativePath(socket.clone()));
         }
         SocketPathTooLong::check(socket).map(Unaddressable::SocketPathTooLong)
     }
@@ -915,10 +896,7 @@ mod tests {
         let client = client(Path::new("h/.symora"), Path::new("/work/tree"));
         assert!(matches!(
             client.unaddressable(),
-            Some(Unaddressable::RelativePath {
-                role: "socket path",
-                ..
-            })
+            Some(Unaddressable::RelativePath(_))
         ));
         assert!(!client.can_start_daemon());
     }

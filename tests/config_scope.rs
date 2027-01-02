@@ -59,6 +59,27 @@ fn config_show_daemon_scope() {
     assert_eq!(value["config_errors"].as_array().unwrap().len(), 1);
 }
 
+/// An empty or a relative `XDG_CONFIG_HOME` is none: taken for a path, it would be one in
+/// the directory a command runs in, which `self uninstall` removes.
+#[test]
+fn a_config_home_that_is_no_absolute_path_is_ignored() {
+    let root = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for config_home in ["", "config"] {
+        let output = Command::new(SYMORA)
+            .args(["config", "path", "--global"])
+            .current_dir(root.path())
+            .env("XDG_CONFIG_HOME", config_home)
+            .env("HOME", home.path())
+            .env("SYMORA_NO_DAEMON", "1")
+            .output()
+            .unwrap();
+        let answer = common::parse_response(&output.stdout).unwrap();
+        let expected = home.path().join(".config/symora/config.toml");
+        assert_eq!(answer["path"], expected.display().to_string(), "{answer}");
+    }
+}
+
 /// A failure a command returns, rather than prints, reaches the caller
 /// through the same output layer, so it still says which configuration was
 /// ignored.

@@ -32,7 +32,10 @@ impl UserEnv {
     fn current() -> Self {
         Self {
             home: dirs::home_dir(),
-            config_home: std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from),
+            // One that is empty or relative is to be ignored, by the specification.
+            config_home: std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .filter(|directory| directory.is_absolute()),
         }
     }
 
@@ -60,8 +63,7 @@ impl UserEnv {
     fn config_dir(&self) -> PathBuf {
         self.config_home
             .clone()
-            .or_else(|| self.home.as_ref().map(|h| h.join(".config")))
-            .unwrap_or_else(|| PathBuf::from("."))
+            .unwrap_or_else(|| self.home_or_tmp().join(".config"))
             .join("symora")
     }
 
