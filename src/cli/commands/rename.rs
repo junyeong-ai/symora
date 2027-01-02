@@ -875,20 +875,18 @@ async fn kept_alternatives(
     };
     let (own, outside): (Vec<_>, Vec<_>) =
         (kept.iter()).partition(|(at, _)| at.file.starts_with(app.root()));
-    let mut declarations: Vec<String> = own.iter().map(|(at, _)| shown(at)).collect();
+    let own: Vec<String> = own.iter().map(|(at, _)| shown(at)).collect();
+    let mut declarations = own.clone();
     declarations.extend((!outside.is_empty()).then(|| "one outside the project".to_string()));
-    let remedy = declarations.first().filter(|_| !own.is_empty()).map(|at| {
-        format!(
-            ". Rename it too: symora rename -- {} {}",
-            shell_arg(at),
-            shell_arg(new_name)
-        )
-    });
+    let remedy = match own.is_empty() {
+        true => String::new(),
+        false => format!(". Rename it too: {}", renames_of(&own, new_name)),
+    };
     Ok(Some(format!(
-        "A renamed use may run another `{old_name}` as well, which keeps its name: {}, as at {}{}",
+        "A renamed use may run another `{old_name}` as well, which keeps its name: {}, as at \
+         {}{remedy}",
         name_some(&declarations),
         shown(place),
-        remedy.unwrap_or_default()
     )))
 }
 
@@ -950,14 +948,21 @@ fn kept_hint(declaring: &str, kept: &[Location], root: &Path, new_name: &str) ->
         format!("{}:{}:{}", at.file, at.line, at.column)
     };
     let kept: Vec<String> = kept.iter().map(shown).collect();
-    let first = kept.first()?;
-    Some(format!(
-        "{declaring} declares the name once more, where it is kept: {}. Rename it there where it \
-         stands for the same: symora rename -- {} {}",
-        name_some(&kept),
-        shell_arg(first),
-        shell_arg(new_name)
-    ))
+    (!kept.is_empty()).then(|| {
+        format!(
+            "{declaring} declares the name {} more time(s), where it is kept. Rename it where it \
+             stands for the same: {}",
+            kept.len(),
+            renames_of(&kept, new_name)
+        )
+    })
+}
+
+/// The commands that rename what is declared at each of `places`.
+fn renames_of(places: &[String], new_name: &str) -> String {
+    let new_name = shell_arg(new_name);
+    let rename = |at: &String| format!("`symora rename -- {} {new_name}`", shell_arg(at));
+    name_some(&places.iter().map(rename).collect::<Vec<String>>())
 }
 
 /// Add to `renamed` the edits of what other builds declare in place of a Go
