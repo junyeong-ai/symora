@@ -302,8 +302,12 @@ impl Question<'_> {
         name: &QualifiedName,
     ) -> Result<Reached, LspError> {
         let client = self.client;
+        let makes_one = self.owner == Owner::Class || self.by == Some("__init__");
+        let may_be_handed_on = name.form == Form::Keyword && makes_one;
         let named = named_by_server(client, DEFINITION, file, content, name.at).await?;
-        if !named.is_empty() {
+        if let Some(named) = named.first()
+            && !(may_be_handed_on && is_of_a_class(named).await?)
+        {
             return Ok(Reached::Other);
         }
         let led = definitions_through(client, file, content, name, &self.declared.name).await?;
@@ -314,9 +318,9 @@ impl Question<'_> {
         let may_be = led.is_empty()
             && match (self.owner, name.form) {
                 (Owner::Module, form) => form == Form::Attribute && is_by_name,
-                (owner, Form::Keyword) => {
-                    let makes_one = owner == Owner::Class || self.by == Some("__init__");
-                    is_by_name || makes_one && hands_on(client, file, content, name.through).await?
+                (_, Form::Keyword) => {
+                    is_by_name
+                        || may_be_handed_on && hands_on(client, file, content, name.through).await?
                 }
                 (owner, _) => owner == Owner::Class,
             };
@@ -383,6 +387,18 @@ async fn argument_of(
             .await?
             .map(|member| member.name)),
     }
+}
+
+/// Whether a class declares what is at `at`: of a keyword, a field of what is called, or
+/// a key of the `Options` that a `**rest: Unpack[Options]` takes and hands on.
+async fn is_of_a_class(at: &Location) -> Result<bool, LspError> {
+    let content = tokio::fs::read_to_string(&at.file).await?;
+    let holder = holder_of(
+        &content,
+        Language::from_path(&at.file),
+        (at.line, at.column),
+    );
+    Ok(matches!(holder, Some(Holder::Class(_))))
 }
 
 /// Whether what is called `through` may hand a keyword it does not name to a class it
