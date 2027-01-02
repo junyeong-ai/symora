@@ -1022,6 +1022,11 @@ fn python_uses_behind_an_import_that_leads_to_nothing_are_told() {
             "from cart.shop import Order, settle\n\nOrder().pay()\nsettle(way=1)\n",
         ),
         ("other.py", "from missing import Order\n\nOrder().pay()\n"),
+        (
+            "example.py",
+            "\"\"\"Use it so::\n\n    from cart.shop import Order, settle\n    \
+             Order().pay(way=1)\n\"\"\"\n",
+        ),
     ]);
     let session = Session::new("an_import_that_leads_to_nothing", repo.path());
     let places = [

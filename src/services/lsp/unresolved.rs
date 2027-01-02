@@ -16,7 +16,7 @@ use super::beyond::Declared;
 use super::projects::{CONCURRENT_QUESTIONS, DEFINITION, files_matching, named_by_server};
 use super::traces::Traces;
 use crate::error::LspError;
-use crate::infra::ast::python_modules_giving;
+use crate::infra::ast::{PythonModule, python_modules_giving};
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::{LeftOut, LeftOutCause, uri_to_path};
@@ -67,18 +67,10 @@ pub(super) async fn importing_unresolved(
     let imports: Vec<((String, PathBuf), Vec<Import>)> = imports.into_iter().collect();
     let mut unresolved: HashMap<String, BTreeSet<PathBuf>> = HashMap::new();
     for asked in imports.chunks(CONCURRENT_QUESTIONS) {
-        let led = try_join_all(asked.iter().map(|(_, alike)| async {
-            let Import { file, at } = &alike[0];
-            let Ok(content) = tokio::fs::read_to_string(file).await else {
-                return Ok(true);
-            };
-            let named = named_by_server(client, DEFINITION, file, &content, *at).await?;
-            Ok::<_, LspError>(!named.is_empty())
-        }));
-        for (((name, _), alike), is_resolved) in asked.iter().zip(led.await?) {
-            if !is_resolved {
-                let files = unresolved.entry(name.clone()).or_default();
-                files.extend(alike.iter().map(|import| import.file.clone()));
+        let leads = try_join_all((asked.iter()).map(|(_, alike)| unresolved_among(client, alike)));
+        for (((name, _), _), files) in asked.iter().zip(leads.await?) {
+            if !files.is_empty() {
+                unresolved.entry(name.clone()).or_default().extend(files);
             }
         }
     }
@@ -90,6 +82,27 @@ pub(super) async fn importing_unresolved(
         .collect();
     left_out.sort_by(|a, b| a.files.cmp(&b.files));
     Ok(left_out)
+}
+
+/// The files of `alike`, imports of one name from one directory, where it leads to
+/// nothing. An example in a docstring reads as an import, and leads nowhere either.
+async fn unresolved_among(client: &LspClient, alike: &[Import]) -> Result<Vec<PathBuf>, LspError> {
+    let mut files = Vec::new();
+    for Import { file, at } in alike {
+        let Ok(content) = tokio::fs::read_to_string(file).await else {
+            continue;
+        };
+        if files.is_empty() {
+            let named = named_by_server(client, DEFINITION, file, &content, *at).await?;
+            if !named.is_empty() {
+                return Ok(files);
+            }
+        }
+        if PythonModule::read(&content).is_some_and(|module| module.is_imported_at(*at)) {
+            files.push(file.clone());
+        }
+    }
+    Ok(files)
 }
 
 /// Whether the dotted `name` can be of the module at `path` or of a package that holds
