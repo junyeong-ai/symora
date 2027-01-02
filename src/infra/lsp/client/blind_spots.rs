@@ -1,15 +1,18 @@
-//! The files where a server may read past a use.
+//! The files where a server may read past a use, and what each Python one imports.
 //!
-//! What makes a file one is the same whatever symbol is asked about. So they are
-//! found once and kept until a source changes: a command that asks about many
-//! symbols would otherwise read the whole tree for each of them.
+//! Both are the same whatever symbol is asked about. So they are found once and kept
+//! until a source changes: a command that asks about many symbols would otherwise
+//! read the whole tree for each of them.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::LspClient;
-use crate::infra::ast::{final_generic_classes, keywords_in_case_clauses, may_leave_names_unread};
+use crate::infra::ast::{
+    WrittenName, final_generic_classes, keywords_read_past, may_leave_names_unread,
+    words_of_imports,
+};
 use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::infra::go_builds::is_constrained;
 use crate::infra::lsp::watch::{FileChange, PathKind};
@@ -27,6 +30,8 @@ struct Found {
     at: u64,
     spots: Vec<BlindSpot>,
     final_generic_classes: Vec<Location>,
+    /// The files whose imports hold each word.
+    importing: HashMap<String, Vec<PathBuf>>,
 }
 
 struct BlindSpot {
@@ -53,8 +58,9 @@ impl BlindSpots {
 
 impl LspClient {
     /// The files where the server may read past a use of a symbol named `name`:
-    /// a Python class pattern with that keyword, a macro or conditional code in
-    /// Rust and C++, and a Go file that some builds leave out.
+    /// a Python class pattern or a call that copies with changes with that keyword, a
+    /// macro or conditional code in Rust and C++, and a Go file that some builds leave
+    /// out.
     pub async fn blind_spots(&self, name: &str) -> Vec<PathBuf> {
         let may_name = |spot: &&BlindSpot| match &spot.names {
             Names::Any => true,
@@ -71,6 +77,15 @@ impl LspClient {
     pub async fn final_generic_classes(&self) -> Vec<Location> {
         self.with_found(|found| found.final_generic_classes.clone())
             .await
+    }
+
+    /// The Python files that may import one of `names`, as a module or from one.
+    pub async fn importing(&self, names: &BTreeSet<String>) -> Vec<PathBuf> {
+        let of_names = |found: &Found| {
+            let files = names.iter().filter_map(|name| found.importing.get(name));
+            files.flatten().cloned().collect::<BTreeSet<PathBuf>>()
+        };
+        self.with_found(of_names).await.into_iter().collect()
     }
 
     async fn with_found<T>(&self, read: impl FnOnce(&Found) -> T) -> T {
@@ -97,37 +112,51 @@ fn find(root: &Path, language: Language, at: u64) -> Found {
         .discover_files(language.extensions())
         .files;
     let shares = crate::infra::in_shares(&sources, |share| {
-        let (mut spots, mut classes) = (Vec::new(), Vec::new());
+        let mut found = Found {
+            at,
+            spots: Vec::new(),
+            final_generic_classes: Vec::new(),
+            importing: HashMap::new(),
+        };
         for file in share {
             let Ok(text) = std::fs::read_to_string(file) else {
                 continue;
             };
             let names = names_read_past(language, file, &text);
-            spots.extend(names.map(|names| BlindSpot {
+            found.spots.extend(names.map(|names| BlindSpot {
                 file: file.clone(),
                 names,
             }));
             if language == Language::Python {
-                let named = final_generic_classes(&text).into_iter();
-                classes.extend(
-                    named.map(|class| Location::point(file.clone(), class.line, class.column)),
-                );
+                let classes = final_generic_classes(&text).into_iter();
+                let place =
+                    |class: WrittenName| Location::point(file.clone(), class.line, class.column);
+                found.final_generic_classes.extend(classes.map(place));
+                for word in words_of_imports(&text) {
+                    found.importing.entry(word).or_default().push(file.clone());
+                }
             }
         }
-        (spots, classes)
+        found
     });
-    let (spots, classes): (Vec<_>, Vec<_>) = shares.into_iter().unzip();
-    Found {
-        at,
-        spots: spots.into_iter().flatten().collect(),
-        final_generic_classes: classes.into_iter().flatten().collect(),
-    }
+    let mut shares = shares.into_iter();
+    let first = shares.next().expect("one share at least");
+    shares.fold(first, |mut found, share| {
+        found.spots.extend(share.spots);
+        found
+            .final_generic_classes
+            .extend(share.final_generic_classes);
+        for (word, files) in share.importing {
+            found.importing.entry(word).or_default().extend(files);
+        }
+        found
+    })
 }
 
 fn names_read_past(language: Language, file: &Path, text: &str) -> Option<Names> {
     match language {
         Language::Python => {
-            let keywords = keywords_in_case_clauses(text);
+            let keywords = keywords_read_past(text);
             (!keywords.is_empty()).then_some(Names::These(keywords))
         }
         Language::Rust | Language::Cpp => {

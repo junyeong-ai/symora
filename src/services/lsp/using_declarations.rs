@@ -23,10 +23,9 @@ use crate::models::lsp::{path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::spells_identifier;
 
-use super::beyond::{Beside, Declared};
+use super::beyond::{Beside, Declared, written_at};
 use super::converters::convert_location;
 use super::helpers::to_lsp_position;
-use super::patterns::written_at;
 use super::position::PositionConverter;
 use super::projects::{CONCURRENT_QUESTIONS, definitions, files_matching, references};
 

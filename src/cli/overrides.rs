@@ -3,27 +3,19 @@
 //! A call runs whichever declaration its object's class holds or inherits, so a
 //! method and those it overrides or that override it are renamed together, or
 //! the program runs another. tsc, rust-analyzer and clangd rename them so. ty
-//! (1.5.0) renames the one it is asked about, and is asked about each. It also
-//! leaves a use through `super()` out of a rename: those are read off the syntax
-//! tree, and ty says which declaration a method's is of. It says nothing of an
-//! attribute's or a property's.
-//!
-//! A member is what a class's body declares, a method or an attribute. An
-//! attribute only assigned through `self` is none: the server gives a class
-//! and its subclass that both assign one two attributes.
+//! (1.5.0) renames the one it is asked about, and is asked about each.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::path::Path;
 
 use crate::cli::analysis::runs_through_its_type;
-use crate::cli::response::LocationOutput;
 use crate::cli::response::disclosure::name_some;
-use crate::cli::supertypes::{Supertypes, is_private_to_its_class};
-use crate::cli::utils::{find_named_at_position, holder_of, shell_arg};
+use crate::cli::supertypes::{Supertypes, declared_in, is_private_to_its_class};
+use crate::cli::utils::{find_named_at_position, shell_arg};
 use crate::error::LspError;
-use crate::infra::ast::{self, WrittenName};
+use crate::infra::ast::{attribute_at, parameter_of};
 use crate::models::lsp::FindSymbolsOptions;
-use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
+use crate::models::symbol::{Language, Location};
 use crate::services::lsp::LspService;
 use crate::services::lsp::helpers::ProjectSource;
 
@@ -31,20 +23,18 @@ use crate::services::lsp::helpers::ProjectSource;
 pub struct Family {
     /// The other declarations, each in the project's source.
     pub members: Vec<Location>,
-    /// The uses of any of them through `super()`.
-    pub super_uses: Vec<(PathBuf, WrittenName)>,
     /// What a rename of them all leaves with the old name, as hints say it.
     pub kept: Vec<String>,
 }
 
-/// The declarations that `member`, declared in a Python file, overrides or that
-/// override it, and theirs; none where it is no class's member.
+/// The declarations that the member `name`, declared at a place of a Python file,
+/// overrides or that override it, and theirs; none where it is no class's member.
 pub async fn family_of(
     lsp: &dyn LspService,
     root: &Path,
-    member: &Symbol,
+    member: &Location,
+    name: &str,
 ) -> Result<Family, LspError> {
-    let name = member.name.as_str();
     if runs_through_its_type(Language::Python, name)
         || is_private_to_its_class(Language::Python, name)
     {
@@ -59,18 +49,19 @@ pub async fn family_of(
     let mut satisfied = BTreeSet::new();
     let mut unread = None;
     let mut is_protocol = false;
-    // The classes below one that declares the member, by file.
-    let mut heirs: BTreeMap<PathBuf, HashSet<(u32, u32)>> = BTreeMap::new();
     let place = |at: &Location| (at.file.clone(), at.line, at.column);
-    let mut seen = HashSet::from([place(&member.location)]);
+    let mut seen = HashSet::from([place(member)]);
     // Beside each, whether a class above it was asked for its subclasses,
     // which the server gives with theirs.
-    let mut pending = VecDeque::from([(member.location.clone(), false)]);
+    let mut pending = VecDeque::from([(member.clone(), false)]);
     while let Some((at, is_below)) = pending.pop_front() {
+        let content = std::fs::read_to_string(&at.file)?;
+        let Some(attribute) = attribute_at(&content, (at.line, at.column)) else {
+            continue;
+        };
         let symbols = lsp.find_symbols(&at.file, options()).await?;
-        let Some(class) = holder_of(&symbols, at.line, at.column)
-            .filter(|holder| holder.kind == SymbolKind::Class)
-        else {
+        let class = &attribute.class;
+        let Some(class) = find_named_at_position(&symbols, class.line, class.column) else {
             continue;
         };
         let mut related = Vec::new();
@@ -93,12 +84,10 @@ pub async fn family_of(
                 if !source.holds(&subclass.file) {
                     continue;
                 }
-                let inheriting = heirs.entry(subclass.file.clone()).or_default();
-                inheriting.insert((subclass.line, subclass.column));
                 let symbols = lsp.find_symbols(&subclass.file, options()).await?;
                 let declared = find_named_at_position(&symbols, subclass.line, subclass.column)
-                    .and_then(|class| class.children.iter().find(|child| child.name == name));
-                related.extend(declared.map(|declared| (declared.location.clone(), true)));
+                    .and_then(|class| declared_in(class, name));
+                related.extend(declared.map(|declared| (declared, true)));
             }
         }
         for (at, is_below) in related {
@@ -109,35 +98,7 @@ pub async fn family_of(
         }
     }
 
-    let mut super_uses = Vec::new();
-    let mut unresolved = Vec::new();
-    for (file, classes) in &heirs {
-        for used in ast::super_uses(&std::fs::read_to_string(file)?, name) {
-            if !classes.contains(&(used.class.line, used.class.column)) {
-                continue;
-            }
-            let (line, column) = (used.member.line, used.member.column);
-            match lsp.goto_definition(file, line, column).await?.data {
-                Some(of) if seen.contains(&place(&of.location)) => {
-                    super_uses.push((file.clone(), used.member));
-                }
-                Some(_) => {}
-                None => {
-                    let at = LocationOutput::from_path(file, line, column, root);
-                    unresolved.push(format!("{}:{line}:{column}", at.file));
-                }
-            }
-        }
-    }
-
     let mut kept = Vec::new();
-    if !unresolved.is_empty() {
-        kept.push(format!(
-            "The language server does not say what `{name}` is through `super()`, so it keeps its \
-             name at {}. Rename it there where it is a renamed one",
-            name_some(&unresolved)
-        ));
-    }
     let named = |declared: BTreeSet<String>| name_some(&Vec::from_iter(declared));
     if !outside.is_empty() {
         kept.push(format!(
@@ -166,11 +127,27 @@ pub async fn family_of(
             reason.trim_end_matches('.')
         ));
     }
-    Ok(Family {
-        members,
-        super_uses,
-        kept,
-    })
+    Ok(Family { members, kept })
+}
+
+/// The parameter `name` of each method that the one called `method`, declared at a
+/// place of a Python file, overrides or is overridden by. A call that names it runs
+/// any of them.
+pub async fn parameters_in_family(
+    lsp: &dyn LspService,
+    root: &Path,
+    at: &Location,
+    method: &str,
+    name: &str,
+) -> Result<Vec<Location>, LspError> {
+    let mut parameters = Vec::new();
+    for at in family_of(lsp, root, at, method).await?.members {
+        let content = std::fs::read_to_string(&at.file)?;
+        let parameter = parameter_of(&content, (at.line, at.column), name);
+        parameters
+            .extend(parameter.map(|name| Location::point(at.file.clone(), name.line, name.column)));
+    }
+    Ok(parameters)
 }
 
 /// Where the class whose name stands at `class`, or one above or below it,
@@ -214,18 +191,6 @@ pub async fn declared_in_family(
             }
         }
     }
-    let mut declared = Vec::new();
-    for class in classes {
-        let at = &class.location;
-        let listed = class.children.iter().find(|child| child.name == name);
-        declared.extend(listed.map(|child| child.location.clone()));
-        if listed.is_none() && language == Language::Python {
-            let content = std::fs::read_to_string(&at.file)?;
-            let assigned = ast::attribute_of(&content, (at.line, at.column), name);
-            declared.extend(
-                assigned.map(|name| Location::point(at.file.clone(), name.line, name.column)),
-            );
-        }
-    }
-    Ok(declared)
+    let declared = classes.iter().filter_map(|class| declared_in(class, name));
+    Ok(declared.collect())
 }

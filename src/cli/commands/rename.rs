@@ -12,19 +12,19 @@ use crate::cli::commands::edit::{EditPreview, apply_workspace_edits};
 use crate::cli::exports::exports_of;
 use crate::cli::file_symbols::declared_at_line;
 use crate::cli::left_out::left_out_hints;
-use crate::cli::overrides::{Family, declared_in_family, family_of};
+use crate::cli::overrides::{Family, declared_in_family, family_of, parameters_in_family};
 use crate::cli::python_members::{Qualifier, qualifier_among};
 use crate::cli::response::disclosure::name_some;
 use crate::cli::response::{Cutting, FileChangeOutput, LocationOutput, Section};
 use crate::cli::utils::{
-    SymbolResolution, find_named_at_position, holder_of, line_addressed_symbol, shell_arg,
+    self, SymbolResolution, find_named_at_position, line_addressed_symbol, shell_arg,
 };
 use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
-    PythonModule, WrittenName, can_hold_name, class_of_attribute, declared_in_package_too,
-    identifier_at,
+    Holder, PythonModule, WrittenName, attribute_at, can_hold_name, declared_in_package_too,
+    holder_of, identifier_at,
 };
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
@@ -368,11 +368,24 @@ async fn whole_rename(
     let options = FindSymbolsOptions::default().with_depth(10);
     let symbols = lsp.find_symbols(&loc.file, options.clone()).await?;
     let anchor = anchor_at(lsp, loc, &symbols, loc.line, loc.column, options).await?;
+    let declared = Location::point(anchor.file, anchor.line, anchor.column);
+    let content = std::fs::read_to_string(&declared.file)?;
+    let at = (declared.line, declared.column);
+    let Some(name) = identifier_at(&content, at) else {
+        return Ok((answer, Vec::new()));
+    };
     // A name of its own that an import gives the symbol is renamed alone.
-    let declared = anchor.symbol.filter(|at| renamed.edits(&at.location));
-    let family = match &declared {
-        Some(declared) => family_of(lsp, app.root(), declared).await?,
-        None => Family::default(),
+    let family = match holder_of(&content, declared.line, declared.column) {
+        _ if !renamed.edits(&declared) => Family::default(),
+        Some(Holder::Callable(function)) => {
+            let at = Location::point(declared.file.clone(), function.line, function.column);
+            let members = parameters_in_family(lsp, app.root(), &at, &function.name, name).await?;
+            Family {
+                members,
+                kept: Vec::new(),
+            }
+        }
+        _ => family_of(lsp, app.root(), &declared, name).await?,
     };
     let more: Vec<_> = futures::stream::iter(&family.members)
         .map(|at| lsp.rename(&at.file, at.line, at.column, new_name))
@@ -391,10 +404,11 @@ async fn whole_rename(
             )));
         }
     }
-    if let Some(declared) = &declared {
-        let files = std::iter::once(&declared.location).chain(&family.members);
+    let mut kept = family.kept;
+    if renamed.edits(&declared) {
+        let files = std::iter::once(&declared).chain(&family.members);
         let files: BTreeSet<&Path> = files.map(|at| at.file.as_path()).collect();
-        add_alternatives(app, files, &declared.name, new_name, renamed).await?;
+        kept.extend(add_alternatives(app, files, name, new_name, renamed).await?);
     }
     let places = renamed.changes.iter().flat_map(|change| {
         let edits = (change.edits.iter()).filter(|edit| edit.new_text == new_name);
@@ -406,12 +420,11 @@ async fn whole_rename(
     let places: Vec<Location> = places.collect();
     let exports = exports_of(lsp, app.root(), places.iter().cloned()).await?;
     let strings = exports.into_iter().chain(repeated_names(&places));
-    for (file, name) in family.super_uses.into_iter().chain(strings) {
+    for (file, name) in strings {
         write_over(renamed, file, &name, new_name);
     }
-    let mut kept = family.kept;
-    if let Some(declared) = &declared {
-        kept.extend(kept_alternatives(app, renamed, &places, &declared.name, new_name).await?);
+    if renamed.edits(&declared) {
+        kept.extend(kept_alternatives(app, renamed, &places, name, new_name).await?);
     }
     Ok((answer, kept))
 }
@@ -487,20 +500,22 @@ async fn kept_alternatives(
 /// Add to `renamed` the edits of the other declarations of the name `old_name`
 /// in `files` that a use renamed by it may run: a Python scope can declare one
 /// under each side of a condition. ty (1.5.0) renames a use with whichever of
-/// them it is asked at, and leaves the rest.
+/// them it is asked at, and leaves the rest. A hint names those that no such use
+/// tells of.
 async fn add_alternatives(
     app: &App,
     files: BTreeSet<&Path>,
     old_name: &str,
     new_name: &str,
     renamed: &mut RenameResult,
-) -> Result<(), LspError> {
+) -> Result<Option<String>, LspError> {
     fn add_named<'a>(symbols: &'a [Symbol], name: &str, found: &mut Vec<&'a Symbol>) {
         for symbol in symbols {
             found.extend((symbol.name == name).then_some(symbol));
             add_named(&symbol.children, name, found);
         }
     }
+    let mut kept: Vec<Location> = Vec::new();
     for file in files {
         let options = FindSymbolsOptions::default().with_depth(10);
         let symbols = app.lsp.find_symbols(file, options).await?;
@@ -510,8 +525,9 @@ async fn add_alternatives(
             let (known, others): (Vec<&Symbol>, Vec<&Symbol>) =
                 (declared.iter().copied()).partition(|symbol| renamed.edits(&symbol.location));
             let beside = |other: &&Symbol| known.iter().any(|known| known.scope() == other.scope());
+            let others: Vec<&Symbol> = others.into_iter().filter(beside).collect();
             let mut is_whole = true;
-            for other in others.into_iter().filter(beside) {
+            for other in &others {
                 let at = &other.location;
                 let more = app
                     .lsp
@@ -523,11 +539,30 @@ async fn add_alternatives(
                 }
             }
             if is_whole {
+                kept.extend(others.iter().map(|other| other.location.clone()));
                 break;
             }
         }
     }
-    Ok(())
+    Ok(kept_hint("The file", &kept, app.root(), new_name))
+}
+
+/// A hint of the other declarations of a renamed name that nothing tells are the
+/// same as it.
+fn kept_hint(declaring: &str, kept: &[Location], root: &Path, new_name: &str) -> Option<String> {
+    let shown = |at: &Location| {
+        let at = LocationOutput::from_location(at, root);
+        format!("{}:{}:{}", at.file, at.line, at.column)
+    };
+    let kept: Vec<String> = kept.iter().map(shown).collect();
+    let first = kept.first()?;
+    Some(format!(
+        "{declaring} declares the name once more, where it is kept: {}. Rename it there where it \
+         stands for the same: symora rename -- {} {}",
+        name_some(&kept),
+        shell_arg(first),
+        shell_arg(new_name)
+    ))
 }
 
 /// Add to `renamed` the edits of what other builds declare in place of a Go
@@ -558,21 +593,10 @@ async fn add_other_builds(
         };
         match more {
             Some(more) => renamed.add(more),
-            None => {
-                let at = LocationOutput::from_location(&at, app.root());
-                kept.push(format!("{}:{}:{}", at.file, at.line, at.column));
-            }
+            None => kept.push(at),
         }
     }
-    Ok((!kept.is_empty()).then(|| {
-        format!(
-            "The package declares the name for other builds too, where it is kept: {}. Rename it \
-             there where it stands for the same: symora rename -- {} {}",
-            name_some(&kept),
-            shell_arg(&kept[0]),
-            shell_arg(new_name)
-        )
-    }))
+    Ok(kept_hint("Another build", &kept, app.root(), new_name))
 }
 
 /// Where the other files of its package declare what `declared` does.
@@ -623,7 +647,7 @@ async fn taken_hint(
     {
         let at = declared.location;
         let content = std::fs::read_to_string(&at.file)?;
-        let class = class_of_attribute(&content, at.line, at.column);
+        let class = attribute_at(&content, (at.line, at.column)).map(|attribute| attribute.class);
         classes.extend(class.map(|class| Location::point(at.file, class.line, class.column)));
     }
     for class in &classes {
@@ -694,7 +718,7 @@ fn taken_beside(
     let mut holders: Vec<Location> = Vec::new();
     for at in renamed.iter().map(|symbol| &symbol.location) {
         let listed = sources.iter().find(|(file, ..)| **file == at.file);
-        let holder = listed.and_then(|(_, _, listed)| holder_of(listed, at.line, at.column));
+        let holder = listed.and_then(|(.., listed)| utils::holder_of(listed, at.line, at.column));
         let holder = holder.filter(|holder| holder.kind.holds_members());
         let is_known = |at: &Location| holders.iter().any(|known| known.is_at(at));
         if let Some(at) = holder
@@ -846,7 +870,7 @@ mod tests {
         );
         write(
             "use.py",
-            "from core import fetch\nfrom json import load, dump\n",
+            "import os.path\nfrom core import fetch\nfrom json import load, dump\n",
         );
         write(
             "lib.rs",
@@ -870,9 +894,11 @@ mod tests {
             let (taken, _) = taken_beside(dir.path(), &renamed, new_name);
             (!taken.is_empty()).then(|| taken.join(", "))
         };
-        let global = [("core.py", 1, 5), ("use.py", 1, 18)];
+        let global = [("core.py", 1, 5), ("use.py", 2, 18)];
         assert_eq!(told("load", &global).unwrap(), "core.py:2, use.py");
         assert_eq!(told("dump", &global).unwrap(), "use.py");
+        assert_eq!(told("os", &global).unwrap(), "use.py");
+        assert_eq!(told("path", &global), None);
         assert_eq!(told("stop", &global), None);
         assert_eq!(told("run", &[("core.py", 4, 9)]).unwrap(), "core.py:5");
         assert_eq!(told("stop", &[("core.py", 4, 9)]), None);

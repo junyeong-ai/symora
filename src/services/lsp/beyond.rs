@@ -4,41 +4,41 @@
 //! build ([`elsewhere`]), by a name that an import gives ([`uses_by_alias`]), a C++
 //! using-declaration brings in ([`uses_by_using`]) or a C typedef repeats
 //! ([`uses_by_typedef`]), through the specializations of a C++ template
-//! ([`uses_of_specializations`]), in a Python class pattern ([`uses_in_patterns`])
-//! and of an instance of a generic `@final` Python class
-//! ([`uses_through_final_classes`]). Where it reads no use, the files that spell
-//! the name are told ([`LeftOutCause::Unread`]).
+//! ([`uses_of_specializations`]), and of a Python attribute where another class
+//! assigns it ([`declared_as_one_with`]) or a name is told by what it is reached
+//! through ([`uses_by_qualifier`]). Where it reads no use, the files that spell the
+//! name are told ([`LeftOutCause::Unread`]).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::error::LspError;
-use crate::infra::ast::{identifier_at, names_in, unread_names};
+use crate::infra::ast::{WrittenName, identifier_at, names_in, unread_names};
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
-use crate::infra::lsp::protocol::LspLocation;
+use crate::infra::lsp::protocol::{LspLocation, Range};
 use crate::models::lsp::{LeftOut, LeftOutCause, path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::{scan, spells_identifier};
 
 use super::aliases::uses_by_alias;
+use super::attributes::declared_as_one_with;
 use super::converters::convert_location;
 use super::elsewhere::elsewhere;
-use super::objects::uses_through_final_classes;
-use super::patterns::uses_in_patterns;
+use super::helpers::to_lsp_position;
 use super::position::PositionConverter;
-use super::projects::{definitions, files_matching};
+use super::projects::{definitions, files_matching, references};
+use super::qualified::uses_by_qualifier;
 use super::specializations::{is_primary_template, uses_of_specializations};
-use super::unreachable::spelling_in_unreachable_code;
 use super::using_declarations::{uses_by_typedef, uses_by_using};
 
 /// A symbol as it is declared.
 pub(super) struct Declared {
     pub at: Location,
-    /// Its other declaration in C and C++, as a class declared ahead of its
-    /// definition has. clangd leads from either to the other, and from a use to the
-    /// definition.
-    other: Option<Location>,
+    /// Its other declarations: in C and C++ that of a class declared ahead of its
+    /// definition, where clangd leads from either to the other and from a use to the
+    /// definition, and in Python those of [`declared_as_one_with`].
+    others: Vec<Location>,
     pub name: String,
 }
 
@@ -75,7 +75,7 @@ impl Declared {
         let Some(name) = identifier_at(&content, place).map(str::to_string) else {
             return Ok(None);
         };
-        let other = match Language::from_path(&at.file) {
+        let mut others = match Language::from_path(&at.file) {
             Language::Cpp => {
                 // clangd answers of a file that is open alone.
                 client
@@ -83,10 +83,11 @@ impl Declared {
                     .await?;
                 definitions(client, &at.file, &content, place).await?
             }
+            Language::Python => declared_as_one_with(client, &at, &content, &name).await?,
             _ => Vec::new(),
         };
-        let other = other.into_iter().find(|other| !other.is_at(&at));
-        Ok(Some(Self { at, other, name }))
+        others.retain(|other| !other.is_at(&at));
+        Ok(Some(Self { at, others, name }))
     }
 
     /// Whether a name that leads to `to` is of what this declares.
@@ -95,7 +96,7 @@ impl Declared {
     }
 
     pub(super) fn places(&self) -> impl Iterator<Item = &Location> {
-        std::iter::once(&self.at).chain(&self.other)
+        std::iter::once(&self.at).chain(&self.others)
     }
 
     pub(super) fn language(&self) -> Language {
@@ -145,14 +146,21 @@ pub(super) async fn add_by_name(
     declared: &Declared,
     known: &mut Vec<LspLocation>,
 ) -> Result<Option<LeftOut>, LspError> {
-    add_locations(known, uses_in_patterns(client, declared).await?);
-    let by_object = uses_through_final_classes(client, declared, known).await?;
-    add_locations(known, by_object.uses);
+    if declared.language() == Language::Python {
+        for at in &declared.others {
+            let content = tokio::fs::read_to_string(&at.file).await?;
+            let encoding = client.position_encoding().await;
+            let position = to_lsp_position(at.line, at.column, &content, encoding);
+            add_locations(known, references(client, &at.file, position, true).await?);
+        }
+    }
+    let by_qualifier = uses_by_qualifier(client, declared, known).await?;
+    add_locations(known, by_qualifier.uses);
     let by_typedef = uses_by_typedef(client, declared, known).await?;
     add_locations(known, by_typedef);
     let by_using = uses_by_using(client, declared, known).await?;
     add_locations(known, by_using.uses);
-    let files = [by_object.unread, by_using.unread].concat();
+    let files = [by_qualifier.unread, by_using.unread].concat();
     unread(client, declared, known, files).await
 }
 
@@ -168,6 +176,23 @@ pub(super) fn add_locations(locations: &mut Vec<LspLocation>, more: Vec<LspLocat
     }
 }
 
+/// The place `name` is written at in `file`, as a server would give it.
+pub(super) async fn written_at(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    name: &WrittenName,
+) -> LspLocation {
+    let encoding = client.position_encoding().await;
+    let end = name.column + name.name.chars().count() as u32;
+    let at = |column| to_lsp_position(name.line, column, content, encoding);
+    LspLocation {
+        uri: path_to_uri(file),
+        range: Range::new(at(name.column), at(end)),
+        origin: None,
+    }
+}
+
 /// The files that spell the name where the server reads no use, beside the
 /// `known` ones, with `files` among them.
 async fn unread(
@@ -177,7 +202,6 @@ async fn unread(
     mut files: Vec<PathBuf>,
 ) -> Result<Option<LeftOut>, LspError> {
     files.extend(match declared.language() {
-        Language::Python => spelling_in_unreachable_code(client, declared, known).await?,
         Language::Rust => {
             let mut files = spelling_unbuilt(client, declared, known).await?;
             files.extend(spelling_in_no_crate(client, declared, known).await?);

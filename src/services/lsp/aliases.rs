@@ -20,10 +20,9 @@ use crate::infra::lsp::protocol::LspLocation;
 use crate::models::symbol::{Language, Location};
 use crate::services::source_scan::spells_identifier;
 
-use super::beyond::Declared;
+use super::beyond::{Declared, written_at};
 use super::converters::convert_location;
 use super::helpers::to_lsp_position;
-use super::patterns::written_at;
 use super::position::PositionConverter;
 use super::projects::{CONCURRENT_QUESTIONS, definitions, files_matching, references};
 

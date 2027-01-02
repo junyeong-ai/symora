@@ -1,4 +1,5 @@
 from __future__ import annotations
+from dataclasses import replace
 from functools import partial
 from typing import TYPE_CHECKING, cast, get_type_hints
 from pkg.core import AppError, Base, Color, Item, Point, Row, Saver, counter, deco, opened, pick, total  # =AppError =Base =Color =Item =deco =opened =pick =total =counter
@@ -31,11 +32,12 @@ isinstance(1, (Item, Base))  # =Item =Base
 it = Item(price=3)  # =Item =price
 it.price += 1  # =price
 it.cost(count=2)  # =cost
+replace(it, price=4).price  # =price
 Item.cost(it)  # =cost =Item
-it.label  # =label
+it.label  # =label +Sale.label
 Item.free().cost()  # =Item =free =cost
 Item.parse("1").price  # =Item =parse =price
-[i.cost() for i in f(it)]  # ?cost
+[i.cost() for i in f(it)]  # ~cost
 with Item(1) as held:  # =Item
     held.cost()  # =cost
 with opened() as one:  # =opened
@@ -74,7 +76,7 @@ pc.counter = 5  # =counter
 
 
 def untyped(thing):
-    return thing.cost()  # ?cost
+    return thing.cost()  # ~cost
 
 
 def maybe(thing: Item | None):  # =Item
@@ -89,7 +91,7 @@ def generic[T: Item](thing: T) -> T:  # =Item
 class Child(Base):  # =Base <Base
     shared = 2  # !Child.shared +shared
 
-    def step(self) -> int:  # !Child.step +step <step
+    def step(self, by: int = 0) -> int:  # !Child.step +step <step !Child.by +by
         return super().step() + Base.step(self)  # =step =Base +Child.step
 
 

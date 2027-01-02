@@ -855,8 +855,7 @@ fn a_python_member_is_renamed_with_every_override() {
         (count.unwrap_or_else(|| panic!("{page}")), page)
     };
     let (attributes, kind) = edits("kind", 1);
-    assert_eq!(attributes, 2, "an attribute is a member too: {kind}");
-    assert!(kind["hints"].to_string().contains(&at("kind", 3)), "{kind}");
+    assert_eq!(attributes, 3, "an attribute is a member too: {kind}");
     assert_eq!(edits("__rate", 1).0, 1, "no class overrides another's");
     let (runs, worker) = edits("run", 1);
     assert!(
@@ -876,8 +875,9 @@ fn a_python_member_is_renamed_with_every_override() {
     assert_eq!(read("pay.py"), expected);
 }
 
-/// What a value of either of two classes is asked for, either may answer. ty
-/// renames the use with the one asked about, and the other is told.
+/// What a value of either of two classes is asked for, either may answer, and a name
+/// may be declared under each side of a condition. ty renames the one asked about
+/// with the use, and the other is told.
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
 fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
@@ -885,7 +885,8 @@ fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
     let source = "import io\n\n\nclass One:\n    def close(self): ...\n\n\n\
                   class Two:\n    def close(self): ...\n    def open(self): ...\n\n\n\
                   def shut(one: One, either: One | Two, file: Two | io.StringIO):\n    \
-                  one.close()\n    either.close()\n    file.close()\n    either.open()\n";
+                  one.close()\n    either.close()\n    file.close()\n    either.open()\n\n\n\
+                  if io:\n    def alone(): ...\nelse:\n    def alone(): ...\n";
     let repo = repository(&[("a.py", source)]);
     let session = Session::new("a_python_member_a_renamed_use_may_run", repo.path());
     let hints = |at: &str| {
@@ -901,6 +902,8 @@ fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
     let two = hints("a.py:9:9");
     assert!(two.contains("a.py:5:9, one outside the project"), "{two}");
     assert_eq!(hints("a.py:10:9"), "null");
+    let alone = hints("a.py:21:9");
+    assert!(alone.contains("symora rename -- 'a.py:23:9'"), "{alone}");
 }
 
 /// ty assumes no operating system where it is asked about symbols, so a use on

@@ -26,10 +26,11 @@ use crate::cli::OutputError;
 use crate::cli::analysis::{LocationAnalysis, runs_through_its_type};
 use crate::cli::response::LocationOutput;
 use crate::cli::response::disclosure::name_some;
-use crate::cli::utils::{find_named_at_position, holder_of, shell_arg};
+use crate::cli::utils::{find_named_at_position, shell_arg};
 use crate::error::LspError;
 use crate::infra::ast::{
-    NamedSupertypes, PythonProtocol, python_protocols, supertypes_of_member, supertypes_of_type,
+    NamedSupertypes, PythonProtocol, attribute_at, attribute_of, python_protocols,
+    supertypes_of_member, supertypes_of_type,
 };
 use crate::infra::file_filter::FileFilter;
 use crate::models::lsp::FindSymbolsOptions;
@@ -152,6 +153,23 @@ pub(crate) fn is_private_to_its_class(language: Language, name: &str) -> bool {
     language == Language::Python && name.starts_with("__") && !name.ends_with("__")
 }
 
+/// Where `class` declares the member `name` itself. The server lists none that a
+/// Python class only assigns through `self`.
+pub(crate) fn declared_in(class: &Symbol, name: &str) -> Option<Location> {
+    let listed = class.children.iter().find(|child| child.name == name);
+    if let Some(child) = listed {
+        return Some(child.location.clone());
+    }
+    let at = &class.location;
+    if Language::from_path(&at.file) != Language::Python {
+        return None;
+    }
+    let content = std::fs::read_to_string(&at.file).ok()?;
+    let attribute = attribute_of(&content, (at.line, at.column), name)?;
+    let (line, column) = (attribute.name.line, attribute.name.column);
+    Some(Location::point(at.file.clone(), line, column))
+}
+
 /// Reads what stands above members, the project's Protocols once for all.
 pub struct Supertypes<'a> {
     lsp: &'a dyn LspService,
@@ -221,13 +239,9 @@ impl<'a> Supertypes<'a> {
         let mut types = Vec::new();
         let walked = self.read_types(file, named, &mut types).await;
         above.extend(types.iter().filter_map(|supertype| {
-            let declared = supertype
-                .children
-                .iter()
-                .find(|child| child.name == member)?;
             Some(SupertypeMember {
-                path: format!("{}/{}", supertype.name, declared.name),
-                location: declared.location.clone(),
+                path: format!("{}/{member}", supertype.name),
+                location: declared_in(supertype, member)?,
                 unnamed: false,
             })
         }));
@@ -235,7 +249,10 @@ impl<'a> Supertypes<'a> {
         if language == Language::Python {
             let options = FindSymbolsOptions::default().with_depth(10);
             let symbols = self.lsp.find_symbols(file, options).await?;
-            if let Some(class) = holder_of(&symbols, line, column) {
+            let class = attribute_at(&content, (line, column)).map(|attribute| attribute.class);
+            let class =
+                class.and_then(|class| find_named_at_position(&symbols, class.line, class.column));
+            if let Some(class) = class {
                 let types = types.iter().chain([class]);
                 let held = types.flat_map(|class| &class.children);
                 let held: HashSet<String> = held.map(|child| child.name.clone()).collect();

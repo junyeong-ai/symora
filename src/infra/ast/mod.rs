@@ -1,5 +1,5 @@
 pub mod call_sites;
-pub mod class_patterns;
+pub mod class_attributes;
 mod go_declarations;
 pub mod grammar;
 pub mod import_aliases;
@@ -16,9 +16,7 @@ pub mod test_regions;
 pub mod unread_names;
 
 pub use call_sites::called_names;
-pub use class_patterns::{
-    attribute_of, class_of_attribute, keywords_in_case_clauses, pattern_keywords,
-};
+pub use class_attributes::{ClassAttribute, DeclaredAs, attribute_at, attribute_of};
 pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, methods_named};
 pub use grammar::grammar;
 pub use import_aliases::import_aliases;
@@ -26,12 +24,14 @@ pub use line_starts::LineStarts;
 pub use module_exports::{module_export, name_given_to};
 pub use module_imports::{ModuleImport, module_imports, names_in};
 pub use names::can_hold_name;
-pub use python_exports::PythonModule;
-pub use qualified_names::{Holder, Object, holder_of, object_of, qualified_names};
+pub use python_exports::{PythonModule, words_of_imports};
+pub use qualified_names::{
+    Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify, parameter_of,
+    qualified_at, qualified_names,
+};
 pub use supertypes::{
-    NamedSupertypes, PythonProtocol, SuperUse, WrittenName, final_generic_classes,
-    is_brought_in_at, python_protocols, subtype_at, super_uses, supertypes_of_member,
-    supertypes_of_type, tags_with_typedef,
+    NamedSupertypes, PythonProtocol, WrittenName, final_generic_classes, is_brought_in_at,
+    python_protocols, subtype_at, supertypes_of_member, supertypes_of_type, tags_with_typedef,
 };
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};

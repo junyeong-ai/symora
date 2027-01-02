@@ -7,7 +7,7 @@
 //! - `@name` uses it by another one, as an import alias gives: a reference,
 //!   which a rename leaves as it is.
 //! - `+name` is renamed with it and no reference to it: a use of what it
-//!   overrides or is overridden by, or its entry in `__all__`.
+//!   overrides or is overridden by, or a string that gives its name once more.
 //! - `^name` declares it, and its server refuses to rename it: the answer is an
 //!   error that says so.
 //! - `~name` is a use the server does not read: no answer counts it, and a hint
@@ -376,7 +376,10 @@ fn unread_differences(page: &Value, marked: &Lines) -> Vec<String> {
     let hint = hints.find(|hint| hint.contains("names nothing"));
     let files: BTreeSet<&str> = marked.iter().map(|(file, _)| file.as_str()).collect();
     let is_told = match hint {
-        Some(hint) => !files.is_empty() && files.iter().all(|file| hint.contains(file)),
+        Some(hint) => {
+            hint.starts_with(&format!("{} file(s)", files.len()))
+                && files.iter().all(|file| hint.contains(file))
+        }
         None => files.is_empty(),
     };
     match is_told {

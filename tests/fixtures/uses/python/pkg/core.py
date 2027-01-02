@@ -2,7 +2,7 @@ from __future__ import annotations
 import enum
 import sys
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import (
     Generic,
     Iterator,
@@ -24,6 +24,7 @@ def total(items, *, rate=0):  # !total !rate
 
 @dataclass
 class Item:  # !Item
+    __match_args__ = ("price",)  # +price
     price: int  # !price
     tags: list[str] = field(default_factory=list)
 
@@ -31,7 +32,7 @@ class Item:  # !Item
         return self.price * count  # =price
 
     @property
-    def label(self) -> str:  # !label
+    def label(self) -> str:  # !label +Sale.label
         return f"{self.price}"  # =price
 
     @classmethod
@@ -42,6 +43,9 @@ class Item:  # !Item
     def parse(text: str) -> Item:  # !parse =Item
         return Item(int(text))  # =Item
 
+    def half(self) -> Item:  # =Item
+        return replace(self, price=self.price // 2)  # =price
+
     def __enter__(self) -> Item:  # =Item
         return self
 
@@ -50,6 +54,14 @@ class Item:  # !Item
 
 class Sale(Item):  # =Item
     rate = 1  # -rate
+
+    @property
+    def label(self) -> str:  # !Sale.label +label
+        return super().label  # =label +Sale.label
+
+
+def make() -> Item:  # !make =Item
+    return Item(1)  # =Item
 
 
 class Color(enum.Enum):  # !Color
@@ -70,10 +82,10 @@ class Base:  # !Base
     shared = 1  # !shared +Child.shared
 
     def run(self) -> int:  # !run
-        return self.step()  # =step +Child.step
+        return self.step(by=1)  # =step +Child.step =by +Child.by
 
-    def step(self) -> int:  # !step +Child.step
-        return self.shared  # =shared +Child.shared
+    def step(self, by: int = 0) -> int:  # !step +Child.step !by +Child.by
+        return self.shared + by  # =shared +Child.shared =by +Child.by
 
 
 class Saver(Protocol):
@@ -130,11 +142,23 @@ def boxed() -> Box[int]:  # !boxed =Box
 
 class Meter:
     def __init__(self):
-        self.level = 0  # !level
+        self.level = 0  # !level +Dial.level
 
     def rise(self) -> int:
-        self.level += 1  # =level
-        return self.level  # =level
+        self.level += 1  # =level +Dial.level
+        return self.level  # =level +Dial.level
+
+
+class Gauge(Meter):
+    def __init__(self):
+        self.level, self.scale = 5, 1  # =level +Dial.level
+
+    def fall(self) -> int:
+        return self.level - 1  # =level +Dial.level
+
+
+class Dial(Gauge):
+    level = 7  # !Dial.level +level
 
 
 if sys.platform == "win32":

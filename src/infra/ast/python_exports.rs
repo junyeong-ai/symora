@@ -1,14 +1,18 @@
 //! The strings of a Python module that name what it declares, as the syntax tree
-//! reads them. An entry of `__all__` names a global of the module, and
-//! `T = TypeVar("T")` what it is assigned to. Its server (ty 1.5.0) gives neither
-//! among the references nor in a rename, so what renames or removes the one alone
-//! leaves `from module import *` failing or a type checker refusing the other.
+//! reads them. An entry of `__all__` names a global of the module, `T = TypeVar("T")`
+//! what it is assigned to, and an entry of `__match_args__` an attribute of its class.
+//! Its server (ty 1.5.0) gives none among the references nor in a rename, so what
+//! renames or removes the one alone leaves `from module import *` failing, a type
+//! checker refusing the other or `case Order(total)` matching nothing.
+
+use std::collections::BTreeSet;
 
 use tree_sitter::{Node, Tree};
 
-use super::LineStarts;
 use super::call_sites::{python_callee, scalar_start};
+use super::class_attributes::{ClassAttribute, attribute_at, attribute_of};
 use super::supertypes::{WrittenName, parse};
+use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
 
 /// What is given, first, the name of the variable its result is assigned to:
@@ -52,26 +56,73 @@ impl<'a> PythonModule<'a> {
             .into_iter()
             .filter_map(|(line, column)| lines.byte(line, column))
             .filter_map(|at| {
-                self.tree
-                    .root_node()
-                    .named_descendant_for_byte_range(at, at + 1)
-                    .filter(|name| name.kind() == "identifier" && binds_global(*name))
+                let name = (self.tree.root_node()).named_descendant_for_byte_range(at, at + 1)?;
+                let statement = binding_global(name)?;
+                (statement.kind() != "import_statement").then_some(name)
             })
             .map(|name| &self.content[name.byte_range()])
             .collect()
     }
 
     pub fn binds(&self, name: &str) -> bool {
-        let mut nodes = vec![self.tree.root_node()];
-        while let Some(node) = nodes.pop() {
-            let is_name = node.kind() == "identifier" && &self.content[node.byte_range()] == name;
-            if is_name && binds_global(node) {
-                return true;
+        self.place_of(name).is_some()
+    }
+
+    /// Where the module first binds the global `name`.
+    pub fn place_of(&self, name: &str) -> Option<(u32, u32)> {
+        let mut places = Vec::new();
+        self.each_identifier(|node| {
+            if &self.content[node.byte_range()] == name && binding_global(node).is_some() {
+                places.push(scalar_start(self.content, node));
+            }
+        });
+        places.into_iter().min()
+    }
+
+    /// The globals the module declares and takes from no other.
+    pub fn declared(&self) -> BTreeSet<&'a str> {
+        let mut names = BTreeSet::new();
+        self.each_identifier(|node| {
+            let statement = binding_global(node);
+            if statement.is_some_and(|statement| !statement.kind().contains("import")) {
+                names.insert(&self.content[node.byte_range()]);
+            }
+        });
+        names
+    }
+
+    /// Where an import, at any depth, names one of `names`: what it takes, or a
+    /// module by its last word.
+    pub fn imported(&self, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
+        let mut found = Vec::new();
+        self.each_identifier(|node| {
+            let is_import = |holder: Node| {
+                matches!(holder.kind(), "import_statement" | "import_from_statement")
+            };
+            let is_last = node.next_named_sibling().is_none()
+                && (node.parent()).is_some_and(|name| {
+                    name.kind() == "dotted_name"
+                        && std::iter::successors(name.parent(), Node::parent)
+                            .take(2)
+                            .any(is_import)
+                });
+            if is_last && names.contains(&self.content[node.byte_range()]) {
+                found.push(scalar_start(self.content, node));
+            }
+        });
+        found.sort();
+        found
+    }
+
+    fn each_identifier(&self, mut visit: impl FnMut(Node<'_>)) {
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "identifier" {
+                visit(node);
             }
             let mut cursor = node.walk();
-            nodes.extend(node.named_children(&mut cursor));
+            pending.extend(node.named_children(&mut cursor));
         }
-        false
     }
 
     /// Where each `from … import *` names its module, by the last word of it.
@@ -124,13 +175,19 @@ impl<'a> PythonModule<'a> {
         entries
     }
 
-    /// The names that the variables assigned at `positions` are given once more in
-    /// what makes their value ([`TAKES_ITS_OWN_NAME`]).
+    /// The strings that name once more what is declared at one of `positions`: a
+    /// variable in what makes its value ([`TAKES_ITS_OWN_NAME`]), and an attribute in
+    /// the `__match_args__` of its class.
     pub fn repeated_at(&self, positions: impl IntoIterator<Item = (u32, u32)>) -> Vec<WrittenName> {
         let lines = LineStarts::new(self.content);
         let text = |node: Node| &self.content[node.byte_range()];
         let root = self.tree.root_node();
         let repeated = positions.into_iter().filter_map(|(line, column)| {
+            if let Some(attribute) = attribute_at(self.content, (line, column))
+                && let Some(entry) = self.match_argument(&attribute)
+            {
+                return Some(entry);
+            }
             let at = lines.byte(line, column)?;
             let name = root.named_descendant_for_byte_range(at, at + 1)?;
             let assignment = name.parent().filter(|parent| {
@@ -151,6 +208,19 @@ impl<'a> PythonModule<'a> {
         repeated.collect()
     }
 
+    fn match_argument(&self, attribute: &ClassAttribute) -> Option<WrittenName> {
+        let at = (attribute.class.line, attribute.class.column);
+        let listed = attribute_of(self.content, at, "__match_args__")?.name;
+        let at = LineStarts::new(self.content).byte(listed.line, listed.column)?;
+        let assignment = (self.tree.root_node())
+            .named_descendant_for_byte_range(at, at + 1)?
+            .parent()?;
+        let entries = assignment.child_by_field_name("right").map(strings_in)?;
+        let named = |entry: &Node| self.content[entry.byte_range()] == attribute.name.name;
+        let entry = entries.into_iter().find(named)?;
+        Some(WrittenName::of(self.content, entry))
+    }
+
     /// Visit each node of the code the module itself runs, which no function's
     /// or class's body is.
     fn each_statement(&self, mut visit: impl FnMut(Node<'_>)) {
@@ -166,11 +236,36 @@ impl<'a> PythonModule<'a> {
     }
 }
 
-/// Whether an identifier is where a module binds one of its globals.
-fn binds_global(mut name: Node) -> bool {
-    let Some(mut parent) = name.parent() else {
-        return false;
-    };
+/// Every word of the imports of `content`, told without parsing it: those of a line
+/// that opens with `import` or `from`, and to the end of a bracket it opens or a
+/// backslash goes on from.
+pub fn words_of_imports(content: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let (mut goes_on, mut is_bracketed) = (false, false);
+    for line in content.lines() {
+        let line = line.trim();
+        let opens = ["import ", "from "]
+            .iter()
+            .any(|word| line.starts_with(word));
+        if !(opens || goes_on) {
+            continue;
+        }
+        let code = line.split('#').next().unwrap_or_default();
+        let named = code.split(|c| !is_identifier_char(c));
+        words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
+        is_bracketed = (is_bracketed || code.contains('(')) && !code.contains(')');
+        goes_on = is_bracketed || code.ends_with('\\');
+    }
+    words
+}
+
+/// The statement of a module that binds a global to an identifier. `import a.b`
+/// binds `a`.
+fn binding_global(mut name: Node) -> Option<Node> {
+    if name.kind() != "identifier" {
+        return None;
+    }
+    let mut parent = name.parent()?;
     // `a, b = …` and `type A = …` hold the name one level down.
     while matches!(parent.kind(), "pattern_list" | "tuple_pattern" | "type")
         && let Some(holder) = parent.parent()
@@ -186,18 +281,19 @@ fn binds_global(mut name: Node) -> bool {
         "function_definition" | "class_definition" if field(parent, "name", name) => parent,
         "assignment" | "type_alias_statement" if field(parent, "left", name) => parent,
         "aliased_import" if field(parent, "alias", name) => parent,
-        "dotted_name" => match parent.parent() {
-            Some(import)
-                if import.kind() == "import_from_statement" && field(import, "name", parent) =>
-            {
-                import
-            }
-            _ => return false,
-        },
-        _ => return false,
+        "dotted_name" => parent.parent().filter(|import| {
+            field(*import, "name", parent)
+                && match import.kind() {
+                    "import_from_statement" => true,
+                    "import_statement" => parent.named_child(0) == Some(name),
+                    _ => false,
+                }
+        })?,
+        _ => return None,
     };
     std::iter::successors(statement.parent(), |node| node.parent())
         .all(|holder| !matches!(holder.kind(), "function_definition" | "class_definition"))
+        .then_some(statement)
 }
 
 /// The text of each string a list of names is written with, in whatever
@@ -231,7 +327,6 @@ mod tests {
         let column = line[..line.rfind(name).unwrap()].chars().count();
         let module = PythonModule::read(content).unwrap();
         let globals = module.globals_at([(row as u32 + 1, column as u32 + 1)]);
-        assert_eq!(module.binds(name), !globals.is_empty(), "{at}");
         module
             .exports(&globals)
             .into_iter()
@@ -240,6 +335,25 @@ mod tests {
                 (entry.line, entry.column)
             })
             .collect()
+    }
+
+    #[test]
+    fn an_attribute_is_repeated_where_its_class_lists_what_a_pattern_takes() {
+        let content = "\
+class A:
+    __match_args__: tuple[str, ...] = (\"x\", 'y')
+    x: int
+    def __init__(self): self.y = y; self.z = z
+class B:
+    x: int
+";
+        let module = PythonModule::read(content).unwrap();
+        let repeated = module.repeated_at([(3, 5), (4, 30), (4, 42), (6, 5)]);
+        let repeated: Vec<_> = repeated
+            .iter()
+            .map(|name| (&*name.name, name.column))
+            .collect();
+        assert_eq!(repeated, [("x", 41), ("y", 46)]);
     }
 
     #[test]
@@ -320,6 +434,56 @@ def local():
         let renamed = "__all__ = [\"run\"]\nfrom core import run as start\n";
         let module = PythonModule::read(renamed).unwrap();
         assert!(module.globals_at([(2, 18)]).is_empty());
+    }
+
+    #[test]
+    fn what_a_module_declares_is_told_from_what_it_imports() {
+        let content = "\
+import json, os.path
+import core.run as go
+from pkg.core import total as t, Item
+LIMIT, rest = 1, 2
+type Alias = int
+def run():
+    from .near import total
+    local = 1
+class A:
+    price = 1
+";
+        let module = PythonModule::read(content).unwrap();
+        let bound = [
+            "json", "os", "go", "t", "Item", "LIMIT", "rest", "Alias", "run", "A",
+        ];
+        for name in bound {
+            assert!(module.binds(name), "{name}");
+        }
+        for name in ["path", "core", "pkg", "total", "local", "price"] {
+            assert!(!module.binds(name), "{name}");
+        }
+        let declared: Vec<&str> = module.declared().into_iter().collect();
+        assert_eq!(declared, ["A", "Alias", "LIMIT", "rest", "run"]);
+        for (_, line) in content
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| line.contains("import"))
+        {
+            let words = words_of_imports(line);
+            assert!(
+                line.split([' ', ',', '.'])
+                    .all(|word| word.is_empty() || words.contains(word))
+            );
+        }
+        let split = "from a import (b,  # c\n  d\n)\ne = 1\nimport \\\n  f\nimportant = g\n";
+        let words = words_of_imports(split);
+        for word in ["a", "b", "d", "f"] {
+            assert!(words.contains(word), "{word}");
+        }
+        assert!(["c", "e", "g"].iter().all(|word| !words.contains(*word)));
+        let names = ["json", "os", "path", "core", "total", "t", "near"];
+        assert_eq!(
+            module.imported(&names.map(str::to_string).into()),
+            [(1, 8), (1, 17), (3, 10), (3, 22), (7, 11), (7, 23)]
+        );
     }
 
     #[test]

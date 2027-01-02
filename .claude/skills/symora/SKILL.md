@@ -52,7 +52,7 @@ An absent marker is false.
 | `degraded_column` | Check the position in the source before editing there. |
 | `member_shadowed`, `member_unresolved` | The Python environment does not resolve this package to this tree. References and edits are short and a retry or a second command agrees with them: do what the hint says first. |
 
-A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg -nwF --hidden --glob '!.git' -- <name> .` for a value of unknown type (an unannotated parameter, a mock), registration, reflection, serialization, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
+A count holds the uses a server resolves, so zero does not mean unused and a short list may not be every use. Search the name with `rg -nwF --hidden --glob '!.git' -- <name> .` for a value of unknown type (an unannotated parameter, a mock; for Python a hint names the files that use the name or import from its module), registration, reflection, serialization, a Rust file another package includes with `#[path]` and external callers; uses through an interface or base class are named in a hint for Python, Rust and C++ alone.
 
 ## Environment
 

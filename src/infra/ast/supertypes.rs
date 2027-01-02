@@ -8,6 +8,7 @@ use tree_sitter::{Node, Tree};
 
 use super::LineStarts;
 use super::call_sites::{python_callee, scalar_start};
+use super::class_attributes::attribute_at;
 use super::module_exports::parse_module;
 use crate::models::symbol::Language;
 
@@ -83,15 +84,19 @@ pub fn final_generic_classes(content: &str) -> Vec<WrittenName> {
     found
 }
 
-/// The supertypes of the type whose body declares the member named at a
-/// position; `None` where no type does, as none declares a function's local
-/// function, and in a language not read here.
+/// The supertypes of the type that declares the member named at a position; `None`
+/// where no type does, as none declares a function's local function, and in a
+/// language not read here.
 pub fn supertypes_of_member(
     content: &str,
     language: Language,
     line: u32,
     column: u32,
 ) -> Option<NamedSupertypes> {
+    if language == Language::Python {
+        let class = attribute_at(content, (line, column))?.class;
+        return supertypes_of_type(content, language, class.line, class.column);
+    }
     named_at(content, language, line, column, |name| {
         let mut node = name;
         while let Some(parent) = node.parent() {
@@ -207,50 +212,6 @@ fn named_at<'t>(
             })
             .collect(),
     })
-}
-
-/// A use of a member through `super()`, and the class it is written in.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SuperUse {
-    pub class: WrittenName,
-    pub member: WrittenName,
-}
-
-/// Every use of the member `name` through `super()` in `content`, a Python file.
-pub fn super_uses(content: &str, name: &str) -> Vec<SuperUse> {
-    if !content.contains("super") {
-        return Vec::new();
-    }
-    let Some(tree) = parse(content, Language::Python) else {
-        return Vec::new();
-    };
-    let text = |node: Node| &content[node.byte_range()];
-    let mut uses = Vec::new();
-    let mut pending = vec![(tree.root_node(), None)];
-    while let Some((node, class)) = pending.pop() {
-        let class = match node.kind() {
-            "class_definition" => node.child_by_field_name("name"),
-            _ => class,
-        };
-        let through = (node.kind() == "attribute")
-            .then(|| node.child_by_field_name("object"))
-            .flatten()
-            .filter(|object| object.kind() == "call")
-            .and_then(|call| call.child_by_field_name("function"));
-        if through.is_some_and(|function| text(function) == "super")
-            && let (Some(class), Some(member)) = (class, node.child_by_field_name("attribute"))
-            && text(member) == name
-        {
-            uses.push(SuperUse {
-                class: WrittenName::of(content, class),
-                member: WrittenName::of(content, member),
-            });
-        }
-        let mut cursor = node.walk();
-        pending.extend(node.named_children(&mut cursor).map(|child| (child, class)));
-    }
-    uses.sort_by_key(|found| (found.member.line, found.member.column));
-    uses
 }
 
 /// Every Protocol `content`, a Python file, declares.
@@ -471,31 +432,6 @@ class D(Generic[T]):
         }
         let script = supertypes_of_type("class A extends B {}", Language::JavaScript, 1, 7);
         assert_eq!(script.unwrap().names[0].name, "B");
-    }
-
-    /// A use is of the class whose body holds it, the innermost, whatever
-    /// function or argument it stands in, and only through `super()` itself.
-    #[test]
-    fn a_use_through_super_is_of_the_class_it_is_written_in() {
-        let content = "\
-class A:
-    é = 1; b = super().run
-    class B:
-        def run(self):
-            return [super(B, self).run() for _ in x]
-    def stop(self):
-        super().stop(); self.run(); sup().run(); super().run.now
-super().run()
-";
-        let uses: Vec<(String, u32, u32)> = super_uses(content, "run")
-            .into_iter()
-            .map(|found| (found.class.name, found.member.line, found.member.column))
-            .collect();
-        let expected = [("A", 2, 24), ("B", 5, 36), ("A", 7, 58)];
-        assert_eq!(
-            uses,
-            expected.map(|(class, line, column)| (class.to_string(), line, column))
-        );
     }
 
     /// The supertypes of the type declaring the member `save`, and whether one

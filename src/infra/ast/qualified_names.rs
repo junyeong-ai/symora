@@ -1,21 +1,28 @@
 //! The places where Python code reaches a name through something else: after a
-//! dot, or as the keyword of an argument.
+//! dot, or as a keyword.
+
+use std::collections::BTreeSet;
 
 use tree_sitter::Node;
 
-use super::LineStarts;
 use super::call_sites::{python_callee, scalar_start};
 use super::supertypes::{WrittenName, parse};
+use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
 
-/// What holds a Python declaration, and so what it is reached through. What
-/// holds a function holds its parameters, which a call may name.
+/// The functions that copy an object with the attributes their keywords name
+/// changed: of `dataclasses` and `copy`, and of `attrs`.
+const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
+
+/// What holds a Python declaration, and so what it is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holder {
     Module,
     Class(WrittenName),
-    /// Of a local variable, which nothing reaches from elsewhere.
-    Function,
+    /// The function whose parameter it is, which a call names as a keyword.
+    Callable(WrittenName),
+    /// A function whose local variable it is, which nothing reaches from elsewhere.
+    Body,
 }
 
 /// What holds the name declared at a position. An attribute assigned through
@@ -37,57 +44,99 @@ pub fn holder_of(content: &str, line: u32, column: u32) -> Option<Holder> {
                 let class = node.child_by_field_name("name")?;
                 return Some(Holder::Class(WrittenName::of(content, class)));
             }
-            "function_definition" if !is_attribute && !holds("parameters") => {
-                return Some(Holder::Function);
+            "function_definition" if holds("parameters") => {
+                let function = node.child_by_field_name("name")?;
+                return Some(Holder::Callable(WrittenName::of(content, function)));
             }
+            "function_definition" if !is_attribute => return Some(Holder::Body),
             _ => {}
         }
     }
     Some(Holder::Module)
 }
 
-/// What an attribute is read of, by a place where a server says what it is.
+/// The parameter `name` of the function whose name stands at a position.
+pub fn parameter_of(content: &str, (line, column): (u32, u32), name: &str) -> Option<WrittenName> {
+    let tree = parse(content, Language::Python)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let function = (tree.root_node())
+        .named_descendant_for_byte_range(at, at + 1)?
+        .parent()
+        .filter(|function| function.kind() == "function_definition")?;
+    parameters(function)
+        .into_iter()
+        .find(|parameter| &content[parameter.byte_range()] == name)
+        .map(|parameter| WrittenName::of(content, parameter))
+}
+
+/// The names of the parameters of a function or a lambda.
+fn parameters(function: Node) -> Vec<Node> {
+    let Some(parameters) = function.child_by_field_name("parameters") else {
+        return Vec::new();
+    };
+    let mut cursor = parameters.walk();
+    let named = parameters.named_children(&mut cursor);
+    named
+        .filter_map(|parameter| match parameter.kind() {
+            "identifier" => Some(parameter),
+            // `a: int`, `*a` and `*a: int` hold the name first, and `a=1` names it.
+            _ => std::iter::successors(Some(parameter), |node| {
+                node.child_by_field_name("name")
+                    .or_else(|| node.named_child(0))
+            })
+            .take(3)
+            .find(|node| node.kind() == "identifier"),
+        })
+        .collect()
+}
+
+/// What a name is reached through, by a place where a server says what that is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Object {
-    /// A name or an item, at whose type's declaration its attributes are.
+pub enum Through {
+    /// A value, at whose type's declaration its attributes are.
     Value((u32, u32)),
-    /// What calling the one named here gives, which is of that class if it is one.
-    Made((u32, u32)),
-    /// What another expression gives.
+    /// A class, or an instance of it: one that `C()` makes or `self` is. Of a call
+    /// it is what is called, which may be no class.
+    Class((u32, u32)),
+    /// What is above a class, as `super()` is.
+    Above((u32, u32)),
+    /// An expression no name stands for.
     Unnamed,
 }
 
-/// What the name at a position is an attribute of; `None` where it is of nothing.
-pub fn object_of(content: &str, (line, column): (u32, u32)) -> Option<Object> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Form {
+    /// `order.total`
+    Attribute,
+    /// `Order(total=3)`
+    Keyword,
+    /// `replace(order, total=3)`
+    Change,
+    /// `case Order(total=t)`
+    Pattern,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QualifiedName {
+    /// Its 1-indexed line and Unicode-scalar column.
+    pub at: (u32, u32),
+    pub form: Form,
+    pub through: Through,
+    /// The last name of what it is reached through.
+    pub by: Option<String>,
+}
+
+/// How the name at a position is reached through something else; `None` where it
+/// is written alone.
+pub fn qualified_at(content: &str, (line, column): (u32, u32)) -> Option<QualifiedName> {
     let tree = parse(content, Language::Python)?;
     let at = LineStarts::new(content).byte(line, column)?;
     let name = (tree.root_node()).named_descendant_for_byte_range(at, at + 1)?;
-    let attribute = name.parent().filter(|parent| {
-        parent.kind() == "attribute" && parent.child_by_field_name("attribute") == Some(name)
-    })?;
-    let object = attribute.child_by_field_name("object")?;
-    let value = match object.kind() {
-        "identifier" => Some(object),
-        "attribute" => object.child_by_field_name("attribute"),
-        // ty (1.5.0) has the type of an item at the bracket that closes it.
-        "subscript" => object.child(object.child_count().checked_sub(1)?),
-        _ => None,
-    };
-    let made = (object.kind() == "call")
-        .then(|| object.child_by_field_name("function"))
-        .flatten()
-        .and_then(python_callee);
-    let at = |node| scalar_start(content, node);
-    Some(match (value, made) {
-        (Some(value), _) => Object::Value(at(value)),
-        (None, Some(made)) => Object::Made(at(made)),
-        (None, None) => Object::Unnamed,
-    })
+    qualified(content, name)
 }
 
-/// Where `content` names `name` in `x.name` and in `f(name=…)`, each as a
-/// 1-indexed line and Unicode-scalar column.
-pub fn qualified_names(content: &str, name: &str) -> Vec<(u32, u32)> {
+/// Every place where `content` reaches `name` through something else, in order.
+pub fn qualified_names(content: &str, name: &str) -> Vec<QualifiedName> {
     if !may_qualify(content, name) {
         return Vec::new();
     }
@@ -97,24 +146,165 @@ pub fn qualified_names(content: &str, name: &str) -> Vec<(u32, u32)> {
     let mut found = Vec::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
-        let named = match node.kind() {
-            "attribute" => node.child_by_field_name("attribute"),
-            "keyword_argument" => node.child_by_field_name("name"),
-            _ => None,
-        };
-        let named = named.filter(|named| &content[named.byte_range()] == name);
-        found.extend(named.map(|named| scalar_start(content, named)));
+        if node.kind() == "identifier" && &content[node.byte_range()] == name {
+            found.extend(qualified(content, node));
+        }
         let mut cursor = node.walk();
         pending.extend(node.named_children(&mut cursor));
     }
-    found.sort();
+    found.sort_by_key(|found| found.at);
     found
+}
+
+fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
+    let parent = name.parent()?;
+    let is_field = |field| parent.child_by_field_name(field) == Some(name);
+    let called = |callee: Option<Node>| match callee {
+        Some(callee) => Through::Class(scalar_start(content, callee)),
+        None => Through::Unnamed,
+    };
+    let (form, through, by) = match parent.kind() {
+        "attribute" if is_field("attribute") => {
+            let object = parent.child_by_field_name("object")?;
+            (Form::Attribute, through(content, object), last_name(object))
+        }
+        // A pattern writes `a.b` as an import does.
+        "dotted_name" if parent.parent()?.kind().ends_with("_pattern") => {
+            let object = name.prev_named_sibling()?;
+            (Form::Attribute, through(content, object), Some(object))
+        }
+        "keyword_argument" if is_field("name") => {
+            let call = std::iter::successors(parent.parent(), Node::parent)
+                .find(|node| node.kind() == "call")?;
+            match copied_by(content, call) {
+                Some(object) => (Form::Change, through(content, object), last_name(object)),
+                None => {
+                    let callee = call.child_by_field_name("function").and_then(python_callee);
+                    (Form::Keyword, called(callee), callee)
+                }
+            }
+        }
+        "keyword_pattern" if parent.named_child(0) == Some(name) => {
+            let pattern = std::iter::successors(parent.parent(), Node::parent)
+                .find(|node| node.kind() == "class_pattern")?;
+            let class = pattern.named_child(0).and_then(last_child);
+            (Form::Pattern, called(class), class)
+        }
+        _ => return None,
+    };
+    Some(QualifiedName {
+        at: scalar_start(content, name),
+        form,
+        through,
+        by: by.map(|by| content[by.byte_range()].to_string()),
+    })
+}
+
+fn through(content: &str, object: Node) -> Through {
+    let at = |node| scalar_start(content, node);
+    match object.kind() {
+        "identifier" => match class_of_self(content, object) {
+            Some(class) => Through::Class(at(class)),
+            None => Through::Value(at(object)),
+        },
+        "attribute" => match object.child_by_field_name("attribute") {
+            Some(name) => Through::Value(at(name)),
+            None => Through::Unnamed,
+        },
+        // ty (1.5.0) has the type of an item at the bracket that closes it.
+        "subscript" => match object.child(object.child_count().saturating_sub(1)) {
+            Some(bracket) => Through::Value(at(bracket)),
+            None => Through::Unnamed,
+        },
+        "call" => {
+            if let Some(copied) = copied_by(content, object) {
+                return through(content, copied);
+            }
+            let function = object.child_by_field_name("function");
+            let is_super = function.is_some_and(|node| &content[node.byte_range()] == "super");
+            match function.and_then(python_callee) {
+                Some(_) if is_super => match enclosing(object, "class_definition") {
+                    Some(class) => class
+                        .child_by_field_name("name")
+                        .map_or(Through::Unnamed, |name| Through::Above(at(name))),
+                    None => Through::Unnamed,
+                },
+                Some(callee) => Through::Class(at(callee)),
+                None => Through::Unnamed,
+            }
+        }
+        _ => Through::Unnamed,
+    }
+}
+
+/// What a `call` copies with changes, which its result is one of.
+fn copied_by<'t>(content: &str, call: Node<'t>) -> Option<Node<'t>> {
+    let callee = (call.child_by_field_name("function")).and_then(python_callee)?;
+    if !COPIES_WITH_CHANGES.contains(&&content[callee.byte_range()]) {
+        return None;
+    }
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let first = (arguments.named_children(&mut cursor)).find(|node| node.kind() != "comment");
+    first.filter(|first| {
+        !matches!(
+            first.kind(),
+            "keyword_argument" | "dictionary_splat" | "list_splat"
+        )
+    })
+}
+
+fn last_name(object: Node) -> Option<Node> {
+    match object.kind() {
+        "call" => object
+            .child_by_field_name("function")
+            .and_then(python_callee),
+        _ => python_callee(object),
+    }
+}
+
+/// The name of the class whose method takes `object` as what it is called on. ty
+/// (1.5.0) gives no type at one without an annotation.
+fn class_of_self<'t>(content: &str, object: Node<'t>) -> Option<Node<'t>> {
+    let text = |node: Node| &content[node.byte_range()];
+    let takes = |function: &Node| {
+        parameters(*function)
+            .iter()
+            .any(|parameter| text(*parameter) == text(object))
+    };
+    let method = std::iter::successors(object.parent(), Node::parent)
+        .filter(|node| matches!(node.kind(), "function_definition" | "lambda"))
+        .find(takes)?;
+    let first = method.child_by_field_name("parameters")?.named_child(0)?;
+    if first.kind() != "identifier" || text(first) != text(object) {
+        return None;
+    }
+    let mut holder = method.parent()?;
+    if holder.kind() == "decorated_definition" {
+        let mut cursor = holder.walk();
+        let is_static = |node: Node| node.kind() == "decorator" && text(node) == "@staticmethod";
+        if holder.named_children(&mut cursor).any(is_static) {
+            return None;
+        }
+        holder = holder.parent()?;
+    }
+    (holder.parent())
+        .filter(|class| class.kind() == "class_definition")
+        .and_then(|class| class.child_by_field_name("name"))
+}
+
+fn enclosing<'t>(node: Node<'t>, kind: &str) -> Option<Node<'t>> {
+    std::iter::successors(node.parent(), Node::parent).find(|node| node.kind() == kind)
+}
+
+fn last_child(name: Node) -> Option<Node> {
+    name.named_child((name.named_child_count() as u32).checked_sub(1)?)
 }
 
 /// Whether [`qualified_names`] may find `name` in `content`, told without parsing
 /// it: where a dot comes before it or a `=` after. Lines may end between the two,
 /// and a comment that ends one hides what it is, so next to one it may be either.
-fn may_qualify(content: &str, name: &str) -> bool {
+pub fn may_qualify(content: &str, name: &str) -> bool {
     let is_space = |c: char| c.is_whitespace() || c == '\\';
     content.match_indices(name).any(|(at, _)| {
         let line = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
@@ -124,6 +314,79 @@ fn may_qualify(content: &str, name: &str) -> bool {
             && (before.rsplit('\n').next()).is_some_and(|above| above.contains('#'));
         before.ends_with('.') || after.starts_with(['=', '#']) || is_after_comment
     })
+}
+
+/// The keywords of `content` that a server may name nothing at though it has the
+/// type they are of, told without parsing it: each name before a `=` between a
+/// `case` that opens a line and the colon that closes its clause, or in a call
+/// that copies with changes. Those of a guard, of a call among the arguments and
+/// after a variable named `case` are among them.
+pub fn keywords_read_past(content: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for (at, word) in content.match_indices("case") {
+        let line = content[..at].rsplit('\n').next().unwrap_or_default();
+        let clause = &content[at + word.len()..];
+        let is_word = !clause.starts_with(is_identifier_char);
+        let begins_none = (clause.trim_start()).starts_with(['=', '.', ',', ')', ']', ':']);
+        if line.trim_start().is_empty() && is_word && !begins_none {
+            read_keywords(clause, ':', &mut names);
+        }
+    }
+    for function in COPIES_WITH_CHANGES {
+        for (at, word) in content.match_indices(function) {
+            let arguments = content[at + word.len()..].trim_start().strip_prefix('(');
+            if let Some(arguments) = arguments
+                && !content[..at].ends_with(is_identifier_char)
+            {
+                read_keywords(arguments, ')', &mut names);
+            }
+        }
+    }
+    names
+}
+
+/// Add to `names` the keywords of `text` up to an `end` in no bracket.
+fn read_keywords(text: &str, end: char, names: &mut BTreeSet<String>) {
+    let mut rest = text;
+    let mut depth = 0_usize;
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            _ if first == end && depth == 0 => return,
+            '#' => rest.find('\n').unwrap_or(rest.len()),
+            '"' | '\'' => string_length(rest, first),
+            _ if is_identifier_char(first) => {
+                let end = (rest.find(|c| !is_identifier_char(c))).unwrap_or(rest.len());
+                let after = rest[end..].trim_start();
+                if after.starts_with('=') && !after.starts_with("==") {
+                    names.insert(rest[..end].to_string());
+                }
+                end
+            }
+            _ => {
+                match first {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                first.len_utf8()
+            }
+        };
+        rest = &rest[length..];
+    }
+}
+
+/// The length of the string literal `text` starts with, which `quote` opens.
+fn string_length(text: &str, quote: char) -> usize {
+    let mut is_escaped = false;
+    for (at, c) in text.char_indices().skip(1) {
+        match c {
+            _ if is_escaped => is_escaped = false,
+            '\\' => is_escaped = true,
+            _ if c == quote => return at + 1,
+            _ => {}
+        }
+    }
+    text.len()
 }
 
 #[cfg(test)]
@@ -143,11 +406,12 @@ def total(first):
 ";
 
     #[test]
-    fn a_declaration_is_held_by_its_class_or_module_or_by_a_function() {
+    fn a_declaration_is_held_by_its_class_module_or_function() {
         let held = |line, column| match holder_of(SOURCE, line, column) {
             Some(Holder::Class(class)) => class.name,
             Some(Holder::Module) => "module".into(),
-            Some(Holder::Function) => "function".into(),
+            Some(Holder::Callable(function)) => format!("{}()", function.name),
+            Some(Holder::Body) => "body".into(),
             None => "none".into(),
         };
         let declared = [
@@ -155,12 +419,12 @@ def total(first):
             (2, 7, "module"),
             (3, 5, "Item"),
             (4, 9, "Item"),
-            (4, 20, "Item"),
-            (5, 9, "function"),
+            (4, 20, "save()"),
+            (5, 9, "body"),
             (6, 14, "Item"),
             (7, 5, "module"),
-            (7, 11, "module"),
-            (8, 9, "function"),
+            (7, 11, "total()"),
+            (8, 9, "body"),
         ];
         for (line, column, holder) in declared {
             assert_eq!(held(line, column), holder, "{line}:{column}");
@@ -168,28 +432,117 @@ def total(first):
     }
 
     #[test]
-    fn an_object_is_told_by_where_a_server_says_what_it_is() {
-        let source = "a.x\na.b.x\na[0].x\nm.C[int](1).x\n(a or b).x\nf(x=1)\nx\n";
-        let object = |line, column| object_of(source, (line, column));
-        assert_eq!(object(1, 3), Some(Object::Value((1, 1))));
-        assert_eq!(object(2, 5), Some(Object::Value((2, 3))));
-        assert_eq!(object(3, 6), Some(Object::Value((3, 4))));
-        assert_eq!(object(4, 13), Some(Object::Made((4, 3))));
-        assert_eq!(object(5, 10), Some(Object::Unnamed));
-        assert_eq!(object(6, 3), None);
-        assert_eq!(object(7, 1), None);
+    fn a_parameter_is_found_however_it_is_written() {
+        let content = "def f(a, b: int, c=1, d: int = 2, *e, g: str, **h: int): ...\n";
+        for (name, column) in [("a", 7), ("b", 10), ("c", 18), ("d", 23), ("e", 36)] {
+            let found = parameter_of(content, (1, 5), name).unwrap();
+            assert_eq!((found.line, found.column), (1, column), "{name}");
+        }
+        for (name, column) in [("g", 39), ("h", 49)] {
+            assert_eq!(parameter_of(content, (1, 5), name).unwrap().column, column);
+        }
+        assert!(parameter_of(content, (1, 5), "int").is_none());
+    }
+
+    /// What `price` is reached through on each line of `content` that reaches it.
+    fn reached(content: &str) -> Vec<(u32, Form, Through, Option<String>)> {
+        let found = qualified_names(content, "price").into_iter();
+        found
+            .map(|found| {
+                assert_eq!(qualified_at(content, found.at).as_ref(), Some(&found));
+                (found.at.0, found.form, found.through, found.by)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn what_a_name_is_reached_through_is_where_a_server_says_what_it_is() {
+        use Form::*;
+        use Through::*;
+        let content = "\
+a.price
+a.b.price
+a[0].price
+m.C[int](1).price
+(a or b).price
+price
+m.C(price=1)
+replace(a.b, price=1)
+copy.replace(C(1), price=1).price
+\"\".replace(price=1)
+match x:
+    case m.C(1, k=D(price=2)) if f(price=1): ...
+    case a.price | a.price(): ...
+";
+        let by = |name: &str| Some(name.to_string());
+        let expected = [
+            (1, Attribute, Value((1, 1)), by("a")),
+            (2, Attribute, Value((2, 3)), by("b")),
+            (3, Attribute, Value((3, 4)), by("a")),
+            (4, Attribute, Class((4, 3)), by("C")),
+            (5, Attribute, Unnamed, None),
+            (7, Keyword, Class((7, 3)), by("C")),
+            (8, Change, Value((8, 11)), by("b")),
+            (9, Change, Class((9, 14)), by("C")),
+            (9, Attribute, Class((9, 14)), by("replace")),
+            (10, Keyword, Class((10, 4)), by("replace")),
+            (12, Pattern, Class((12, 19)), by("D")),
+            (12, Keyword, Class((12, 34)), by("f")),
+            (13, Attribute, Value((13, 10)), by("a")),
+            (13, Attribute, Value((13, 20)), by("a")),
+        ];
+        assert_eq!(reached(content), expected);
+    }
+
+    /// The first parameter of a method is an instance of its class, and of a
+    /// class method the class, wherever no other parameter hides it.
+    #[test]
+    fn what_a_method_is_called_on_is_reached_through_its_class() {
+        let content = "\
+class A:
+    def one(self):
+        self.price
+        def inner(other):
+            self.price
+            super().price
+        def hiding(self): self.price
+        [self.price for _ in x]
+    @classmethod
+    def two(cls, self): cls.price; self.price
+    @staticmethod
+    def three(self): self.price
+def four(self): self.price
+";
+        let found = reached(content).into_iter();
+        let found: Vec<(u32, Through)> =
+            found.map(|(line, _, through, _)| (line, through)).collect();
+        let class = Through::Class((1, 7));
+        let expected = [
+            (3, class),
+            (5, class),
+            (6, Through::Above((1, 7))),
+            (7, Through::Value((7, 27))),
+            (8, class),
+            (10, class),
+            (10, Through::Value((10, 36))),
+            (12, Through::Value((12, 22))),
+            (13, Through::Value((13, 17))),
+        ];
+        assert_eq!(found, expected);
     }
 
     #[test]
     fn a_file_is_parsed_wherever_a_name_may_be_qualified() {
-        for (source, places) in [
-            ("print(x.price)\n", vec![(1, 9)]),
-            ("f(x.\\\n  price)\n", vec![(2, 3)]),
-            ("f(x.  # why\n  price)\n", vec![(2, 3)]),
-            ("f(price  # why\n  =1)\n", vec![(1, 3)]),
-            ("f(price\n  =1)\n", vec![(1, 3)]),
+        for (source, place) in [
+            ("print(x.price)\n", (1, 9)),
+            ("f(x.\\\n  price)\n", (2, 3)),
+            ("f(x.  # why\n  price)\n", (2, 3)),
+            ("f(price  # why\n  =1)\n", (1, 3)),
+            ("f(price\n  =1)\n", (1, 3)),
         ] {
-            assert_eq!(qualified_names(source, "price"), places, "{source}");
+            let found = qualified_names(source, "price");
+            let places: Vec<(u32, u32)> = found.iter().map(|found| found.at).collect();
+            assert_eq!(places, [place], "{source}");
         }
         assert!(!may_qualify(
             "price()\nf(price, 1)\n# x\nf(price)\n",
@@ -198,10 +551,32 @@ def total(first):
     }
 
     #[test]
-    fn a_name_is_qualified_after_a_dot_and_as_a_keyword() {
-        assert_eq!(
-            qualified_names(SOURCE, "price"),
-            [(9, 20), (9, 38), (9, 45)]
-        );
+    fn a_keyword_is_told_without_parsing_wherever_one_may_be_read_past() {
+        let source = "\
+match x:
+    case Item(tag=\"a: (\", price=1): pass
+    case (
+        Item(  # don't: (
+            rate = {'k\\': [': v}, cost=C(size=1),
+        )
+    ) if f(guard=1) and a == b:
+        inner(call=1)
+    case\\
+        Item(after=1): pass
+case = Item(assigned=1)
+cases(other=1); case(same_line=1)
+replace (a, \")\", copied=b(nested=1)); f(beside=1)
+irreplace(a, word=1)
+attrs.evolve(
+    a,
+    evolved=1,
+)
+";
+        let names = keywords_read_past(source);
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let expected = [
+            "after", "copied", "cost", "evolved", "guard", "nested", "price", "rate", "size", "tag",
+        ];
+        assert_eq!(names, expected);
     }
 }

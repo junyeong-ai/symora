@@ -1,4 +1,5 @@
 mod aliases;
+mod attributes;
 mod beyond;
 mod cache;
 mod converters;
@@ -9,15 +10,13 @@ mod hierarchy;
 mod info;
 mod lifecycle;
 mod navigation;
-mod objects;
-mod patterns;
 mod position;
 mod projects;
+mod qualified;
 mod rename;
 mod service;
 mod specializations;
 mod symbols;
-mod unreachable;
 mod using_declarations;
 
 use std::path::Path;

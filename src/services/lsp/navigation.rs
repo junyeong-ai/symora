@@ -13,11 +13,11 @@ use super::beyond::{Declared, add_locations, beyond};
 use super::converters::*;
 use super::elsewhere::{Elsewhere, elsewhere, implementing_in_other_builds};
 use super::helpers::*;
-use super::objects::definitions_by_object;
 use super::position::PositionConverter;
 use super::projects::{
     DEFINITION, IMPLEMENTATIONS, REFERENCES, TYPE_DEFINITION, UsesOf, give_uses, references,
 };
+use super::qualified::definitions_by_qualifier;
 use super::service::{DefaultLspService, ensure_indexed};
 use super::using_declarations::derived_by_using;
 
@@ -212,7 +212,7 @@ async fn goto_locations(
                 let mut named = parse_definitions(result, &mut conv)?;
                 if named.is_empty() && method == DEFINITION {
                     let at = (line, column);
-                    named = definitions_by_object(&client, &file, &content, at).await?;
+                    named = definitions_by_qualifier(&client, &file, &content, at).await?;
                 }
                 let named = named.into_iter().map(|loc| {
                     let decoded = convert_location(&loc, &mut conv);

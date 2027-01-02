@@ -203,7 +203,7 @@ Source read with `--body` is printed as the file writes it, under a `==> file:li
 | `callers_status: "references_derived"` | Callers were read off references | A function used as a value also counts as called |
 
 > [!IMPORTANT]
-> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look. A use in the body of a Rust or C/C++ macro, in `#ifdef`, `#[cfg]` or `//go:build` code the current build leaves out, or in Python code that does not run, such as a branch for another Python version, may not be counted, and a hint names the file.
+> **Zero references does not mean unused.** Reflection, registration, serialization, outside users and uses on a value of unknown type (an unannotated parameter, a mock) are not references. For Python, a hint names the files with such a value among those that use the name or import something from the module that declares it. Uses through an interface or base class can be missing too; for Python, Rust and C++, a hint names where else to look. A use in the body of a Rust or C/C++ macro, in `#ifdef`, `#[cfg]` or `//go:build` code the current build leaves out, or in Python code that does not run, such as a branch for another Python version, may not be counted, and a hint names the file.
 
 A failure exits non-zero and prints this to stdout. `hint` is there only when you can act on it.
 
@@ -246,7 +246,7 @@ Responses aim for `output.max_response_chars` (20,000 characters by default). So
 | The file changed after it was read | Nothing is written; the answer is `conflict` |
 | You delete a declaration | `edit delete --expect-no-references` deletes only once it has verified there are none |
 | A syntax pattern matches more than once | `edit pattern` refuses, writes nothing and lists the lines. Choose one or all with `--index` |
-| Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python, `hints` says where the old name stays. In Go, a method that implements a renamed interface method may be left, and `hints` names it |
+| Renaming a method that a subclass overrides | In Python, TypeScript, Rust and C++, `rename` renames every declaration that overrides it or that it overrides. In Python it also renames an attribute that a subclass sets through `self` and the same parameter of an overriding method, and `hints` says where the old name stays. In Go, a method that implements a renamed interface method may be left, and `hints` names it |
 | Renaming a name declared once for each system or build | In Go and Python, `rename` also changes the declarations that the same uses run, and `hints` name one that keeps its name. In Rust and C/C++ it changes the declaration the current build takes in, and `hints` name the files that hold the others |
 | The new name cannot be used, or is in use | A name the language cannot hold is refused. Where the same place already has one of that name, `hints` says where |
 | A rename may be missing places | `rename` refuses to apply. Only an `unconfirmed` answer can be applied, by reviewing the preview and passing `--accept-unconfirmed`. Retry a `timed_out` one, and for a `partial` one settle the files left out as its `hint` says |

@@ -35,8 +35,8 @@ use super::converters::convert_location;
 use super::helpers::{
     parse_definitions, parse_location_response, read_file_validated, to_lsp_position,
 };
-use super::objects::definitions_by_object;
 use super::position::PositionConverter;
+use super::qualified::definitions_by_qualifier;
 
 pub(super) const REFERENCES: &str = "textDocument/references";
 pub(super) const IMPLEMENTATIONS: &str = "textDocument/implementation";
@@ -401,8 +401,8 @@ async fn definition(
 }
 
 /// The definitions of what is at a 1-indexed line and Unicode-scalar column of
-/// `file`: those the server names, or else those its object tells of
-/// ([`definitions_by_object`]).
+/// `file`: those the server names, or else those told by what it is reached through
+/// ([`definitions_by_qualifier`]).
 pub(super) async fn definitions(
     client: &LspClient,
     file: &Path,
@@ -414,9 +414,9 @@ pub(super) async fn definitions(
         return Ok(named);
     }
     let mut converter = PositionConverter::new(client.position_encoding().await);
-    let by_object = definitions_by_object(client, file, content, at).await?;
+    let by_qualifier = definitions_by_qualifier(client, file, content, at).await?;
     let located = |location| convert_location(location, &mut converter);
-    Ok(by_object.iter().map(located).collect())
+    Ok(by_qualifier.iter().map(located).collect())
 }
 
 /// What the server answers `method` with at a 1-indexed line and Unicode-scalar
