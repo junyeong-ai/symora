@@ -7,7 +7,7 @@
 # Everything past bootstrap is owned by the binary:
 #
 #   symora setup            # interactive: skill + dependencies
-#   symora setup skill      # skill only (version-aware, backed up)
+#   symora setup skill      # skill only (version-aware)
 #   symora setup deps ...   # dependencies only
 #   symora self update      # in-place upgrade
 #   symora self uninstall   # remove every trace
@@ -497,9 +497,9 @@ offer_skill_install() {
             return 0
             ;;
         auto)
-            # Installing the skill is the point of the one-shot: rerunning
-            # 'setup skill' is version-aware and backed up, so defaulting
-            # to yes is safe. Only --interactive turns this into a question.
+            # Installing the skill is the point of the one-shot, and
+            # 'setup skill' replaces an installed one with a newer one alone.
+            # Only --interactive turns this into a question.
             if [ "$INTERACTIVE" = true ] && have_tty; then
                 local choice
                 choice="$(prompt_choice "Install the Claude Code skill (~/.claude/skills/symora)? [Y/n]: " "y" "n")"

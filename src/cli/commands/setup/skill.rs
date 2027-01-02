@@ -150,7 +150,11 @@ fn decide_action(delta: SkillVersionDelta, assume_yes: bool) -> SkillAction {
             }
         }
         SkillVersionDelta::IncomingNewer => {
-            if confirm("Update to incoming version?", true, assume_yes) {
+            if confirm(
+                "Update to incoming version? It replaces the installed files.",
+                true,
+                assume_yes,
+            ) {
                 SkillAction::Updated
             } else {
                 SkillAction::KeptExisting
@@ -187,11 +191,20 @@ fn install_fresh(source: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Put a copy of `source` in the place of `dest`, which stays where the copy fails.
 fn replace_dir(source: &Path, dest: &Path) -> Result<()> {
+    let beside = dest.parent().unwrap_or(Path::new("."));
+    let copy = tempfile::Builder::new()
+        .prefix(".symora-skill-")
+        .tempdir_in(beside)
+        .with_context(|| format!("creating a directory in {}", beside.display()))?;
+    let copied = copy.path().join(SKILL_NAME);
+    copy_recursively(source, &copied)
+        .with_context(|| format!("copying skill into {}", copied.display()))?;
     if dest.exists() {
         std::fs::remove_dir_all(dest).with_context(|| format!("removing {}", dest.display()))?;
     }
-    copy_recursively(source, dest).with_context(|| format!("copying skill into {}", dest.display()))
+    std::fs::rename(&copied, dest).with_context(|| format!("moving skill into {}", dest.display()))
 }
 
 fn copy_recursively(src: &Path, dst: &Path) -> Result<()> {
