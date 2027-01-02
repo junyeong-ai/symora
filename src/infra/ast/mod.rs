@@ -4,6 +4,7 @@ mod go_declarations;
 pub mod grammar;
 pub mod import_aliases;
 mod imported_words;
+mod importers;
 pub mod line_starts;
 pub mod module_exports;
 pub mod module_imports;
@@ -23,19 +24,20 @@ pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, me
 pub use grammar::grammar;
 pub use import_aliases::{import_aliases, is_alias_at};
 pub use imported_words::{imported_words, star_of};
+pub use importers::{files_reached, modules_imported};
 pub use line_starts::LineStarts;
 pub use module_exports::{is_listed_export, module_export, name_given_to};
 pub use module_imports::{
-    ModuleImport, imported_at, imports_by_path, imports_name, module_imports, names_in,
-    names_of_module, words_of_module_imports,
+    ModuleImport, imports_name, module_imports, names_in, names_of_module, words_of_module_imports,
 };
 pub use names::can_hold_name;
 pub use python_exports::{
-    PythonModule, module_name, python_modules_giving, words_of_python_imports,
+    PythonModule, leads_to, module_name, python_modules_giving, words_of_python_imports,
 };
 pub use qualified_names::{
-    Form, Holder, QualifiedName, Through, attributes_read_past, holder_of, may_qualify,
-    parameter_in_overloads, parameter_of, qualified_at, qualified_names, taken_at, taken_of,
+    Form, Holder, QualifiedName, Through, attributes_read_past, called_with, hands_keywords_to,
+    holder_of, is_made_of, keywords_given_by_value, names_called_by, parameter_in_overloads,
+    parameter_of, qualified_at, qualified_names, reads_by_name, stand_ins_for, taken_of,
     takes_any_keyword,
 };
 pub use supertypes::{

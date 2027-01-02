@@ -581,9 +581,12 @@ async fn declaring_type_reach(
         column_explicit: true,
     };
     let declared = declared_at(lsp, name, Some(declaring.kind)).await.ok()?;
-    Some(DeclaringType {
+    let is_whole = references.indexing.is_none() && references.left_out.is_empty();
+    let used = usages_of(references.data, root, &declared).len();
+    // None that was found is no news of a type whose uses were not all looked at.
+    (used > 0 || is_whole).then_some(DeclaringType {
         name: declaring.name,
-        references: usages_of(references.data, root, &declared).len(),
+        references: used,
     })
 }
 

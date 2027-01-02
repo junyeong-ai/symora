@@ -4,8 +4,8 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::infra::ast::{
-    Holder, holder_of, identifier_at, is_identifier_char, module_export, module_name,
-    names_of_module, star_of,
+    Form, Holder, called_with, holder_of, identifier_at, is_identifier_char,
+    keywords_given_by_value, module_export, module_name, names_of_module, star_of,
 };
 use crate::infra::cargo_workspaces::crate_around;
 use crate::models::symbol::{Language, Location, Symbol};
@@ -20,6 +20,14 @@ pub(super) struct Traces {
     ///
     /// [`imported_words`]: crate::infra::ast::imported_words
     pub imported: BTreeSet<String>,
+    /// Whether a file may use it without importing any of `imported`: an attribute is
+    /// taken of an object, and a parameter given to what stands for its function, which
+    /// either may come from another module.
+    pub is_reached_through_others: bool,
+    /// The names of what takes it as a keyword, which a `**value` may hold unseen.
+    pub called: BTreeSet<String>,
+    /// Whether a use of it spells one of `called`.
+    is_given_by_name: bool,
 }
 
 impl Traces {
@@ -81,22 +89,35 @@ impl Traces {
             let steps = path.components().map(|step| step.as_os_str());
             imported.extend(steps.map(|step| star_of(&step.to_string_lossy())));
         }
-        let is_alone = match (language, holder_of(content, language, place)) {
+        let holder = holder_of(content, language, place);
+        let is_python = language == Language::Python;
+        let is_reached_through_others = matches!(
+            holder,
+            Some(Holder::Class(_) | Holder::Callable(_) | Holder::Object)
+        );
+        let called = match is_python {
+            true => called_with(content, place).into_iter().collect(),
+            false => BTreeSet::new(),
+        };
+        // A class is made by a name of its own, or by that of one derived from it.
+        let is_given_by_name = matches!(&holder, Some(Holder::Callable(function))
+            if !function.name.starts_with("__"));
+        let traces = |spelled, imported| Self {
+            spelled,
+            imported,
+            is_reached_through_others,
+            called,
+            is_given_by_name,
+        };
+        let is_alone = match (language, holder) {
             (Language::Go | Language::Rust, _) if !may_be_visible() => return None,
-            (Language::Go, _) => return Some(Self { spelled, imported }),
+            (Language::Go, _) => return Some(traces(spelled, imported)),
             (Language::Rust, _) => false,
             (_, Some(Holder::Body)) => return None,
             (_, Some(Holder::Module)) => true,
-            (_, Some(Holder::Callable(function))) => {
-                // A class is called by its own name.
-                if !function.name.starts_with("__") {
-                    spelled.push(function.name);
-                }
-                false
-            }
             // Syntax calls it, as `+` does `__add__`, and names it nowhere.
             (_, Some(Holder::Class(_))) if name.starts_with("__") => return None,
-            (_, Some(Holder::Class(_) | Holder::Object)) => false,
+            (_, Some(Holder::Class(_) | Holder::Callable(_) | Holder::Object)) => false,
             (_, None) => {
                 let export = export(place);
                 if !export.is_exported {
@@ -116,13 +137,23 @@ impl Traces {
                 imported.extend(globals.map(|symbol| symbol.name.clone()));
             }
         }
-        Some(Self { spelled, imported })
+        Some(traces(spelled, imported))
     }
 
     pub fn are_spelled_in(&self, text: &str) -> bool {
-        self.spelled
+        let mut called = self.called.iter();
+        let is_called = called.any(|name| spells_identifier(text, name));
+        let is_spelled = self
+            .spelled
             .iter()
-            .all(|name| spells_identifier(text, name))
+            .all(|name| spells_identifier(text, name));
+        is_spelled && (is_called || !self.is_given_by_name) || is_called && self.may_be_given(text)
+    }
+
+    /// Whether a call in `text` may give it by a `**value`.
+    fn may_be_given(&self, text: &str) -> bool {
+        let mut given = keywords_given_by_value(text, &self.called).into_iter();
+        given.any(|given| given.form == Form::Keyword)
     }
 }
 

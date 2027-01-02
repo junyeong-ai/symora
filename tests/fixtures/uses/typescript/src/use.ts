@@ -19,10 +19,10 @@ core.default(); // @main -default
 shown(); // @hidden
 core.shown(); // @hidden
 const table = { total, other: total }; // =total
-table.total([1]); // ?total
+table.total([1]); // -total
 type F = typeof total; // =total
 const { total: taken } = core; // =total
-taken([1]); // ?total
+taken([1]);
 
 const it = new Item(3); // =Item
 it.price += 1; // =price
@@ -38,7 +38,7 @@ console.log(price, p, clone.price); // =price
 function f({ price: q, cost }: Item) { return [q, cost]; } // =Item =price =cost
 f(it);
 type K = keyof Item; // =Item
-const k: K = "price"; // ?price
+const k: K = "price"; // ~price
 it[k];
 
 class Child extends Base { // =Base <Base
@@ -76,7 +76,7 @@ Geo.origin; // =Geo =origin
 api.start(); // =api =start
 api.stop(); // =api =stop
 const { start } = api; // =api =start
-start(); // ?start
+start(); // -start
 const later = await import("./core.ts");
 later.total([1]); // =total
 (await import("./core.ts")).total([1]); // =total

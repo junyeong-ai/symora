@@ -10,35 +10,36 @@
 //! nothing else of it.
 //!
 //! Where nothing tells what the name is, as of a keyword that a call hands on, the file
-//! is told of if it uses the name, or imports something its module declares: anywhere
-//! else what is spelled the same may as well be of anything.
+//! is told of if it uses the name, or imports something its module declares, or what an
+//! object made of that comes through: anywhere else what is spelled the same may as well
+//! be of anything.
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use futures::future::try_join_all;
 
 use crate::error::LspError;
 use crate::infra::ast::{
-    Form, Holder, PythonModule, QualifiedName, Through, WrittenName, holder_of, identifier_at,
-    imported_at, imports_by_path, may_qualify, module_export, module_name, names_of_module,
-    parameter_of, qualified_at, qualified_names, taken_at, takes_any_keyword,
-    words_of_module_imports, words_of_python_imports,
+    Form, Holder, PythonModule, QualifiedName, Through, WrittenName, attribute_at, called_with,
+    hands_keywords_to, holder_of, identifier_at, is_made_of, keywords_given_by_value, module_name,
+    names_called_by, parameter_of, qualified_at, qualified_names, reads_by_name, stand_ins_for,
+    takes_any_keyword,
 };
-use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::uri_to_path;
-use crate::models::symbol::{Language, Location, Symbol};
-use crate::services::symbols::SymbolExtractor;
+use crate::models::symbol::{Language, Location};
+use crate::services::source_scan::{scan, spells_identifier};
 
-use super::attributes::{member_above, member_of};
+use super::attributes::{is_read_by_key, is_untyped, member_above, member_of};
 use super::beyond::{Beside, Declared, written_at};
 use super::converters::convert_location;
 use super::helpers::ProjectSource;
 use super::position::PositionConverter;
 use super::projects::{
-    CONCURRENT_QUESTIONS, DEFINITION, TYPE_DEFINITION, definitions, files_matching, named_by_server,
+    CONCURRENT_QUESTIONS, DEFINITION, TYPE_DEFINITION, definitions, named_by_server,
 };
 
 /// Where typeshed declares the builtins and what they inherit.
@@ -81,7 +82,21 @@ pub(super) async fn uses_by_qualifier(
         Some(Holder::Object) if source.holds(&at.file) => (Owner::Class, None),
         Some(Holder::Object | Holder::Body) | None => return Ok(beside),
     };
-    let files = Files::of(client, declared, owner, known).await?;
+    let place = (at.line, at.column);
+    let is_python = declared.language() == Language::Python;
+    let is_keyed = match attribute_at(&content, place).filter(|_| is_python) {
+        Some(attribute) => {
+            let class = (attribute.class.line, attribute.class.column);
+            let class = Location::point(at.file.clone(), class.0, class.1);
+            is_read_by_key(client, &class).await?
+        }
+        None => false,
+    };
+    let called = match called_with(&content, place).filter(|_| is_python) {
+        Some(called) => names_calling(sources_spelling(client, [&called]).await, called).await,
+        None => BTreeSet::new(),
+    };
+    let files_by_name = Files::of(client, declared, owner, known, &called).await?;
     let encoding = client.position_encoding().await;
     let mut converter = PositionConverter::new(encoding);
     let known: HashSet<(PathBuf, u32, u32)> = (known.iter())
@@ -93,141 +108,115 @@ pub(super) async fn uses_by_qualifier(
         declared,
         owner,
         by: by.as_deref(),
-        known: &known,
+        called: &called,
+        known: Arc::new(known),
+        is_keyed,
+        source: &source,
+        handing_on: Mutex::default(),
     };
-    for asked in files.may_use.chunks(CONCURRENT_QUESTIONS) {
-        let found = try_join_all(asked.iter().map(|file| question.ask_in(file))).await?;
-        for (file, found) in asked.iter().zip(found) {
+    let asked = question.names_in(&files_by_name).await;
+    for asked in asked.chunks(CONCURRENT_QUESTIONS) {
+        let asking =
+            (asked.iter()).map(|names| question.ask(names, files_by_name.relation(&names.file)));
+        for (names, found) in asked.iter().zip(try_join_all(asking).await?) {
             beside.uses.extend(found.uses);
-            if found.is_unknown && files.related.contains(file) {
-                beside.unread.push(file.clone());
+            if found.is_unknown {
+                beside.unread.push(names.file.clone());
             }
         }
+    }
+    for asked in (calls_given_by_value(client, &called).await).chunks(CONCURRENT_QUESTIONS) {
+        let asking = (asked.iter()).map(|(file, calls)| question.may_be_given_in(file, calls));
+        let asked = asked.iter().zip(try_join_all(asking).await?);
+        let given = asked.filter(|(_, is_given)| *is_given);
+        beside
+            .given
+            .extend(given.map(|((file, _), _)| file.clone()));
     }
     Ok(beside)
 }
 
+/// How what is declared may come to be used in a file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Relation {
+    /// The file uses it, or imports its module.
+    Direct,
+    /// It imports what does, or what imports that.
+    Reached,
+    None,
+}
+
 /// The files that reach the name through something.
-#[derive(Default)]
 struct Files {
     /// Where one may be a use that the server names nothing at.
-    may_use: Vec<PathBuf>,
-    /// Those of them that use it or import something its module declares.
+    may_use: BTreeSet<PathBuf>,
     related: HashSet<PathBuf>,
+    reached: HashSet<PathBuf>,
 }
 
 impl Files {
+    fn relation(&self, file: &Path) -> Relation {
+        match (self.related.contains(file), self.reached.contains(file)) {
+            (true, _) => Relation::Direct,
+            (_, true) => Relation::Reached,
+            _ => Relation::None,
+        }
+    }
+
     async fn of(
         client: &LspClient,
         declared: &Declared,
         owner: Owner,
         known: &[LspLocation],
+        called: &BTreeSet<String>,
     ) -> Result<Self, LspError> {
         let name = declared.name.clone();
-        let language = declared.language();
-        let reaches = move |text: &str| may_qualify(text, language, &name);
         let modules: BTreeSet<&PathBuf> = declared.places().map(|at| &at.file).collect();
         let mut related: HashSet<PathBuf> = known.iter().map(|at| uri_to_path(&at.uri)).collect();
         related.extend(modules.iter().map(|file| file.to_path_buf()));
+        let mut reached = HashSet::new();
         for module in modules {
-            let mut given: BTreeSet<String> = match language {
-                Language::Python => [module_name(module)].into(),
-                _ => names_of_module(module).into_iter().collect(),
-            };
-            match owner {
+            if owner == Owner::Module {
                 // A package may give what a module in it declares.
-                Owner::Module => given.extend(packages_of(client.root(), module)),
-                Owner::Class | Owner::Function => {
-                    let content = tokio::fs::read_to_string(module).await?;
-                    let declared = SymbolExtractor::shared().extract(module, &content, language);
-                    let is_given = |symbol: &Symbol| {
-                        let at = (symbol.location.line, symbol.location.column);
-                        symbol.container.is_none()
-                            && (language == Language::Python
-                                || module_export(&content, language, [at]).is_exported)
-                    };
-                    let global = declared.into_iter().filter(is_given);
-                    given.extend(global.map(|global| global.name));
-                }
+                let mut given: BTreeSet<String> = [module_name(module)].into();
+                given.extend(packages_of(client.root(), module));
+                related.extend(client.importing(&given, std::slice::from_ref(&name)).await);
+                continue;
             }
-            let spelled = std::slice::from_ref(&declared.name);
-            let mut importing = client.importing(&given, spelled).await;
-            importing.retain(|file| !related.contains(file));
-            let importing = files_matching(&importing, reaches.clone()).await;
-            for asked in importing.chunks(CONCURRENT_QUESTIONS) {
-                let asking = asked.iter().map(|file| async {
-                    Ok::<_, LspError>(
-                        owner == Owner::Module || imports(client, file, &given, module).await?,
-                    )
-                });
-                let asked = asked.iter().zip(try_join_all(asking).await?);
-                related.extend(asked.filter(|(_, is)| *is).map(|(file, _)| file.clone()));
+            for (file, is_direct) in client.reached_from(module, &name).await {
+                match is_direct {
+                    true => related.insert(file),
+                    false => reached.insert(file),
+                };
             }
+        }
+        if owner == Owner::Function {
+            let calling = sources_spelling(client, called).await;
+            reached.retain(|file| calling.contains(file));
         }
         let source = ProjectSource::of(client.root());
         related.retain(|file| source.holds(file));
-        let mut files: BTreeSet<PathBuf> = related.iter().cloned().collect();
+        let mut files: BTreeSet<PathBuf> = related.union(&reached).cloned().collect();
         match owner == Owner::Class && is_read_through(client, declared).await? {
-            true => files.extend(
-                FileFilter::new(client.root())
-                    .discover_files(Language::Python.extensions())
-                    .files,
-            ),
+            true => files.extend(sources_spelling(client, [&declared.name]).await),
             false => files.extend(client.blind_spots(&declared.name).await),
         }
-        let files: Vec<PathBuf> = files.into_iter().collect();
         Ok(Self {
-            may_use: files_matching(&files, reaches).await,
+            may_use: files,
             related,
+            reached,
         })
     }
 }
 
 /// The names of the directories that hold `module`, each a package it may be
 /// imported from.
-fn packages_of(root: &Path, module: &Path) -> Vec<String> {
+pub(super) fn packages_of(root: &Path, module: &Path) -> Vec<String> {
     let within = module.strip_prefix(root).unwrap_or(module);
     let holding = within.parent().into_iter().flat_map(Path::components);
     holding
         .map(|name| name.as_os_str().to_string_lossy().into_owned())
         .collect()
-}
-
-/// Whether `file` imports one of `names` that leads into `module`, or takes it after a
-/// dot from what it imports.
-async fn imports(
-    client: &LspClient,
-    file: &Path,
-    names: &BTreeSet<String>,
-    module: &Path,
-) -> Result<bool, LspError> {
-    let Ok(content) = tokio::fs::read_to_string(file).await else {
-        return Ok(false);
-    };
-    let language = Language::from_path(file);
-    let (words, mut places) = match language {
-        Language::Python => {
-            let module = PythonModule::read(&content);
-            let places = module.map(|module| module.imported(names));
-            (
-                words_of_python_imports(file, &content, None),
-                places.unwrap_or_default(),
-            )
-        }
-        _ if imports_by_path(file, &content, module) => return Ok(true),
-        _ => {
-            let places = imported_at(file, &content, names);
-            (words_of_module_imports(file, &content, None), places)
-        }
-    };
-    places.extend(taken_at(&content, language, names, &words));
-    for at in places {
-        let named = named_by_server(client, DEFINITION, file, &content, at).await?;
-        if named.iter().any(|to| to.file == module) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Whether an instance of a generic `@final` class has the attribute `declared` is:
@@ -249,7 +238,24 @@ struct Question<'a> {
     owner: Owner,
     /// The name of what it is to be reached through, where that has one.
     by: Option<&'a str>,
-    known: &'a HashSet<(PathBuf, u32, u32)>,
+    /// The names by which a call may give it as a keyword ([`names_calling`]).
+    called: &'a BTreeSet<String>,
+    known: Arc<HashSet<(PathBuf, u32, u32)>>,
+    /// Whether it is a member that is read by a key too ([`is_read_by_key`]).
+    is_keyed: bool,
+    source: &'a ProjectSource,
+    /// Of each function called, whether it hands on what has the one asked about.
+    handing_on: Mutex<HashMap<(PathBuf, u32, u32), bool>>,
+}
+
+/// What a file reaches through something by the name asked about, where that is not known
+/// for a use yet.
+struct NamesIn {
+    file: PathBuf,
+    content: String,
+    names: Vec<QualifiedName>,
+    /// The names by which the file may call what takes it as a keyword.
+    called: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -259,23 +265,69 @@ struct Found {
 }
 
 impl Question<'_> {
-    async fn ask_in(&self, file: &Path) -> Result<Found, LspError> {
-        let mut found = Found::default();
-        let Ok(content) = tokio::fs::read_to_string(file).await else {
-            return Ok(found);
+    /// Those in each of `files` that has any.
+    async fn names_in(&self, files: &Files) -> Vec<NamesIn> {
+        let (name, owner, is_keyed) = (self.declared.name.clone(), self.owner, self.is_keyed);
+        let (known, called) = (Arc::clone(&self.known), self.called.clone());
+        let direct = files.related.clone();
+        let names_in = move |file: &Path, content: &str| {
+            let language = Language::from_path(file);
+            let mut names = qualified_names(content, language, &name);
+            let is_text_read =
+                owner == Owner::Class && (is_keyed || reads_by_name(content, language));
+            let called = match called.iter().any(|name| spells_identifier(content, name)) {
+                true => names_called_by(content, &called),
+                false => BTreeSet::new(),
+            };
+            // What a file calls that imports nothing of the module takes the keyword where
+            // it is the function asked about by some name, or is given that.
+            let may_be_called = |name: &QualifiedName| {
+                let mut named = name.by.iter().chain(&name.beside);
+                direct.contains(file) || named.any(|name| called.contains(name))
+            };
+            names.retain(|name| {
+                let (line, column) = name.at;
+                let may_be_of = match (owner, name.form) {
+                    (Owner::Module, form) => form == Form::Attribute,
+                    (_, Form::Keyword) => may_be_called(name),
+                    (Owner::Function, _) => false,
+                    (Owner::Class, form) => form != Form::Text || is_text_read,
+                };
+                may_be_of && !known.contains(&(file.to_path_buf(), line, column))
+            });
+            (!names.is_empty()).then(|| NamesIn {
+                file: file.to_path_buf(),
+                content: content.to_string(),
+                names,
+                called,
+            })
         };
-        let language = Language::from_path(file);
-        let mut names = qualified_names(&content, language, &self.declared.name);
-        names.retain(|name| {
-            let (line, column) = name.at;
-            !self.known.contains(&(file.to_path_buf(), line, column))
-        });
+        let scan = scan(
+            files.may_use.iter().cloned().collect(),
+            u64::MAX,
+            crate::infra::deadline::current(),
+            move |found: &mut Vec<NamesIn>, file, text| found.extend(names_in(file, text)),
+        );
+        let mut found: Vec<NamesIn> = scan.await.gathered.into_iter().flatten().collect();
+        found.sort_by(|one, other| one.file.cmp(&other.file));
+        found
+    }
+
+    async fn ask(&self, asked: &NamesIn, relation: Relation) -> Result<Found, LspError> {
+        let NamesIn {
+            file,
+            content,
+            names,
+            called,
+        } = asked;
+        let mut found = Found::default();
         for asked in names.chunks(CONCURRENT_QUESTIONS) {
             // What nothing names can be no use that is found, and one is enough to tell.
             if found.is_unknown && asked.iter().all(|name| name.through == Through::Unnamed) {
                 break;
             }
-            let reached = asked.iter().map(|name| self.reach(file, &content, name));
+            let reached =
+                (asked.iter()).map(|name| self.reach(file, content, name, relation, called));
             for (name, reached) in asked.iter().zip(try_join_all(reached).await?) {
                 match reached {
                     Reached::Asked => {
@@ -286,10 +338,10 @@ impl Question<'_> {
                         };
                         found
                             .uses
-                            .push(written_at(self.client, file, &content, &name).await);
+                            .push(written_at(self.client, file, content, &name).await);
                     }
                     Reached::Other => {}
-                    Reached::Unknown => found.is_unknown = true,
+                    Reached::Unknown => found.is_unknown |= relation != Relation::None,
                 }
             }
         }
@@ -301,19 +353,19 @@ impl Question<'_> {
         file: &Path,
         content: &str,
         name: &QualifiedName,
+        relation: Relation,
+        called: &BTreeSet<String>,
     ) -> Result<Reached, LspError> {
         let client = self.client;
-        // A call may make one of its class, or call the function it is given.
-        let may_take_it = self.owner == Owner::Class
-            || self.by == Some("__init__")
-            || name
-                .beside
-                .iter()
-                .any(|given| Some(given.as_str()) == self.by);
-        let may_be_handed_on = name.form == Form::Keyword && may_take_it;
+        match name.form {
+            Form::Text => return Ok(Reached::Unknown),
+            Form::Key => return self.reach_by_key(file, content, name).await,
+            _ => {}
+        }
+        let is_keyword = name.form == Form::Keyword && self.owner != Owner::Module;
         let named = named_by_server(client, DEFINITION, file, content, name.at).await?;
         if let Some(named) = named.first()
-            && !(may_be_handed_on && is_of_a_class(named).await?)
+            && !(is_keyword && is_of_a_class(named).await?)
         {
             return Ok(Reached::Other);
         }
@@ -326,10 +378,18 @@ impl Question<'_> {
                 || self.may_be_of_callee(file, content, name).await?);
         let may_be = led.is_empty()
             && match (self.owner, name.form) {
-                (Owner::Module, form) => form == Form::Attribute && is_by_name,
+                (Owner::Module, form) => {
+                    form == Form::Attribute
+                        && (is_by_name || is_some_module(client, file, content, name).await?)
+                }
                 (_, Form::Keyword) => {
+                    // A call may make one of its class, or call the function it is given.
+                    let may_take_it = name.beside.iter().any(|given| called.contains(given))
+                        || relation == Relation::Direct
+                            && (self.owner == Owner::Class || self.by == Some("__init__"));
                     is_by_name
-                        || may_be_handed_on && hands_on(client, file, content, name.through).await?
+                        || may_take_it && takes_any(client, file, content, name.through).await?
+                        || self.is_handed_on(file, content, name.through).await?
                 }
                 (owner, _) => owner == Owner::Class,
             };
@@ -337,6 +397,125 @@ impl Question<'_> {
             true => Reached::Unknown,
             false => Reached::Other,
         })
+    }
+
+    /// What the key `name` is, of a mapping whose type may declare each.
+    async fn reach_by_key(
+        &self,
+        file: &Path,
+        content: &str,
+        name: &QualifiedName,
+    ) -> Result<Reached, LspError> {
+        let client = self.client;
+        let mut of = match name.through {
+            Through::Value(at) => {
+                named_by_server(client, TYPE_DEFINITION, file, content, at).await?
+            }
+            Through::Class(at) => definitions(client, file, content, at).await?,
+            Through::Above(_) | Through::Unnamed => Vec::new(),
+        };
+        of.retain(|of| !is_untyped(of));
+        for class in &of {
+            let member = member_of(client, class.clone(), &self.declared.name).await?;
+            if member.is_some_and(|member| self.declared.is_at(&member.name))
+                && is_read_by_key(client, class).await?
+            {
+                return Ok(Reached::Asked);
+            }
+        }
+        Ok(match self.is_keyed && of.is_empty() {
+            true => Reached::Unknown,
+            false => Reached::Other,
+        })
+    }
+
+    /// Whether one of the `calls` of `file` may give the one asked about by a `**value`.
+    async fn may_be_given_in(
+        &self,
+        file: &Path,
+        calls: &[QualifiedName],
+    ) -> Result<bool, LspError> {
+        let Ok(content) = tokio::fs::read_to_string(file).await else {
+            return Ok(false);
+        };
+        for given in calls {
+            let spelled = &self.declared.name;
+            let led = definitions_through(self.client, file, &content, given, spelled).await?;
+            if led.iter().any(|to| self.declared.is_at(to))
+                || self.is_handed_on(file, &content, given.through).await?
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether what is called `through` hands the keywords it does not name on to what has
+    /// the one asked about, itself or by what it calls in turn, or is a variable made of
+    /// that.
+    async fn is_handed_on(
+        &self,
+        file: &Path,
+        content: &str,
+        through: Through,
+    ) -> Result<bool, LspError> {
+        let Through::Class(called) = through else {
+            return Ok(false);
+        };
+        for called in Box::pin(definitions(self.client, file, content, called)).await? {
+            let of = (called.file.clone(), called.line, called.column);
+            let known = || self.handing_on.lock().expect("functions lock poisoned");
+            let told = known().get(&of).copied();
+            let is_handing_on = match told {
+                Some(is_handing_on) => is_handing_on,
+                None => self.hands_on(called).await?,
+            };
+            known().insert(of, is_handing_on);
+            if is_handing_on {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// [`Self::is_handed_on`] of what is declared at `called`.
+    async fn hands_on(&self, called: Location) -> Result<bool, LspError> {
+        let client = self.client;
+        let mut pending = vec![called];
+        let mut seen = HashSet::new();
+        while let Some(called) = pending.pop() {
+            let at = (called.line, called.column);
+            if !self.source.holds(&called.file) || !seen.insert((called.file.clone(), at)) {
+                continue;
+            }
+            let content = tokio::fs::read_to_string(&called.file).await?;
+            if self.by.is_some_and(|by| is_made_of(&content, at, by)) {
+                return Ok(true);
+            }
+            let mut functions = vec![called.clone()];
+            for constructor in ["__init__", "__new__"] {
+                let own = member_of(client, called.clone(), constructor).await?;
+                functions.extend(own.map(|own| own.name));
+            }
+            for function in functions {
+                let content = tokio::fs::read_to_string(&function.file).await?;
+                let at = (function.line, function.column);
+                if takes_any_keyword(&content, at) != Some(true) {
+                    continue;
+                }
+                for handed_to in hands_keywords_to(&content, at) {
+                    let led = definitions(client, &function.file, &content, handed_to);
+                    for to in Box::pin(led).await? {
+                        let given = argument_of(client, to.clone(), &self.declared.name).await?;
+                        if given.is_some_and(|given| self.declared.is_at(&given)) {
+                            return Ok(true);
+                        }
+                        pending.push(to);
+                    }
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the keyword `name` may be one of what is called, which hands it on in the
@@ -356,6 +535,58 @@ impl Question<'_> {
         let named = named_by_server(self.client, DEFINITION, file, content, at).await?;
         Ok(named.is_empty())
     }
+}
+
+/// The names by which a file may call what is `called`: that, and what stands for it in
+/// one of the `files` that spell it ([`stand_ins_for`]).
+pub(super) async fn names_calling(
+    files: impl IntoIterator<Item = PathBuf>,
+    called: String,
+) -> BTreeSet<String> {
+    let name = called.clone();
+    let stand_ins = scan(
+        files.into_iter().collect(),
+        u64::MAX,
+        crate::infra::deadline::current(),
+        move |found: &mut Vec<String>, _, text| found.extend(stand_ins_for(text, &name)),
+    );
+    let stand_ins = stand_ins.await.gathered.into_iter().flatten();
+    stand_ins.chain([called]).collect()
+}
+
+/// The Python files that may spell one of `names`.
+async fn sources_spelling(
+    client: &LspClient,
+    names: impl IntoIterator<Item = &String>,
+) -> BTreeSet<PathBuf> {
+    let mut files = BTreeSet::new();
+    for name in names {
+        files.extend(client.spelling(&[name]).await);
+    }
+    files.retain(|file| Language::from_path(file) == Language::Python);
+    files
+}
+
+/// The calls in each file that may give one of `called` keywords by a `**value`.
+async fn calls_given_by_value(
+    client: &LspClient,
+    called: &BTreeSet<String>,
+) -> Vec<(PathBuf, Vec<QualifiedName>)> {
+    let names = called.clone();
+    let calls = scan(
+        sources_spelling(client, called).await.into_iter().collect(),
+        u64::MAX,
+        crate::infra::deadline::current(),
+        move |found: &mut Vec<_>, file, text| {
+            let calls = keywords_given_by_value(text, &names);
+            if !calls.is_empty() {
+                found.push((file.to_path_buf(), calls));
+            }
+        },
+    );
+    let mut calls: Vec<_> = calls.await.gathered.into_iter().flatten().collect();
+    calls.sort_by(|(one, _), (other, _)| one.cmp(other));
+    calls
 }
 
 /// The declarations that `name`, spelled `spelled`, may be of: one for each thing
@@ -379,8 +610,17 @@ async fn definitions_through(
         found.extend(match (name.through, name.form) {
             (Through::Above(_), _) => member_above(client, &to, spelled).await?.map(|m| m.name),
             (_, Form::Keyword) => argument_of(client, to, spelled).await?,
+            (_, Form::Key) if !is_read_by_key(client, &to).await? => None,
             _ => member_of(client, to, spelled).await?.map(|m| m.name),
         });
+    }
+    // A variable is called by the function it holds.
+    if let (Through::Class(at), Form::Keyword) = (name.through, name.form)
+        && found.is_empty()
+    {
+        for to in named_by_server(client, TYPE_DEFINITION, file, content, at).await? {
+            found.extend(argument_of(client, to, spelled).await?);
+        }
     }
     if let Through::Value(at) = name.through
         && found.is_empty()
@@ -416,6 +656,21 @@ async fn argument_of(
     }
 }
 
+/// Whether `name` is reached through a module of which the server does not say which it is,
+/// as `sys.modules["shop"]`.
+async fn is_some_module(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    name: &QualifiedName,
+) -> Result<bool, LspError> {
+    let Through::Value(at) = name.through else {
+        return Ok(false);
+    };
+    let of = named_by_server(client, TYPE_DEFINITION, file, content, at).await?;
+    Ok((of.iter()).any(|of| of.file.ends_with("stdlib/types.pyi")))
+}
+
 /// Whether a class declares what is at `at`: of a keyword, a field of what is called, or
 /// a key of the `Options` that a `**rest: Unpack[Options]` takes and hands on.
 async fn is_of_a_class(at: &Location) -> Result<bool, LspError> {
@@ -428,10 +683,10 @@ async fn is_of_a_class(at: &Location) -> Result<bool, LspError> {
     Ok(matches!(holder, Some(Holder::Class(_))))
 }
 
-/// Whether what is called `through` may hand a keyword it does not name to what it calls
-/// in turn: it takes any, or is not known. Of the builtins `dict`, its
-/// `update` and `str.format` take any, and hand them to none.
-async fn hands_on(
+/// Whether what is called `through` takes a keyword it does not name, which it may hand to
+/// what it calls in turn, or is not known. Of the builtins `dict`, its `update` and
+/// `str.format` take any, and hand them to none.
+async fn takes_any(
     client: &LspClient,
     file: &Path,
     content: &str,

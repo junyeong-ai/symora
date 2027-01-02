@@ -70,13 +70,13 @@ match it:
 match Color.RED:  # =Color =RED
     case Color.RED:  # =Color =RED
         pass
-Color["RED"]  # =Color ?RED
+Color["RED"]  # =Color =RED
 
 pt = Point(x=1, y=2)  # =x
 pt.x  # =x
 pt._replace(x=3)  # =x
-row: Row = {"amount": 1}  # ?amount
-row["amount"]  # ?amount
+row: Row = {"amount": 1}  # ~amount
+row["amount"]  # =amount
 
 try:
     raise AppError  # =AppError

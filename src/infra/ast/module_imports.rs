@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::Node;
 
@@ -98,16 +98,8 @@ pub fn names_of_module(file: &Path) -> Vec<String> {
 /// a relative one, and of another, which a configuration or a package leads to its
 /// module, the last part. Neither has the extension of a source file.
 fn word_of(file: &Path, specifier: &str) -> String {
+    let specifier = without_extension(specifier);
     let (path, name) = specifier.rsplit_once('/').unwrap_or(("", specifier));
-    let is_source = |extension: &str| {
-        [Language::TypeScript, Language::JavaScript]
-            .iter()
-            .any(|language| language.extensions().contains(&extension))
-    };
-    let name = match name.rsplit_once('.') {
-        Some((name, extension)) if is_source(extension) => name,
-        _ => name,
-    };
     if !is_relative(specifier) {
         return name.to_string();
     }
@@ -122,9 +114,33 @@ fn word_of(file: &Path, specifier: &str) -> String {
     module.to_string_lossy().into_owned()
 }
 
+/// `specifier` without the extension of a source file, where it has one.
+fn without_extension(specifier: &str) -> &str {
+    let is_source = |extension: &str| {
+        [Language::TypeScript, Language::JavaScript]
+            .iter()
+            .any(|language| language.extensions().contains(&extension))
+    };
+    match specifier.rsplit_once('.') {
+        Some((name, extension)) if is_source(extension) => name,
+        _ => specifier,
+    }
+}
+
+/// What the code of `file` imports: the path to a module that it names relatively, and
+/// what it names any other by, told without parsing it.
+pub(super) fn paths_imported(file: &Path, content: &str) -> Vec<PathBuf> {
+    let path = |specifier: &str| match is_relative(specifier) {
+        true => PathBuf::from(word_of(file, specifier)),
+        false => PathBuf::from(without_extension(specifier)),
+    };
+    let imports = imports_told(content).into_iter();
+    imports.map(|(_, specifier)| path(specifier)).collect()
+}
+
 /// The package that `specifier` names, by itself or a module of it: two parts of a
 /// scoped one, as `@acme/core`, and one of another.
-fn package_of(specifier: &str) -> Option<&str> {
+pub(super) fn package_of(specifier: &str) -> Option<&str> {
     let parts = 1 + usize::from(specifier.starts_with('@'));
     let end = (specifier.match_indices('/').nth(parts - 1)).map_or(specifier.len(), |(at, _)| at);
     (!is_relative(specifier)).then(|| &specifier[..end])
@@ -134,36 +150,9 @@ fn is_relative(specifier: &str) -> bool {
     matches!(specifier.split('/').next(), Some("." | ".."))
 }
 
-/// Whether the code of `file` imports `module` by a relative path, which needs no
-/// server to tell.
-pub fn imports_by_path(file: &Path, content: &str, module: &Path) -> bool {
-    let names = names_of_module(module);
-    let imports = module_imports(content, Language::from_path(file), is_relative);
-    let mut modules = imports
-        .iter()
-        .map(|import| word_of(file, &import.specifier));
-    modules.any(|module| names.contains(&module))
-}
-
-/// Where the code of `file` imports one of `names`: what it takes, or a module by its
-/// word ([`word_of`]).
-pub fn imported_at(file: &Path, content: &str, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
-    let language = Language::from_path(file);
-    let imports = module_imports(content, language, |_| true);
-    let mut found = names_in(content, language, names);
-    found.retain(|(line, _)| imports.iter().any(|import| import.lines.contains(line)));
-    let modules = imports.iter();
-    found.extend(
-        modules
-            .filter(|import| names.contains(&word_of(file, &import.specifier)))
-            .map(|import| import.at),
-    );
-    found
-}
-
-/// Every word that [`imported_at`] may find in the code of `file`, and the name of each
-/// package it imports from, told without parsing it. Of the imports by a relative path, those of a module outside `within` are passed
-/// over, where that is given.
+/// Every name that the imports of `file` take, each module by its word ([`word_of`]) and
+/// each package by its name, told without parsing it. Of the imports by a relative path,
+/// those of a module outside `within` are passed over, where that is given.
 pub fn words_of_module_imports(
     file: &Path,
     content: &str,
@@ -340,42 +329,30 @@ mod tests {
         );
     }
 
-    /// Each is found by its words alone too, which are all that tells of a file
-    /// without parsing it.
     #[test]
-    fn what_an_import_takes_is_found_by_its_name_and_its_module_by_its_path() {
+    fn what_an_import_takes_is_told_by_its_name_and_its_module_by_its_path() {
         let content = "// don't\n\
                        import area, { area as a, type Box } from \"./shape.js\";\n\
                        export {\n  area } from '../lib/shape';\n\
-                       const { area: b,\n  Box: c } = require( '@x/shape' );\n\
-                       const d = await import('..'); const e = \"shape\" + area;\n\
-                       import * as all from './a.test';\n\
-                       const area = 1;\n";
+                       const { area: b,\n  Box: c } = require( '@x/shape/more' );\n\
+                       const d = await import('..'); const e = \"other\" + area;\n\
+                       import * as all from './a.test';\n";
         let file = Path::new("/src/lib/use.ts");
-        let imported = |names: &[&str]| {
-            let words = words_of_module_imports(file, content, None);
-            assert!(names.iter().all(|name| words.contains(*name)), "{words:?}");
-            let names = names.iter().map(|name| name.to_string()).collect();
-            let mut found = imported_at(file, content, &names);
-            found.sort();
-            found
-        };
-        assert_eq!(imported(&["Box"]), [(2, 32), (6, 3)]);
-        assert_eq!(imported(&["/src/lib/shape"]), [(2, 44), (4, 16)]);
-        assert_eq!(imported(&["shape"]), [(6, 24)]);
-        assert_eq!(imported(&["/src"]), [(7, 25)]);
-        assert_eq!(imported(&["/src/lib/a.test"]), [(8, 23)]);
-        assert_eq!(imported(&["area"])[..4], [(2, 8), (2, 16), (4, 3), (5, 9)]);
-        for (module, is_imported) in [
-            ("/src/lib/shape.ts", true),
-            ("/src/index.tsx", true),
-            ("/src/lib/a.test.ts", true),
-            ("/src/lib/a.ts", false),
-            ("/x/shape.ts", false),
-        ] {
-            let found = imports_by_path(file, content, Path::new(module));
-            assert_eq!(found, is_imported, "{module}");
+        let words = words_of_module_imports(file, content, None);
+        for word in ["area", "Box", "/src/lib/shape", "more", "@x/shape", "/src"] {
+            assert!(words.contains(word), "{word}: {words:?}");
         }
+        assert!(!words.contains("other"), "{words:?}");
+        let within = words_of_module_imports(file, content, Some(Path::new("/src/lib/shape")));
+        assert!(!within.contains("/src/lib/a.test"), "{within:?}");
+        let paths = [
+            "/src/lib/shape",
+            "/src/lib/shape",
+            "@x/shape/more",
+            "/src",
+            "/src/lib/a.test",
+        ];
+        assert_eq!(paths_imported(file, content), paths.map(PathBuf::from));
     }
 
     #[test]

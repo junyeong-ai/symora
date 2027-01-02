@@ -81,6 +81,10 @@ pub enum LeftOutCause {
     },
     /// They spell the name where the server names nothing.
     Unread,
+    /// They call what takes the name as a keyword, or hands it on, with a `**value`.
+    Given,
+    /// They write the path to it in a string, or are no source and write it.
+    Written,
     /// The server names uses in them, and they are not the project's source:
     /// its ignore rules leave them out, or they lie outside its root.
     NotSource,
@@ -93,7 +97,10 @@ impl LeftOutCause {
     /// Whether the files were not searched, which `indexing` says. Of the others the
     /// server said what it had to say.
     pub fn is_partial(&self) -> bool {
-        !matches!(self, Self::Unread | Self::NotSource)
+        !matches!(
+            self,
+            Self::Unread | Self::Given | Self::Written | Self::NotSource
+        )
     }
 }
 

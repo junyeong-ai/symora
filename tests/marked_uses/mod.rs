@@ -10,9 +10,9 @@
 //!   overrides or is overridden by, or a string that gives its name once more.
 //! - `^name` declares it, and its server refuses to rename it: the answer is an
 //!   error that says so.
-//! - `~name` is a use the server does not read: no answer counts it, and a hint
-//!   names its file.
-//! - `?name` is a use nothing tells of, which a text search alone finds.
+//! - `~name` is a use that no answer counts, and a hint names its file.
+//! - `?name` is a use nothing tells of: it is in a comment, by a name of its own, or in a
+//!   file from which nothing leads to the declaration.
 //! - `-name` spells it and is no use of it.
 //! - `>name` declares a function that calls it, by whatever name, or begins a
 //!   module that does outside any, and `<name`
@@ -387,23 +387,14 @@ fn compare(
     wrong
 }
 
-/// How the files a hint names as holding uses the server does not read differ
-/// from the marked ones.
+/// How the files an answer's hints name as holding uses it does not count differ from the
+/// marked ones.
 fn unread_differences(page: &Value, marked: &Lines) -> Vec<String> {
-    let hints = page["hints"].as_array().into_iter().flatten();
-    let mut hints = hints.filter_map(|hint| hint.as_str());
-    let hint = hints.find(|hint| hint.contains("names nothing"));
-    let files: BTreeSet<&str> = marked.iter().map(|(file, _)| file.as_str()).collect();
-    let is_told = match hint {
-        Some(hint) => {
-            hint.starts_with(&format!("{} file(s)", files.len()))
-                && files.iter().all(|file| hint.contains(file))
-        }
-        None => files.is_empty(),
-    };
-    match is_told {
+    let told: BTreeSet<String> = super::files_told(page).into_iter().collect();
+    let files: BTreeSet<String> = marked.iter().map(|(file, _)| file.clone()).collect();
+    match told == files {
         true => Vec::new(),
-        false => vec![format!("does not tell of {files:?} alone: {hint:?}")],
+        false => vec![format!("tells of {told:?} and not of {files:?}")],
     }
 }
 

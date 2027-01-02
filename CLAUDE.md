@@ -35,6 +35,8 @@ Put the own directories of `cargo`, `node` and `go` on `PATH` ahead of a version
 Write a test so that it can fail, and inject the defect once to see it:
 
 - A use an answer misses, or a change a running server does not follow, is added to the marked sample of its language (`tests/fixtures/uses`, its marks in `tests/marked_uses`), which holds every command to it in every state. Only what the sample cannot show gets a test of its own.
+- A form answered of one thing may be missed of another that is come by in another way. Where a miss turns on that, add the way or the form to the tables of `tests/combined_uses`, which tries every pair from the top of a repository and from a directory of it. Find such pairs by making programs of them, renaming for real and running them: one that breaks and that no hint names is a defect, and no use to mark as one that nothing tells of.
+- An answer from before a change comes now and then. Follow an edit by its question some dozens of times, and have whole packages, crates and settings come and go as files do.
 - A test that skips where the environment cannot produce its condition (permission bits do not bind root) probes the environment itself, never the output under test.
 - An assertion that a field is absent first establishes that the command succeeded (`json_ok`), since an `error` response lacks every field.
 - A test reads a response through `common::parse_response`, which holds it to the field order and truncation every command promises.

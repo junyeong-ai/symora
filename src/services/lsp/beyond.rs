@@ -7,7 +7,9 @@
 //! ([`uses_of_specializations`]), and of a Python attribute where another class
 //! assigns it ([`declared_as_one_with`]) or a name is told by what it is reached
 //! through ([`uses_by_qualifier`]). Where it reads no use, the files that spell the
-//! name are told ([`LeftOutCause::Unread`]).
+//! name are told ([`LeftOutCause::Unread`]), and so are those that give it as a keyword
+//! without spelling it ([`LeftOutCause::Given`]) and that write a path to it
+//! ([`writing_path`]).
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -35,6 +37,7 @@ use super::specializations::{is_primary_template, uses_of_specializations};
 use super::stubs::declared_beside;
 use super::unresolved::importing_unresolved;
 use super::using_declarations::{uses_by_typedef, uses_by_using};
+use super::written_paths::writing_path;
 
 /// A symbol as it is declared.
 pub(super) struct Declared {
@@ -146,6 +149,8 @@ impl Declared {
 pub(super) struct Beside {
     pub uses: Vec<LspLocation>,
     pub unread: Vec<PathBuf>,
+    /// Those that may give it as a keyword without spelling it.
+    pub given: Vec<PathBuf>,
 }
 
 pub(super) struct Beyond {
@@ -168,7 +173,8 @@ pub(super) async fn beyond(
     if is_primary_template(declared).await {
         add_locations(&mut known, uses_of_specializations(client, declared).await?);
     }
-    let left_out = add_by_name(client, declared, &mut known).await?;
+    let mut left_out = add_by_name(client, declared, &mut known).await?;
+    left_out.extend(writing_path(client, declared, &known).await?);
     Ok(Beyond {
         left_out,
         uses: known.split_off(answered.len()),
@@ -200,6 +206,10 @@ pub(super) async fn add_by_name(
     let files = [by_qualifier.unread, by_using.unread].concat();
     let mut left_out = importing_unresolved(client, declared, known).await?;
     left_out.extend(unread(client, declared, known, files).await?);
+    left_out.extend((!by_qualifier.given.is_empty()).then_some(LeftOut {
+        files: by_qualifier.given,
+        cause: LeftOutCause::Given,
+    }));
     Ok(left_out)
 }
 
@@ -233,13 +243,17 @@ pub(super) async fn written_at(
 }
 
 /// The files that spell the name where the server reads no use, beside the
-/// `known` ones, with `files` among them.
+/// `known` ones, with `files` among them. Until it has read the workspace it names
+/// nothing anywhere, which says nothing of a file.
 async fn unread(
     client: &LspClient,
     declared: &Declared,
     known: &[LspLocation],
     mut files: Vec<PathBuf>,
 ) -> Result<Option<LeftOut>, LspError> {
+    if !client.answers_from_workspace() {
+        return Ok(None);
+    }
     files.extend(match declared.language() {
         Language::Rust => {
             let mut files = spelling_unbuilt(client, declared, known).await?;

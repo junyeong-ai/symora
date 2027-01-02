@@ -1,5 +1,7 @@
 //! What the text of each source of a tree tells whatever symbol is asked about: where a
 //! server may read past a use, and what a Python, TypeScript or JavaScript file imports.
+//! Of a tree of Python the other files a program may read are told of too: they name its
+//! functions, as `pyproject.toml` does.
 //!
 //! Each file is read once, and again after it changes. A command that asks about many
 //! symbols, or one that follows an edit, would otherwise read the whole tree.
@@ -13,13 +15,13 @@ use std::sync::{Arc, Mutex};
 use super::LspClient;
 use super::tsc_projects::source_extensions;
 use crate::infra::ast::{
-    WrittenName, attributes_read_past, final_generic_classes, imported_words, is_identifier_char,
-    may_leave_names_unread,
+    WrittenName, attributes_read_past, files_reached, final_generic_classes, imported_words,
+    may_leave_names_unread, modules_imported,
 };
-use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::file_filter::{FileFilter, has_extension, is_read_by_programs};
 use crate::infra::go_builds::is_constrained;
-use crate::infra::hash_content;
 use crate::infra::lsp::watch::{FileChange, PathKind};
+use crate::infra::spelled::Spelled;
 use crate::models::symbol::{Language, Location};
 
 #[derive(Default)]
@@ -36,6 +38,8 @@ struct ReadSources {
     files: BTreeMap<Arc<Path>, ReadSource>,
     /// The files that hold each word in an import, or after a dot of what one gives.
     importing: HashMap<Arc<str>, Vec<Arc<Path>>>,
+    /// What was told of each module since an import last changed ([`files_reached`]).
+    reached: Mutex<HashMap<PathBuf, HashMap<Arc<Path>, bool>>>,
 }
 
 #[derive(Default)]
@@ -44,30 +48,9 @@ struct ReadSource {
     final_generic_classes: Vec<Location>,
     /// Its words of [`ReadSources::importing`], in order.
     imported: Vec<Arc<str>>,
+    /// Those it imports ([`modules_imported`]).
+    modules: Box<[PathBuf]>,
     spelled: Spelled,
-}
-
-/// The identifiers a text spells, as their hashes, in order: one it does not spell may
-/// be taken for another that it does, and none is missed.
-#[derive(Default)]
-struct Spelled(Box<[u32]>);
-
-impl Spelled {
-    fn of(text: &str) -> Self {
-        let mut hashes: Vec<u32> = hashes_of(text).collect();
-        hashes.sort_unstable();
-        hashes.dedup();
-        Self(hashes.into())
-    }
-
-    fn may_hold(&self, name: &str) -> bool {
-        hashes_of(name).all(|hash| self.0.binary_search(&hash).is_ok())
-    }
-}
-
-fn hashes_of(text: &str) -> impl Iterator<Item = u32> {
-    let words = text.split(|c| !is_identifier_char(c));
-    (words.filter(|word| !word.is_empty())).map(|word| hash_content(word) as u32)
 }
 
 /// The names of the symbols a server may read past in a file.
@@ -79,7 +62,7 @@ enum Names {
 impl Sources {
     pub(super) fn note(&self, changes: &[FileChange], language: Language) {
         let concerns = |change: &FileChange| {
-            change.kind != PathKind::File || has_extension(&change.path, &extensions_of(language))
+            change.kind != PathKind::File || is_told_of(&change.path, language)
         };
         let changed = changes.iter().filter(|change| concerns(change));
         let mut known = self.changed.lock().expect("changed paths lock poisoned");
@@ -102,6 +85,17 @@ impl LspClient {
             spots.map(|(file, _)| file.to_path_buf()).collect()
         };
         self.with_sources(of_name).await
+    }
+
+    /// The files that may spell every one of `names`, those that are no source included.
+    pub async fn spelling(&self, names: &[&str]) -> Vec<PathBuf> {
+        let of_names = |sources: &ReadSources| {
+            let files = sources.files.iter();
+            let may_spell =
+                files.filter(|(_, source)| names.iter().all(|name| source.spelled.may_hold(name)));
+            may_spell.map(|(file, _)| file.to_path_buf()).collect()
+        };
+        self.with_sources(of_names).await
     }
 
     /// The Python classes whose instances' attributes ty names nothing at.
@@ -130,6 +124,27 @@ impl LspClient {
         self.with_sources(of_names).await
     }
 
+    /// The files that may spell `name` among those an object made of what `module` declares
+    /// may come to through imports, each with whether it imports that module or a package
+    /// around it ([`files_reached`]).
+    pub async fn reached_from(&self, module: &Path, name: &str) -> Vec<(PathBuf, bool)> {
+        let reached = |sources: &ReadSources| {
+            let mut known = sources.reached.lock().expect("reached files lock poisoned");
+            let reached = known.entry(module.to_path_buf()).or_insert_with(|| {
+                let importing =
+                    |word: &str| (sources.importing.get(word)).map_or(&[][..], Vec::as_slice);
+                let imported = |file: &Path| &*sources.files[file].modules;
+                files_reached(module, importing, imported)
+            });
+            let reached = reached.iter();
+            let may_spell = reached.filter(|(file, _)| sources.files[*file].spelled.may_hold(name));
+            may_spell
+                .map(|(file, is_direct)| (file.to_path_buf(), *is_direct))
+                .collect()
+        };
+        self.with_sources(reached).await
+    }
+
     /// Counts the times a source came, went or imported something else.
     pub(super) async fn sources_reshaped(&self) -> u64 {
         self.with_sources(|_| self.sources.reshaped.load(Ordering::Acquire))
@@ -154,6 +169,9 @@ impl LspClient {
                 .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
                 if is_reshaped {
                     self.sources.reshaped.fetch_add(1, Ordering::AcqRel);
+                    (sources.reached.lock())
+                        .expect("reached files lock poisoned")
+                        .clear();
                 }
                 sources
             }
@@ -171,18 +189,22 @@ impl ReadSources {
         root: &Path,
         language: Language,
     ) -> (Self, bool) {
-        let mut edited = Vec::new();
-        let mut imported = Vec::new();
-        let (mut is_reshaped, mut may_be_new) = (false, false);
+        let (mut edited, mut imported, mut new) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut is_reshaped, mut has_new_directory) = (false, false);
+        let rules = FileFilter::new(root);
         for path in changed {
             match self.forget(path) {
                 Some(before) if path.is_file() => {
                     edited.push(path.clone());
-                    imported.push(before.imported);
+                    imported.push((before.imported, before.modules));
                 }
                 before => {
                     is_reshaped |= before.is_some();
-                    may_be_new |= path.exists();
+                    match path.is_file() {
+                        _ if !path.exists() || rules.is_ignored(path) => {}
+                        true => new.push(path.clone()),
+                        false => has_new_directory = true,
+                    }
                 }
             }
             let from = (Bound::Included(path.as_path()), Bound::Unbounded);
@@ -194,9 +216,14 @@ impl ReadSources {
             }
         }
         self.read(&edited, language);
-        is_reshaped |= (edited.iter().zip(&imported))
-            .any(|(file, before)| self.files[file.as_path()].imported != *before);
-        if !may_be_new {
+        self.read(&new, language);
+        let extensions = extensions_of(language);
+        is_reshaped |= new.iter().any(|file| has_extension(file, &extensions));
+        is_reshaped |= (edited.iter().zip(&imported)).any(|(file, (words, modules))| {
+            let now = &self.files[file.as_path()];
+            now.imported != *words || now.modules != *modules
+        });
+        if !has_new_directory {
             return (self, is_reshaped);
         }
         let (sources, has_new) = self.with_new(root, language);
@@ -206,12 +233,16 @@ impl ReadSources {
     /// These with the sources below `root` that are not among them, and whether there
     /// are any.
     fn with_new(mut self, root: &Path, language: Language) -> (Self, bool) {
-        let mut sources = FileFilter::new(root)
-            .discover_files(&extensions_of(language))
-            .files;
-        sources.retain(|file| !self.files.contains_key(file.as_path()));
-        self.read(&sources, language);
-        (self, !sources.is_empty())
+        let extensions = match language {
+            Language::Python => Vec::new(),
+            _ => extensions_of(language),
+        };
+        let mut files = FileFilter::new(root).discover_files(&extensions).files;
+        files.retain(|file| is_told_of(file, language) && !self.files.contains_key(file.as_path()));
+        self.read(&files, language);
+        let extensions = extensions_of(language);
+        let has_new_source = files.iter().any(|file| has_extension(file, &extensions));
+        (self, has_new_source)
     }
 
     fn forget(&mut self, file: &Path) -> Option<ReadSource> {
@@ -245,11 +276,24 @@ impl ReadSources {
     }
 }
 
+/// Whether `file` is told of for a server of `language`.
+fn is_told_of(file: &Path, language: Language) -> bool {
+    has_extension(file, &extensions_of(language))
+        || language == Language::Python && is_read_by_programs(file)
+}
+
 /// What is told of one file, and the words it imports.
 fn read_source(file: &Path, language: Language) -> (ReadSource, BTreeSet<String>) {
     let Ok(text) = std::fs::read_to_string(file) else {
         return Default::default();
     };
+    if !has_extension(file, &extensions_of(language)) {
+        let source = ReadSource {
+            spelled: Spelled::of(&text),
+            ..ReadSource::default()
+        };
+        return (source, BTreeSet::new());
+    }
     let classes = match language {
         Language::Python => final_generic_classes(&text),
         _ => Vec::new(),
@@ -259,6 +303,7 @@ fn read_source(file: &Path, language: Language) -> (ReadSource, BTreeSet<String>
         read_past: names_read_past(language, file, &text),
         final_generic_classes: classes.into_iter().map(place).collect(),
         imported: Vec::new(),
+        modules: modules_imported(file, &text).into(),
         spelled: Spelled::of(&text),
     };
     // No other server is asked by what a file imports.

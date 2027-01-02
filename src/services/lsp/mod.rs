@@ -22,6 +22,7 @@ mod symbols;
 mod traces;
 mod unresolved;
 mod using_declarations;
+mod written_paths;
 
 use std::path::Path;
 

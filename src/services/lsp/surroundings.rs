@@ -6,26 +6,41 @@
 //! the symbol are told ([`LeftOutCause::OutsideRoot`]). They are told by their text:
 //! only the server of a command run from the repository's top can name the uses.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::LspService;
 use super::projects::files_matching;
+use super::qualified::names_calling;
 use super::traces::Traces;
+use super::written_paths::WrittenPath;
 use crate::error::LspError;
-use crate::infra::ast::imported_words;
+use crate::infra::ast::{files_reached, identifier_at, imported_words, modules_imported};
+use crate::infra::file_filter::{FileFilter, is_read_by_programs};
 use crate::infra::git::{self, Tracked};
+use crate::infra::spelled::Spelled;
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::*;
 use crate::models::symbol::{Language, Location, Symbol};
 use crate::services::source_scan::scan;
 
-/// The files that import each word ([`imported_words`]).
-type Importing = HashMap<String, Vec<PathBuf>>;
+/// What the text of each file outside the root tells whatever symbol is asked about, and
+/// that of each below it where an object may come out through those.
+#[derive(Default)]
+struct Surroundings {
+    /// The files outside the root that import each word from below it ([`imported_words`]).
+    importing: HashMap<String, Vec<Arc<Path>>>,
+    /// The files that import each word, and the modules each of them imports
+    /// ([`files_reached`]).
+    linked: HashMap<String, Vec<Arc<Path>>>,
+    modules: HashMap<Arc<Path>, Vec<PathBuf>>,
+    /// Of Python, what each file spells, settings outside the root included.
+    spelled: Vec<(Arc<Path>, Spelled)>,
+}
 
 /// Tells with an answer of `inner` about a symbol's uses the files outside the root
 /// that may hold more.
@@ -34,9 +49,12 @@ pub struct SurroundingsLspService {
     root: PathBuf,
     /// The top directory of the repository.
     top: PathBuf,
-    /// The files of each language outside the root. They are read once: a command
-    /// writes none of them.
-    importing: Mutex<HashMap<Language, Arc<Importing>>>,
+    /// The rules by which the files of the repository are its source, where git tracks
+    /// the root: a repository that only happens to lie above holds nothing of it.
+    rules: OnceLock<Option<FileFilter>>,
+    /// What was read for each language. The files are read once: a command writes none
+    /// outside the root.
+    read: Mutex<HashMap<Language, Arc<Surroundings>>>,
 }
 
 impl SurroundingsLspService {
@@ -50,20 +68,25 @@ impl SurroundingsLspService {
                 inner,
                 root: root.to_path_buf(),
                 top: top.to_path_buf(),
-                importing: Mutex::default(),
+                rules: OnceLock::new(),
+                read: Mutex::default(),
             }),
             None => inner,
         }
     }
 
-    /// The files git tracks outside the root, where it tracks the root too: a
-    /// repository that only happens to lie above holds nothing of it.
-    fn tracked(&self) -> Option<Arc<Tracked>> {
-        Some(Tracked::under(&self.top)).filter(|tracked| tracked.holds(&self.root))
+    fn rules(&self) -> Option<&FileFilter> {
+        let read = || {
+            let is_held = Tracked::under(&self.top).holds(&self.root);
+            is_held.then(|| FileFilter::new(&self.top))
+        };
+        self.rules.get_or_init(read).as_ref()
     }
 
     fn is_outside(&self, file: &Path) -> bool {
-        !file.starts_with(&self.root) && self.tracked().is_some_and(|tracked| tracked.holds(file))
+        !file.starts_with(&self.root)
+            && file.starts_with(&self.top)
+            && self.rules().is_some_and(|rules| !rules.is_ignored(file))
     }
 
     /// `answer` about the symbol at a position, with the files outside the root that
@@ -117,53 +140,142 @@ impl SurroundingsLspService {
         let Ok(content) = tokio::fs::read_to_string(&at.file).await else {
             return Vec::new();
         };
-        let Some(traces) = Traces::of(at, &content, &self.root) else {
+        let Some(mut traces) = Traces::of(at, &content, &self.root) else {
             return Vec::new();
         };
-        let importing = self.importing(Language::from_path(&at.file)).await;
-        let files: BTreeSet<PathBuf> = (traces.imported.iter())
-            .filter_map(|word| importing.get(word))
+        let language = Language::from_path(&at.file);
+        let around = self.around_of(language).await;
+        let mut files: BTreeSet<&Arc<Path>> = (traces.imported.iter())
+            .filter_map(|word| around.importing.get(word))
             .flatten()
-            .cloned()
             .collect();
-        let files: Vec<PathBuf> = files.into_iter().collect();
-        files_matching(&files, move |text| traces.are_spelled_in(text)).await
+        let reached = match traces.is_reached_through_others {
+            true => around.reached_from(&at.file),
+            false => HashMap::new(),
+        };
+        files.extend(reached.keys());
+        let files = (files.into_iter()).filter(|file| !file.starts_with(&self.root));
+        let files: Vec<PathBuf> = files.map(|file| file.to_path_buf()).collect();
+        let name = identifier_at(&content, (at.line, at.column)).unwrap_or_default();
+        for called in std::mem::take(&mut traces.called) {
+            traces.called.extend(around.names_calling(called).await);
+        }
+        let mut files = files_matching(&files, move |text| traces.are_spelled_in(text)).await;
+        if language == Language::Python
+            && let Ok(path) = WrittenPath::to(name, std::iter::once(at), &self.top).await
+        {
+            let writing = around.writing(&path).into_iter();
+            let outside = writing.filter(|file| !file.starts_with(&self.root));
+            files.extend(path.written_in(outside.collect(), HashSet::new()).await);
+        }
+        files
     }
 
-    async fn importing(&self, language: Language) -> Arc<Importing> {
-        // One server reads both.
-        let alike = |language| match language {
-            Language::JavaScript => Language::TypeScript,
-            language => language,
-        };
+    async fn around_of(&self, language: Language) -> Arc<Surroundings> {
         let language = alike(language);
-        let mut known = self.importing.lock().await;
-        if let Some(importing) = known.get(&language) {
-            return Arc::clone(importing);
+        let mut known = self.read.lock().await;
+        if let Some(around) = known.get(&language) {
+            return Arc::clone(around);
         }
-        let tracked = self.tracked().unwrap_or_default();
-        let outside = tracked.files.iter().filter(|file| {
-            !file.starts_with(&self.root) && alike(Language::from_path(file)) == language
-        });
+        let is_python = language == Language::Python;
+        let is_linked = is_linked(language);
+        let mut files = (self.rules())
+            .map(|rules| rules.discover_files(&[]).files)
+            .unwrap_or_default();
         let root = self.root.clone();
+        files.retain(|file| {
+            let is_outside = !file.starts_with(&root);
+            match alike(Language::from_path(file)) == language {
+                true => is_outside || is_linked,
+                false => is_outside && is_python && is_read_by_programs(file),
+            }
+        });
         let read = scan(
-            outside.cloned().collect(),
+            files,
             u64::MAX,
             crate::infra::deadline::current(),
-            move |importing: &mut Importing, file, text| {
-                for word in imported_words(file, text, Some(&root)) {
-                    importing.entry(word).or_default().push(file.to_path_buf());
-                }
+            move |around: &mut Surroundings, file, text| {
+                around.add(file, text, &root, language);
             },
         )
         .await;
-        let mut importing = Importing::new();
-        for (word, files) in read.gathered.into_iter().flatten() {
-            importing.entry(word).or_default().extend(files);
+        let mut around = Surroundings::default();
+        for share in read.gathered {
+            for (known, read) in [
+                (&mut around.importing, share.importing),
+                (&mut around.linked, share.linked),
+            ] {
+                for (word, files) in read {
+                    known.entry(word).or_default().extend(files);
+                }
+            }
+            around.modules.extend(share.modules);
+            around.spelled.extend(share.spelled);
         }
-        let importing = Arc::new(importing);
-        known.insert(language, Arc::clone(&importing));
-        importing
+        let around = Arc::new(around);
+        known.insert(language, Arc::clone(&around));
+        around
+    }
+}
+
+/// The one of the languages a server reads alike that stands for both.
+fn alike(language: Language) -> Language {
+    match language {
+        Language::JavaScript => Language::TypeScript,
+        language => language,
+    }
+}
+
+/// Whether an object of `language` is followed through what imports its module.
+fn is_linked(language: Language) -> bool {
+    matches!(language, Language::Python | Language::TypeScript)
+}
+
+impl Surroundings {
+    fn add(&mut self, file: &Path, text: &str, root: &Path, language: Language) {
+        let shared: Arc<Path> = Arc::from(file);
+        let is_source = alike(Language::from_path(file)) == language;
+        if is_source && !file.starts_with(root) {
+            for word in imported_words(file, text, Some(root)) {
+                (self.importing.entry(word).or_default()).push(Arc::clone(&shared));
+            }
+        }
+        if language == Language::Python {
+            (self.spelled).push((Arc::clone(&shared), Spelled::of(text)));
+        }
+        if is_source && is_linked(language) {
+            for word in imported_words(file, text, None) {
+                (self.linked.entry(word).or_default()).push(Arc::clone(&shared));
+            }
+            self.modules.insert(shared, modules_imported(file, text));
+        }
+    }
+
+    /// The files an object made of what `module` declares may come to
+    /// ([`files_reached`]).
+    fn reached_from(&self, module: &Path) -> HashMap<Arc<Path>, bool> {
+        let importing = |word: &str| self.linked.get(word).map_or(&[][..], Vec::as_slice);
+        let imported = |file: &Path| self.modules.get(file).map_or(&[][..], Vec::as_slice);
+        files_reached(module, importing, imported)
+    }
+
+    /// The files that may write `path`.
+    fn writing(&self, path: &WrittenPath) -> Vec<PathBuf> {
+        self.spelling(|spelled| {
+            let mut words = path.words();
+            words.any(|words| words.iter().all(|word| spelled.may_hold(word)))
+        })
+    }
+
+    /// The names by which a file may call what is `called`.
+    async fn names_calling(&self, called: String) -> BTreeSet<String> {
+        let files = self.spelling(|spelled| spelled.may_hold(&called));
+        names_calling(files, called).await
+    }
+
+    fn spelling(&self, is_asked: impl Fn(&Spelled) -> bool) -> Vec<PathBuf> {
+        let files = self.spelled.iter().filter(|(_, spelled)| is_asked(spelled));
+        files.map(|(file, _)| file.to_path_buf()).collect()
     }
 }
 

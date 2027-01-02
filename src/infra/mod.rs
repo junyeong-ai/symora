@@ -12,6 +12,7 @@ pub mod go_modules;
 pub mod lsp;
 pub mod retry;
 pub mod signal;
+pub mod spelled;
 
 /// A 64-bit fingerprint of a file's content (FNV-1a), which tells whether a file
 /// still holds what a request read.

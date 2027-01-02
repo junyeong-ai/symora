@@ -90,29 +90,6 @@ impl<'a> PythonModule<'a> {
         places.into_iter().min()
     }
 
-    /// Where an import, at any depth, names one of `names`: what it takes, or a
-    /// module by its last word.
-    pub fn imported(&self, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
-        let mut found = Vec::new();
-        self.each_identifier(|node| {
-            let is_import = |holder: Node| {
-                matches!(holder.kind(), "import_statement" | "import_from_statement")
-            };
-            let is_last = node.next_named_sibling().is_none()
-                && (node.parent()).is_some_and(|name| {
-                    name.kind() == "dotted_name"
-                        && std::iter::successors(name.parent(), Node::parent)
-                            .take(2)
-                            .any(is_import)
-                });
-            if is_last && names.contains(&self.content[node.byte_range()]) {
-                found.push(scalar_start(self.content, node));
-            }
-        });
-        found.sort();
-        found
-    }
-
     /// Where the import that holds a position takes each name of a module.
     pub fn taken_by_import_at(&self, (line, column): (u32, u32)) -> Vec<(u32, u32)> {
         let at = LineStarts::new(self.content).byte(line, column);
@@ -254,6 +231,40 @@ impl<'a> PythonModule<'a> {
         repeated.collect()
     }
 
+    /// Whether the strings of the module, but for those that tell a reader of it, write a
+    /// path to `name`: one that leads to it ([`leads_to`]), or one that is it beside one
+    /// that leads to what holds it, as `("shop.orders", "make")`. A string that
+    /// `is_counted`, by where it starts, is known for a use of it.
+    pub fn writes_path(
+        &self,
+        name: &str,
+        holders: &BTreeSet<String>,
+        is_counted: impl Fn((u32, u32)) -> bool,
+    ) -> bool {
+        let (mut has_name, mut has_holder) = (false, false);
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
+            // A docstring tells a reader, and no program.
+            let is_told = node.kind() == "expression_statement"
+                && (node.named_child(0)).is_some_and(|only| only.kind() == "string");
+            if is_told {
+                continue;
+            }
+            if node.kind() == "string_content" {
+                let text = &self.content[node.byte_range()];
+                has_name |= text == name && !is_counted(scalar_start(self.content, node));
+                has_holder |=
+                    (text.rsplit_once('.')).is_some_and(|(_, last)| holders.contains(last));
+                if has_name && has_holder || leads_to(text, name, holders) {
+                    return true;
+                }
+            }
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+        false
+    }
+
     /// Each string's text, and where it starts.
     pub fn strings(&self) -> Vec<(&'a str, (u32, u32))> {
         let mut found = Vec::new();
@@ -299,8 +310,21 @@ impl<'a> PythonModule<'a> {
     }
 }
 
+/// Whether `text` writes a path, its steps apart by `.` or `:`, that comes to `name` from
+/// one of `holders`.
+pub fn leads_to(text: &str, name: &str, holders: &BTreeSet<String>) -> bool {
+    text.match_indices(name).any(|(at, _)| {
+        let holder = text[..at].strip_suffix(['.', ':']).map(|before| {
+            let start = before.trim_end_matches(is_identifier_char).len();
+            &before[start..]
+        });
+        !text[at + name.len()..].starts_with(is_identifier_char)
+            && holder.is_some_and(|holder| holders.contains(holder))
+    })
+}
+
 /// An import as it is written.
-struct ImportStatement<'a> {
+pub(super) struct ImportStatement<'a> {
     /// Its first line, counted from 1.
     line: u32,
     /// Its lines without their comments, the first from its margin on.
@@ -320,7 +344,7 @@ impl<'a> ImportStatement<'a> {
 
     /// The modules it names by dotted names, each with the byte of the first line it
     /// starts at: the one it takes names from, or those it imports.
-    fn modules(&self) -> Vec<(&'a str, usize)> {
+    pub(super) fn modules(&self) -> Vec<(&'a str, usize)> {
         let first = self.code[0];
         let opens = first.trim_start();
         let margin = first.len() - opens.len();
@@ -343,7 +367,7 @@ impl<'a> ImportStatement<'a> {
 
 /// The imports of `content`, told without parsing it: each from a line that opens with
 /// `import` or `from` to the end of a bracket it opens or a backslash goes on from.
-fn import_statements(content: &str) -> Vec<ImportStatement<'_>> {
+pub(super) fn import_statements(content: &str) -> Vec<ImportStatement<'_>> {
     let mut statements: Vec<ImportStatement> = Vec::new();
     let (mut goes_on, mut is_bracketed) = (false, false);
     for (index, line) in content.lines().enumerate() {
@@ -421,7 +445,7 @@ pub fn python_modules_giving<'a>(
 
 /// The path, without an extension, of the module that an import of `file` names
 /// relatively, as `..models`.
-fn relative_module(file: &Path, named: &str) -> Option<PathBuf> {
+pub(super) fn relative_module(file: &Path, named: &str) -> Option<PathBuf> {
     let name = named.trim_start_matches('.');
     let above = named.len() - name.len();
     let package = file.ancestors().nth(above).filter(|_| above > 0)?;
@@ -505,6 +529,33 @@ mod tests {
                 (entry.line, entry.column)
             })
             .collect()
+    }
+
+    #[test]
+    fn a_path_is_written_by_a_string_that_leads_to_the_name_or_by_one_for_each_part() {
+        let holders = ["orders".to_string(), "Order".to_string()].into();
+        let writes = |content: &str| {
+            let module = PythonModule::read(content).unwrap();
+            module.writes_path("make", &holders, |at| at == (2, 2))
+        };
+        for content in [
+            "patch('shop.orders.make')\n",
+            "a = {'x': \"shop.orders:make\"}\n",
+            "a = f'{at}.Order.make()'\n",
+            "PATHS = [('shop.orders', 'make')]\n",
+            "getattr(import_module(\".orders\"), 'make')\n",
+        ] {
+            assert!(writes(content), "{content}");
+        }
+        for content in [
+            "\"\"\"See shop.orders.make.\"\"\"\n",
+            "# 'shop.orders.make'\norders.make()\n",
+            "a = 'shop.orders.maker', 'reorders.make', 'orders make'\n",
+            "a = ('orders', 'make')\n",
+            "a = ('shop.orders',\n'make')\n",
+        ] {
+            assert!(!writes(content), "{content}");
+        }
     }
 
     #[test]
@@ -647,11 +698,6 @@ class A:
             assert!(words.contains(word), "{word}");
         }
         assert!(["c", "e", "g"].iter().all(|word| !words.contains(*word)));
-        let names = ["json", "os", "path", "core", "total", "t", "near"];
-        assert_eq!(
-            module.imported(&names.map(str::to_string).into()),
-            [(1, 8), (1, 17), (3, 10), (3, 22), (7, 11), (7, 23)]
-        );
     }
 
     #[test]

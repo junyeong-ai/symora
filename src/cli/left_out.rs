@@ -19,7 +19,12 @@ pub fn left_out_hints<'a>(
 ) -> Vec<String> {
     let mut hints = Vec::new();
     let mut unread: BTreeMap<&str, BTreeSet<&PathBuf>> = BTreeMap::new();
-    let mut beyond: BTreeSet<&PathBuf> = BTreeSet::new();
+    let mut alike = [
+        LeftOutCause::Given,
+        LeftOutCause::Written,
+        LeftOutCause::NotSource,
+    ]
+    .map(|cause| (cause, BTreeSet::new()));
     let mut outside: BTreeMap<&PathBuf, BTreeSet<&PathBuf>> = BTreeMap::new();
     for part in left_out {
         match &part.cause {
@@ -28,18 +33,19 @@ pub fn left_out_hints<'a>(
                     unread.entry(unread_place(file)).or_default().insert(file);
                 }
             }
-            LeftOutCause::NotSource => beyond.extend(&part.files),
             LeftOutCause::OutsideRoot { top } => {
                 outside.entry(top).or_default().extend(&part.files)
             }
-            _ => hints.push(hint_of(&part.cause, &part.files, root)),
+            cause => match alike.iter_mut().find(|(alike, _)| alike == cause) {
+                Some((_, files)) => files.extend(&part.files),
+                None => hints.push(hint_of(cause, &part.files, root)),
+            },
         }
     }
     let unread = unread.into_values();
     hints.extend(unread.map(|files| hint_of(&LeftOutCause::Unread, files, root)));
-    if !beyond.is_empty() {
-        hints.push(hint_of(&LeftOutCause::NotSource, beyond, root));
-    }
+    let alike = alike.into_iter().filter(|(_, files)| !files.is_empty());
+    hints.extend(alike.map(|(cause, files)| hint_of(&cause, files, root)));
     hints.extend(outside.into_iter().map(|(top, files)| {
         let cause = LeftOutCause::OutsideRoot { top: top.clone() };
         hint_of(&cause, files, top)
@@ -51,10 +57,12 @@ pub fn left_out_hints<'a>(
 fn unread_place(file: &Path) -> &'static str {
     match Language::from_path(file) {
         Language::Python => {
-            "in code it takes not to run, on a value whose type it does not say or as a keyword \
-             that a call hands on"
+            "in code it takes not to run, on a value whose type it does not say, in a string or \
+             as a keyword that a call hands on"
         }
-        Language::TypeScript | Language::JavaScript => "on a value whose type it does not say",
+        Language::TypeScript | Language::JavaScript => {
+            "on a value whose type it does not say or in a string"
+        }
         Language::Go => "in code it takes not to be built",
         _ => "in a macro's body or in code it takes not to be built",
     }
@@ -67,7 +75,11 @@ pub fn unmarked(left_out: Vec<LeftOut>) -> impl Iterator<Item = LeftOut> {
     left_out.into_iter().filter(|part| {
         matches!(
             part.cause,
-            LeftOutCause::Unread | LeftOutCause::NotSource | LeftOutCause::OutsideRoot { .. }
+            LeftOutCause::Unread
+                | LeftOutCause::Given
+                | LeftOutCause::Written
+                | LeftOutCause::NotSource
+                | LeftOutCause::OutsideRoot { .. }
         )
     })
 }
@@ -139,6 +151,14 @@ fn hint_of<'a>(
         LeftOutCause::Unread => format!(
             "{count} file(s) spell the name where the language server names nothing, {place}, so \
              uses there are not counted: {named}. Search the name in them with `rg`"
+        ),
+        LeftOutCause::Given => format!(
+            "{count} file(s) give what takes it a `**value`, which may hold it as a key and is \
+             not counted: {named}. Read what those calls are given"
+        ),
+        LeftOutCause::Written => format!(
+            "{count} file(s) write the path to it in a string or outside the code, which a \
+             program may follow and is not counted: {named}. Search the name in them with `rg`"
         ),
         LeftOutCause::NotSource => format!(
             "{count} file(s) that are not the project's source, left out by its ignore rules or \

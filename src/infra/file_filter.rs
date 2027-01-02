@@ -45,6 +45,34 @@ use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use ignore::{DirEntry, Match, WalkBuilder, WalkState};
 
 use super::git::{self, Tracked, last_written};
+use crate::models::symbol::Language;
+
+/// Whether what `path` holds is written for a reader and no program.
+pub fn is_document(path: &Path) -> bool {
+    has_extension(path, &["md", "markdown", "mdx", "rst", "adoc", "txt"])
+}
+
+/// The most that a file which is no source holds: one of more is data.
+const MAX_TEXT_BYTES: u64 = 1024 * 1024;
+
+/// Whether a program may read what it is to run from `path`: settings, those written for
+/// a shell or a deployment among them, and neither a document nor data. What `a.b` is in
+/// the source of another language is of that.
+pub fn is_read_by_programs(path: &Path) -> bool {
+    let is_settings = matches!(
+        Language::from_path(path),
+        Language::Unknown
+            | Language::Yaml
+            | Language::Toml
+            | Language::Json
+            | Language::Terraform
+            | Language::Nix
+            | Language::Bash
+            | Language::PowerShell
+    );
+    let is_data = || std::fs::metadata(path).is_ok_and(|file| file.len() > MAX_TEXT_BYTES);
+    is_settings && !is_document(path) && !is_data()
+}
 
 /// Whether `path`'s extension is one of `extensions`, read without case the
 /// way [`Language::from_extension`](crate::models::symbol::Language::from_extension)

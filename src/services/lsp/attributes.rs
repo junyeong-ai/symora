@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use crate::error::LspError;
 use crate::infra::ast::{
-    ClassAttribute, DeclaredAs, attribute_at, attribute_of, supertypes_of_type,
+    ClassAttribute, DeclaredAs, attribute_at, attribute_of, identifier_at, supertypes_of_type,
 };
 use crate::infra::lsp::LspClient;
 use crate::models::symbol::{Language, Location};
@@ -97,6 +97,45 @@ async fn bases_of(client: &LspClient, class: &Location) -> Result<Vec<Location>,
         bases.extend(led.into_iter().next());
     }
     Ok(bases)
+}
+
+/// What a class is derived from whose members are read by a key too, as `Color["RED"]` and
+/// `row["total"]` are.
+const READ_BY_KEY: [&str; 6] = ["TypedDict", "Enum", "IntEnum", "StrEnum", "Flag", "IntFlag"];
+
+/// Whether the members of `class` are read by a key.
+pub(super) async fn is_read_by_key(client: &LspClient, class: &Location) -> Result<bool, LspError> {
+    let mut seen = HashSet::new();
+    let mut pending = vec![class.clone()];
+    while let Some(class) = pending.pop() {
+        if !seen.insert((class.file.clone(), class.line)) {
+            continue;
+        }
+        let Ok(content) = tokio::fs::read_to_string(&class.file).await else {
+            continue;
+        };
+        let named = supertypes_of_type(&content, Language::Python, class.line, class.column);
+        let names = named.into_iter().flat_map(|bases| bases.names);
+        if names
+            .into_iter()
+            .any(|base| READ_BY_KEY.contains(&base.name.as_str()))
+        {
+            return Ok(true);
+        }
+        pending.extend(bases_of(client, &class).await?);
+    }
+    Ok(false)
+}
+
+/// Whether `at`, where the server says a value's type is declared, is that of one it does
+/// not know: of what a function gives, where it names the function, or of none.
+pub(super) fn is_untyped(at: &Location) -> bool {
+    let Ok(content) = std::fs::read_to_string(&at.file) else {
+        return true;
+    };
+    let is_type = supertypes_of_type(&content, Language::Python, at.line, at.column).is_some();
+    let name = identifier_at(&content, (at.line, at.column));
+    !is_type || matches!(name, Some("Any" | "Unknown"))
 }
 
 /// Where else the attribute declared at `at` is declared as the one it is there.

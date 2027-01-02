@@ -25,9 +25,9 @@ use crate::error::LspError;
 use crate::infra::ast::{
     Holder, PythonModule, QualifiedName, Through, WrittenName, attribute_at, can_hold_name,
     declared_in_package_too, holder_of, identifier_at, identifier_start, imports_name, is_alias_at,
-    is_identifier_char, module_name, qualified_at, qualified_names,
+    leads_to, module_name, qualified_at, qualified_names,
 };
-use crate::infra::file_filter::{FileFilter, has_extension};
+use crate::infra::file_filter::{FileFilter, is_document, is_read_by_programs};
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
@@ -732,13 +732,10 @@ fn repeated_names(places: &[Location]) -> Vec<(PathBuf, WrittenName)> {
     repeated
 }
 
-/// The extensions of what is written for a reader and no program.
-const DOCUMENTS: [&str; 6] = ["md", "markdown", "mdx", "rst", "adoc", "txt"];
-
 /// A hint of the text that keeps the old name and may stand for what was renamed: a
-/// string that is the name in a file that is edited, and a path that comes to it from
-/// one of `holders`, as `shop.orders:Order.make` in `patch`, in `pyproject.toml` or in a
-/// Dockerfile. What a program does with text is not known.
+/// string that is the name in a file that is edited or names one of `holders` too, and a
+/// path that comes to it from one of those, as `shop.orders:Order.make` in `patch`, in
+/// `pyproject.toml` or in a Dockerfile. What a program does with text is not known.
 fn kept_in_text(
     root: &Path,
     renamed: &RenameResult,
@@ -751,7 +748,10 @@ fn kept_in_text(
     let lines_of = |file: &Path| {
         let content = std::fs::read_to_string(file).unwrap_or_default();
         let mut lines = BTreeSet::new();
-        if !content.contains(old_name) {
+        let language = Language::from_path(file);
+        let is_read =
+            language == Language::Python || is_document(file) || is_read_by_programs(file);
+        if !is_read || !content.contains(old_name) {
             return lines;
         }
         let paths_in = |text: &str, first: u32| {
@@ -759,15 +759,20 @@ fn kept_in_text(
             let named = lines.filter(|(line, _)| leads_to(line, old_name, holders));
             named.map(|(_, line)| line).collect::<Vec<u32>>()
         };
-        if Language::from_path(file) != Language::Python {
+        if language != Language::Python {
             lines.extend(paths_in(&content, 1));
             return lines;
         }
-        let module = PythonModule::read(&content);
-        for (text, at) in module.iter().flat_map(PythonModule::strings) {
+        let Some(module) = PythonModule::read(&content) else {
+            return lines;
+        };
+        let is_edited =
+            |at: (u32, u32)| renamed.edits(&Location::point(file.to_path_buf(), at.0, at.1));
+        let may_stand_for_it =
+            edited.contains(file) || module.writes_path(old_name, holders, is_edited);
+        for (text, at) in module.strings() {
             if text == old_name {
-                let is_kept = edited.contains(file)
-                    && !renamed.edits(&Location::point(file.to_path_buf(), at.0, at.1));
+                let is_kept = may_stand_for_it && !is_edited(at);
                 lines.extend(is_kept.then_some(at.0));
             } else {
                 lines.extend(paths_in(text, at.0));
@@ -787,7 +792,6 @@ fn kept_in_text(
     });
     let mut kept: Vec<(PathBuf, u32)> = shares.into_iter().flatten().collect();
     // What a program reads comes before what only tells of it.
-    let is_document = |file: &Path| has_extension(file, &DOCUMENTS);
     kept.sort_by(|(one, at), (other, beside)| {
         (is_document(one), one, at).cmp(&(is_document(other), other, beside))
     });
@@ -803,17 +807,6 @@ fn kept_in_text(
             shown.len(),
             name_to_look_at(&shown)
         )
-    })
-}
-
-/// Whether `text` writes a path, its steps apart by `.` or `:`, that comes to `name` from
-/// one of `holders`.
-fn leads_to(text: &str, name: &str, holders: &BTreeSet<String>) -> bool {
-    let is_step = |c: char| is_identifier_char(c) || matches!(c, '.' | ':');
-    let paths = text.split(|c| !is_step(c));
-    paths.into_iter().any(|path| {
-        let steps: Vec<&str> = path.split(['.', ':']).collect();
-        (steps.windows(2)).any(|pair| pair[1] == name && holders.contains(pair[0]))
     })
 }
 

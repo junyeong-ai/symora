@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+mod combined_uses;
 mod common;
 mod isolated_daemon;
 mod marked_uses;
@@ -131,6 +132,24 @@ impl Session {
             std::thread::sleep(Duration::from_secs(1));
         }
     }
+}
+
+/// The files that the hints of an answer name, of which it says that uses are not counted
+/// or that a line keeps a name.
+fn files_told(page: &Value) -> Vec<String> {
+    let hints = page["hints"].as_array().into_iter().flatten();
+    let told = hints
+        .filter_map(Value::as_str)
+        .filter(|hint| hint.contains("not counted") || hint.contains("keep the old name"));
+    let files = told.flat_map(|hint| {
+        let (_, files) = hint.split_once(": ").unwrap_or_else(|| panic!("{hint}"));
+        let files = files.split(". ").next().unwrap_or_default();
+        assert!(!files.ends_with(" more"), "{hint}");
+        files.split(", ")
+    });
+    files
+        .map(|file| file.split(':').next().unwrap_or_default().to_string())
+        .collect()
 }
 
 /// Fail where `server` does not run: each of these tests is asked for by name or
@@ -2659,6 +2678,64 @@ fn a_typescript_export_is_renamed_with_its_importers() {
         "import given, { kept, charge } from \"./a.js\";\ngiven();\nkept();\ncharge();\n"
     );
     assert_eq!(read("c.ts"), "export { charge as pay } from \"./a.js\";\n");
+}
+
+/// Hold what asks about each name of `uses` to counting every use of it or telling of its
+/// file: the references and a rename from the top of the repository, and the references
+/// from a directory of it that the uses lie outside of, where a rename is refused.
+fn assert_combined_uses(test: &str, uses: &combined_uses::Combined) {
+    let files: Vec<(&str, &str)> = (uses.files.iter())
+        .map(|(file, content)| (file.as_str(), content.as_str()))
+        .collect();
+    let repo = repository(&files);
+    // Git tracks what the directory holds and nothing around it yet.
+    let added = Command::new("git")
+        .args(["add", "lib"])
+        .current_dir(repo.path())
+        .status()
+        .expect("git");
+    assert!(added.success());
+    let top = Session::new(test, repo.path());
+    let within = Session::new(&format!("{test}_within"), &repo.path().join("lib"));
+    let mut silent = Vec::new();
+    for (name, users) in &uses.users {
+        let at = uses.place(name);
+        let refs = top.ask(&["refs", &format!("lib/{at}"), "--limit", "99"]);
+        let rename = top.ask(&["rename", &format!("lib/{at}"), "renamed", "--dry-run"]);
+        for (command, page) in [("refs", &refs), ("rename", &rename)] {
+            assert!(page.get("error").is_none(), "{command} of {name}: {page}");
+            let said = combined_uses::files_said(page);
+            let missed = users.iter().filter(|file| !said.contains(*file));
+            silent.extend(missed.map(|file| format!("{command} of `{name}`: {file}")));
+        }
+        let refs = within.ask(&["refs", &at]);
+        let told = refs["hints"].to_string();
+        let told = told.split(" file(s) elsewhere").next().unwrap_or_default();
+        let told = told.rsplit('"').next().and_then(|count| count.parse().ok());
+        if told.is_none_or(|told: usize| told < users.len()) {
+            silent.push(format!("refs of `{name}` within a directory: {refs}"));
+        }
+        let refused = within.ask(&["rename", &at, "renamed"]);
+        assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+    }
+    assert!(silent.is_empty(), "\n{}", silent.join("\n"));
+}
+
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_combined_use_is_answered_or_told_in_python() {
+    require("ty");
+    assert_combined_uses("combined_python", &combined_uses::Combined::python());
+}
+
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn every_combined_use_is_answered_or_told_in_typescript() {
+    require("tsc");
+    assert_combined_uses(
+        "combined_typescript",
+        &combined_uses::Combined::typescript(),
+    );
 }
 
 /// Hold one language's server to its sample (see [`marked_uses`]).
