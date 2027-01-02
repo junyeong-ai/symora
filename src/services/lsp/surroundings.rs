@@ -26,7 +26,7 @@ use crate::infra::spelled::Spelled;
 use crate::models::diagnostic::DiagnosticsReport;
 use crate::models::lsp::*;
 use crate::models::symbol::{Language, Location, Symbol};
-use crate::services::source_scan::scan;
+use crate::services::source_scan::scan_all;
 
 /// What the text of each file outside the root tells whatever symbol is asked about, and
 /// that of each below it where an object may come out through those.
@@ -121,7 +121,13 @@ impl SurroundingsLspService {
                 }
             }
             answer.left_out.retain(|part| !part.files.is_empty());
-            files.extend(self.may_use(&declared).await);
+            match self.may_use(&declared).await {
+                Ok(may_use) => files.extend(may_use),
+                Err(error) => {
+                    tracing::warn!("what is outside the root is not known: {error}");
+                    answer.indexing = Some(IndexingDegradation::TimedOut);
+                }
+            }
         }
         let mut left_out = std::mem::take(&mut answer.left_out);
         if !files.is_empty() {
@@ -136,15 +142,15 @@ impl SurroundingsLspService {
     }
 
     /// The files outside the root that may use what is declared at `at`.
-    async fn may_use(&self, at: &Location) -> Vec<PathBuf> {
+    async fn may_use(&self, at: &Location) -> Result<Vec<PathBuf>, LspError> {
         let Ok(content) = tokio::fs::read_to_string(&at.file).await else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(mut traces) = Traces::of(at, &content, &self.root) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let language = Language::from_path(&at.file);
-        let around = self.around_of(language).await;
+        let around = self.around_of(language).await?;
         let mut files: BTreeSet<&Arc<Path>> = (traces.imported.iter())
             .filter_map(|word| around.importing.get(word))
             .flatten()
@@ -158,24 +164,24 @@ impl SurroundingsLspService {
         let files: Vec<PathBuf> = files.map(|file| file.to_path_buf()).collect();
         let name = identifier_at(&content, (at.line, at.column)).unwrap_or_default();
         for called in std::mem::take(&mut traces.called) {
-            traces.called.extend(around.names_calling(called).await);
+            traces.called.extend(around.names_calling(called).await?);
         }
-        let mut files = files_matching(&files, move |text| traces.are_spelled_in(text)).await;
+        let mut files = files_matching(&files, move |text| traces.are_spelled_in(text)).await?;
         if language == Language::Python
             && let Ok(path) = WrittenPath::to(name, std::iter::once(at), &self.top).await
         {
             let writing = around.writing(&path).into_iter();
             let outside = writing.filter(|file| !file.starts_with(&self.root));
-            files.extend(path.written_in(outside.collect(), HashSet::new()).await);
+            files.extend(path.written_in(outside.collect(), HashSet::new()).await?);
         }
-        files
+        Ok(files)
     }
 
-    async fn around_of(&self, language: Language) -> Arc<Surroundings> {
+    async fn around_of(&self, language: Language) -> Result<Arc<Surroundings>, LspError> {
         let language = alike(language);
         let mut known = self.read.lock().await;
         if let Some(around) = known.get(&language) {
-            return Arc::clone(around);
+            return Ok(Arc::clone(around));
         }
         let is_python = language == Language::Python;
         let is_linked = is_linked(language);
@@ -190,17 +196,12 @@ impl SurroundingsLspService {
                 false => is_outside && is_python && is_read_by_programs(file),
             }
         });
-        let read = scan(
-            files,
-            u64::MAX,
-            crate::infra::deadline::current(),
-            move |around: &mut Surroundings, file, text| {
-                around.add(file, text, &root, language);
-            },
-        )
-        .await;
+        let read = scan_all(files, move |around: &mut Surroundings, file, text| {
+            around.add(file, text, &root, language);
+        })
+        .await?;
         let mut around = Surroundings::default();
-        for share in read.gathered {
+        for share in read {
             for (known, read) in [
                 (&mut around.importing, share.importing),
                 (&mut around.linked, share.linked),
@@ -214,7 +215,7 @@ impl SurroundingsLspService {
         }
         let around = Arc::new(around);
         known.insert(language, Arc::clone(&around));
-        around
+        Ok(around)
     }
 }
 
@@ -268,7 +269,7 @@ impl Surroundings {
     }
 
     /// The names by which a file may call what is `called`.
-    async fn names_calling(&self, called: String) -> BTreeSet<String> {
+    async fn names_calling(&self, called: String) -> Result<BTreeSet<String>, LspError> {
         let files = self.spelling(|spelled| spelled.may_hold(&called));
         names_calling(files, called).await
     }

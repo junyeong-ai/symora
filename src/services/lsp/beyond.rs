@@ -23,7 +23,7 @@ use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::{LspLocation, Range};
 use crate::models::lsp::{LeftOut, LeftOutCause, path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::{scan, spells_identifier};
+use crate::services::source_scan::{scan_all, spells_identifier};
 
 use super::aliases::uses_by_alias;
 use super::attributes::declared_as_one_with;
@@ -281,17 +281,13 @@ async fn spelling_unbuilt(
 ) -> Result<Vec<PathBuf>, LspError> {
     let language = declared.language();
     let name = declared.name.clone();
-    let scan = scan(
-        client.blind_spots(&name).await,
-        u64::MAX,
-        crate::infra::deadline::current(),
-        move |found: &mut Vec<_>, file, text| {
-            if spells_identifier(text, &name) {
-                found.push((file.to_path_buf(), unread_names(text, language, &name)));
-            }
-        },
-    )
-    .await;
+    let blind = client.blind_spots(&name).await;
+    let gather = move |found: &mut Vec<_>, file: &Path, text: &str| {
+        if spells_identifier(text, &name) {
+            found.push((file.to_path_buf(), unread_names(text, language, &name)));
+        }
+    };
+    let unbuilt = scan_all(blind, gather).await?;
     let mut converter = PositionConverter::new(client.position_encoding().await);
     let known: HashSet<(PathBuf, u32, u32)> = known
         .iter()
@@ -300,7 +296,7 @@ async fn spelling_unbuilt(
         .collect();
     let is_known = |at: &Location| known.contains(&(at.file.clone(), at.line, at.column));
     let mut files = Vec::new();
-    for (file, names) in scan.gathered.into_iter().flatten() {
+    for (file, names) in unbuilt.into_iter().flatten() {
         let mut is_unread = !names.in_macros.is_empty();
         let places = names.in_conditions.into_iter();
         let mut places =
@@ -344,7 +340,7 @@ async fn spelling_in_no_crate(
         .files;
     sources.retain(|file| !read.contains(file));
     let name = declared.name.clone();
-    let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await;
+    let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await?;
     let names = BTreeSet::from([declared.name.clone()]);
     let mut files = Vec::new();
     for file in client.in_no_crate(spelling).await? {

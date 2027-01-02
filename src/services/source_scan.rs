@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use tokio::time::Instant;
 
+use crate::error::LspError;
 use crate::infra::ast::is_identifier_char;
 
 /// What a scan gathered, and what kept it from the rest of the files.
@@ -88,6 +89,23 @@ pub async fn scan<A: Default + Send + 'static>(
     scan.unread.sort();
     scan.oversized.sort();
     scan
+}
+
+/// What `gather` makes of every one of `files`, whatever their size. An answer made of some
+/// of them alone would read as one made of all, so it is none where the command's time ran
+/// out first.
+pub async fn scan_all<A: Default + Send + 'static>(
+    files: Vec<PathBuf>,
+    gather: impl Fn(&mut A, &Path, &str) + Send + Sync + 'static,
+) -> Result<Vec<A>, LspError> {
+    let count = files.len();
+    let scan = scan(files, u64::MAX, crate::infra::deadline::current(), gather).await;
+    match scan.timed_out {
+        false => Ok(scan.gathered),
+        true => Err(LspError::timeout(format!(
+            "The time ran out while {count} source files were read"
+        ))),
+    }
 }
 
 /// Whether `name` occurs in `text` as a whole identifier: between characters
@@ -184,6 +202,9 @@ mod tests {
         )
         .await;
         assert!(scan.timed_out);
+        let all = scan_all(vec![PathBuf::from("a.rs")], |_: &mut Vec<u32>, _, _| {});
+        let all = crate::infra::deadline::scope(std::time::Duration::ZERO, all).await;
+        assert!(matches!(all, Err(LspError::Timeout(_))));
         assert_eq!(scan.gathered.iter().sum::<usize>(), 0);
     }
 }

@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use futures::StreamExt;
 use serde::Deserialize;
 
+use super::environment::Environment;
 use super::file_filter::FileFilter;
 
 pub const MANIFEST: &str = "Cargo.toml";
@@ -72,8 +73,8 @@ pub fn manifests(root: &Path) -> Vec<PathBuf> {
 }
 
 impl CargoWorkspaces {
-    /// The workspaces `manifests` belong to.
-    pub async fn read(root: &Path, manifests: Vec<PathBuf>) -> Self {
+    /// The workspaces `manifests` belong to, as `cargo` reads them in `environment`.
+    pub async fn read(root: &Path, manifests: Vec<PathBuf>, environment: &Environment) -> Self {
         let mut unread: Vec<PathBuf> = manifests.into_iter().map(canonical).collect();
         // A workspace's own manifest names its members, so it comes first.
         unread.sort_by_key(|manifest| (manifest.components().count(), manifest.clone()));
@@ -84,7 +85,7 @@ impl CargoWorkspaces {
             let level = unread.partition_point(|manifest| manifest.components().count() == depth);
             let asked: Vec<PathBuf> = unread.drain(..level).collect();
             let read: Vec<Option<CargoWorkspace>> = futures::stream::iter(asked)
-                .map(|manifest| read_workspace(root.to_path_buf(), manifest))
+                .map(|manifest| read_workspace(root, manifest, environment))
                 .buffered(CONCURRENT_READS)
                 .collect()
                 .await;
@@ -177,8 +178,14 @@ impl CargoWorkspace {
     }
 }
 
-async fn read_workspace(root: PathBuf, manifest: PathBuf) -> Option<CargoWorkspace> {
-    let output = tokio::process::Command::new("cargo")
+async fn read_workspace(
+    root: &Path,
+    manifest: PathBuf,
+    environment: &Environment,
+) -> Option<CargoWorkspace> {
+    let mut command = tokio::process::Command::new("cargo");
+    environment.give_to(command.as_std_mut());
+    let output = command
         .args([
             "metadata",
             "--no-deps",
@@ -314,7 +321,8 @@ mod tests {
         )
         .unwrap();
 
-        let workspaces = CargoWorkspaces::read(&root, manifests(&root)).await;
+        let workspaces =
+            CargoWorkspaces::read(&root, manifests(&root), &Environment::of_process()).await;
         let using = |file: &str| -> Vec<String> {
             workspaces
                 .using(&root.join(file))
@@ -326,6 +334,10 @@ mod tests {
                 .collect()
         };
         assert_eq!(workspaces.iter().count(), 4);
+        let path = ("PATH".to_string(), "/nonexistent".to_string());
+        let without_cargo = Environment::of_process().with([(&path.0, &path.1)]);
+        let unread = CargoWorkspaces::read(&root, manifests(&root), &without_cargo).await;
+        assert_eq!(unread.iter().count(), 0);
         assert_eq!(
             using("core/src/lib.rs"),
             ["", "tools/patched", "tools/through"]

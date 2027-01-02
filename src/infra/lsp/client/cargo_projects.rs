@@ -276,7 +276,7 @@ impl LspClient {
                 true => CargoWorkspaces::default(),
                 false => {
                     all.extend(found.iter().cloned());
-                    CargoWorkspaces::read(&self.root, all).await
+                    CargoWorkspaces::read(&self.root, all, &self.environment()).await
                 }
             };
             let mut current = Links {

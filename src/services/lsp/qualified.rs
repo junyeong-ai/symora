@@ -31,7 +31,7 @@ use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::uri_to_path;
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::{scan, spells_identifier};
+use crate::services::source_scan::{scan_all, spells_identifier};
 
 use super::attributes::{is_read_by_key, is_untyped, member_above, member_of};
 use super::beyond::{Beside, Declared, written_at};
@@ -93,7 +93,7 @@ pub(super) async fn uses_by_qualifier(
         None => false,
     };
     let called = match called_with(&content, place).filter(|_| is_python) {
-        Some(called) => names_calling(sources_spelling(client, [&called]).await, called).await,
+        Some(called) => names_calling(sources_spelling(client, [&called]).await, called).await?,
         None => BTreeSet::new(),
     };
     let files_by_name = Files::of(client, declared, owner, known, &called).await?;
@@ -114,7 +114,7 @@ pub(super) async fn uses_by_qualifier(
         source: &source,
         handing_on: Mutex::default(),
     };
-    let asked = question.names_in(&files_by_name).await;
+    let asked = question.names_in(&files_by_name).await?;
     for asked in asked.chunks(CONCURRENT_QUESTIONS) {
         let asking =
             (asked.iter()).map(|names| question.ask(names, files_by_name.relation(&names.file)));
@@ -125,7 +125,7 @@ pub(super) async fn uses_by_qualifier(
             }
         }
     }
-    for asked in (calls_given_by_value(client, &called).await).chunks(CONCURRENT_QUESTIONS) {
+    for asked in (calls_given_by_value(client, &called).await?).chunks(CONCURRENT_QUESTIONS) {
         let asking = (asked.iter()).map(|(file, calls)| question.may_be_given_in(file, calls));
         let asked = asked.iter().zip(try_join_all(asking).await?);
         let given = asked.filter(|(_, is_given)| *is_given);
@@ -266,7 +266,7 @@ struct Found {
 
 impl Question<'_> {
     /// Those in each of `files` that has any.
-    async fn names_in(&self, files: &Files) -> Vec<NamesIn> {
+    async fn names_in(&self, files: &Files) -> Result<Vec<NamesIn>, LspError> {
         let (name, owner, is_keyed) = (self.declared.name.clone(), self.owner, self.is_keyed);
         let (known, called) = (Arc::clone(&self.known), self.called.clone());
         let direct = files.related.clone();
@@ -302,15 +302,13 @@ impl Question<'_> {
                 called,
             })
         };
-        let scan = scan(
+        let found = scan_all(
             files.may_use.iter().cloned().collect(),
-            u64::MAX,
-            crate::infra::deadline::current(),
             move |found: &mut Vec<NamesIn>, file, text| found.extend(names_in(file, text)),
         );
-        let mut found: Vec<NamesIn> = scan.await.gathered.into_iter().flatten().collect();
+        let mut found: Vec<NamesIn> = found.await?.into_iter().flatten().collect();
         found.sort_by(|one, other| one.file.cmp(&other.file));
-        found
+        Ok(found)
     }
 
     async fn ask(&self, asked: &NamesIn, relation: Relation) -> Result<Found, LspError> {
@@ -542,16 +540,14 @@ impl Question<'_> {
 pub(super) async fn names_calling(
     files: impl IntoIterator<Item = PathBuf>,
     called: String,
-) -> BTreeSet<String> {
+) -> Result<BTreeSet<String>, LspError> {
     let name = called.clone();
-    let stand_ins = scan(
+    let stand_ins = scan_all(
         files.into_iter().collect(),
-        u64::MAX,
-        crate::infra::deadline::current(),
         move |found: &mut Vec<String>, _, text| found.extend(stand_ins_for(text, &name)),
     );
-    let stand_ins = stand_ins.await.gathered.into_iter().flatten();
-    stand_ins.chain([called]).collect()
+    let stand_ins = stand_ins.await?.into_iter().flatten();
+    Ok(stand_ins.chain([called]).collect())
 }
 
 /// The Python files that may spell one of `names`.
@@ -571,12 +567,10 @@ async fn sources_spelling(
 async fn calls_given_by_value(
     client: &LspClient,
     called: &BTreeSet<String>,
-) -> Vec<(PathBuf, Vec<QualifiedName>)> {
+) -> Result<Vec<(PathBuf, Vec<QualifiedName>)>, LspError> {
     let names = called.clone();
-    let calls = scan(
+    let calls = scan_all(
         sources_spelling(client, called).await.into_iter().collect(),
-        u64::MAX,
-        crate::infra::deadline::current(),
         move |found: &mut Vec<_>, file, text| {
             let calls = keywords_given_by_value(text, &names);
             if !calls.is_empty() {
@@ -584,9 +578,9 @@ async fn calls_given_by_value(
             }
         },
     );
-    let mut calls: Vec<_> = calls.await.gathered.into_iter().flatten().collect();
+    let mut calls: Vec<_> = calls.await?.into_iter().flatten().collect();
     calls.sort_by(|(one, _), (other, _)| one.cmp(other));
-    calls
+    Ok(calls)
 }
 
 /// The declarations that `name`, spelled `spelled`, may be of: one for each thing

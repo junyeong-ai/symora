@@ -28,7 +28,7 @@ use crate::infra::lsp::protocol::{LspLocation, Position, PositionEncoding};
 use crate::infra::lsp::{LspClient, PackageImport, ProjectScope, WorkspacePackage};
 use crate::models::lsp::{IndexingDegradation, LeftOut, LeftOutCause, path_to_uri, uri_to_path};
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::{scan, spells_identifier};
+use crate::services::source_scan::{scan_all, spells_identifier};
 use crate::services::symbols::NameWords;
 
 use super::converters::convert_location;
@@ -93,7 +93,7 @@ pub(super) async fn give_uses(
             let sources = FileFilter::for_paths(client.root(), given.left_out)
                 .discover_files(client.language().extensions())
                 .files;
-            files = files_matching(&sources, move |text| names.may_be_in(text)).await;
+            files = files_matching(&sources, move |text| names.may_be_in(text)).await?;
         }
         return Ok(GivenUses {
             waited: given.waited,
@@ -119,7 +119,7 @@ pub(super) async fn give_uses(
             break;
         }
         let spells = move |text: &str| unseen.iter().any(|name| spells_identifier(text, name));
-        let spelling = files_matching(&beyond, spells).await;
+        let spelling = files_matching(&beyond, spells).await?;
         if !loader.load(spelling).await? {
             break;
         }
@@ -157,12 +157,12 @@ pub(super) async fn hold_declarations(
         let sources = FileFilter::for_paths(client.root(), unlinked)
             .discover_files(Language::Rust.extensions())
             .files;
-        let spelling = files_matching(&sources, spells).await;
+        let spelling = files_matching(&sources, spells).await?;
         return Ok((!spelling.is_empty()).then_some(IndexingDegradation::Partial));
     }
     let beyond = client.hold_projects().await?;
     let mut loader = Loader::new(client, max_file_size);
-    let spelling = files_matching(&beyond, spells).await;
+    let spelling = files_matching(&beyond, spells).await?;
     loader.load(spelling).await?;
     let is_short = !loader.shortfall().await.is_empty();
     Ok(is_short.then_some(IndexingDegradation::Partial))
@@ -181,21 +181,15 @@ fn not_given(files: Vec<PathBuf>) -> Vec<LeftOut> {
 pub(super) async fn files_matching(
     files: &[PathBuf],
     matches: impl Fn(&str) -> bool + Send + Sync + 'static,
-) -> Vec<PathBuf> {
-    let scan = scan(
-        files.to_vec(),
-        u64::MAX,
-        crate::infra::deadline::current(),
-        move |matching: &mut Vec<PathBuf>, file, text| {
-            if matches(text) {
-                matching.push(file.to_path_buf());
-            }
-        },
-    )
-    .await;
-    let mut matching: Vec<PathBuf> = scan.gathered.into_iter().flatten().collect();
+) -> Result<Vec<PathBuf>, LspError> {
+    let gather = move |matching: &mut Vec<PathBuf>, file: &Path, text: &str| {
+        if matches(text) {
+            matching.push(file.to_path_buf());
+        }
+    };
+    let mut matching = scan_all(files.to_vec(), gather).await?.concat();
     matching.sort();
-    matching
+    Ok(matching)
 }
 
 /// An import of a workspace package that does not lead to its source.

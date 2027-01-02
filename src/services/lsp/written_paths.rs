@@ -12,7 +12,7 @@ use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::{LeftOut, LeftOutCause};
 use crate::models::symbol::{Language, Location};
-use crate::services::source_scan::scan;
+use crate::services::source_scan::scan_all;
 
 use super::beyond::Declared;
 use super::converters::convert_location;
@@ -64,7 +64,7 @@ impl WrittenPath {
         self,
         files: BTreeSet<PathBuf>,
         counted: HashSet<(PathBuf, u32, u32)>,
-    ) -> Vec<PathBuf> {
+    ) -> Result<Vec<PathBuf>, LspError> {
         let Self { name, holders } = self;
         let quoted = ['"', '\''].map(|quote| format!("{quote}{name}{quote}"));
         let writes = move |file: &Path, text: &str| {
@@ -77,19 +77,17 @@ impl WrittenPath {
                 && PythonModule::read(text)
                     .is_some_and(|module| module.writes_path(&name, &holders, is_counted))
         };
-        let scan = scan(
+        let writing = scan_all(
             files.into_iter().collect(),
-            u64::MAX,
-            crate::infra::deadline::current(),
             move |found: &mut Vec<PathBuf>, file, text| {
                 if writes(file, text) {
                     found.push(file.to_path_buf());
                 }
             },
         );
-        let mut files: Vec<PathBuf> = scan.await.gathered.into_iter().flatten().collect();
+        let mut files: Vec<PathBuf> = writing.await?.concat();
         files.sort();
-        files
+        Ok(files)
     }
 }
 
@@ -111,7 +109,7 @@ pub(super) async fn writing_path(
     let mut converter = PositionConverter::new(client.position_encoding().await);
     let known = (known.iter()).map(|at| convert_location(at, &mut converter));
     let counted = known.map(|at| (at.file, at.line, at.column)).collect();
-    let files = path.written_in(spelling, counted).await;
+    let files = path.written_in(spelling, counted).await?;
     Ok((!files.is_empty()).then_some(LeftOut {
         files,
         cause: LeftOutCause::Written,

@@ -49,7 +49,7 @@ pub(super) async fn uses_of_specializations(
     let name = declared.name.clone();
     let may_declare = move |text: &str| text.contains("template") && spells_identifier(text, &name);
     let mut declaring = Vec::new();
-    for file in files_matching(&sources, may_declare).await {
+    for file in files_matching(&sources, may_declare).await? {
         if let Ok(content) = tokio::fs::read_to_string(&file).await {
             let declarations = template_declarations(&content, &declared.name);
             declaring.push((file, content, declarations));

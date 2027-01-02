@@ -60,7 +60,7 @@ pub(super) async fn elsewhere(
     let by_crate = client.answers_for_one_crate().await;
     let spelling = match by_crate {
         true => in_crates(client, &declared.file, name).await?,
-        false if client.answers_for_one_build().await => in_builds(client, name).await,
+        false if client.answers_for_one_build().await => in_builds(client, name).await?,
         false => Vec::new(),
     };
     let mut counted = files_of(answered);
@@ -108,7 +108,7 @@ pub(super) async fn implementing_in_other_builds(
         Some(GoInterface::Method(method)) => (method, false),
         None => return Ok(found),
     };
-    for file in in_builds(client, &method).await {
+    for file in in_builds(client, &method).await? {
         let Ok(content) = tokio::fs::read_to_string(&file).await else {
             continue;
         };
@@ -154,11 +154,11 @@ async fn in_crates(
         .discover_files(Language::Rust.extensions())
         .files;
     let name = name.to_string();
-    Ok(files_matching(&sources, move |text| spells_identifier(text, &name)).await)
+    files_matching(&sources, move |text| spells_identifier(text, &name)).await
 }
 
 /// The files that spell `name` and that not every build takes in.
-async fn in_builds(client: &LspClient, name: &str) -> Vec<PathBuf> {
+async fn in_builds(client: &LspClient, name: &str) -> Result<Vec<PathBuf>, LspError> {
     let constrained = client.blind_spots(name).await;
     let name = name.to_string();
     files_matching(&constrained, move |text| spells_identifier(text, &name)).await

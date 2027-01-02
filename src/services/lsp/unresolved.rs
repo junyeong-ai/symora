@@ -50,7 +50,7 @@ pub(super) async fn importing_unresolved(
     let mut files = (client.importing(&traces.imported, &traces.spelled)).await;
     files.retain(|file| file != module && !known.contains(file));
     let imported = traces.imported.clone();
-    let files = files_matching(&files, move |text| traces.are_spelled_in(text)).await;
+    let files = files_matching(&files, move |text| traces.are_spelled_in(text)).await?;
 
     // What a name leads to is the same for every file of a directory.
     let mut imports: BTreeMap<(String, PathBuf), Vec<Import>> = BTreeMap::new();

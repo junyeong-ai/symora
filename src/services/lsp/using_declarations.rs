@@ -57,7 +57,7 @@ pub(super) async fn uses_by_using(
             .discover_files(Language::Cpp.extensions())
             .files;
         let name = declared.name.clone();
-        let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await;
+        let spelling = files_matching(&sources, move |text| spells_identifier(text, &name)).await?;
         files.extend(spelling.into_iter().filter(|file| !bringing.contains(file)));
         found.unread = files.split_off(files.len().min(bringing.len() + MAX_INCLUDING));
     }
