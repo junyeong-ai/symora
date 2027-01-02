@@ -35,6 +35,19 @@ pub fn import_aliases(
         .collect()
 }
 
+/// Whether what stands at a position is a name that an import gives: `t` in `from core
+/// import total as t`.
+pub fn is_alias_at(content: &str, language: Language, (line, column): (u32, u32)) -> bool {
+    let tree = parse(content, language);
+    let at = LineStarts::new(content).byte(line, column);
+    let name = (tree.as_ref().zip(at))
+        .and_then(|(tree, at)| tree.root_node().named_descendant_for_byte_range(at, at + 1));
+    name.is_some_and(|name| {
+        name.parent()
+            .is_some_and(|import| import.child_by_field_name("alias") == Some(name))
+    })
+}
+
 /// Whether the word `as` comes after the name `text` starts with, past comments
 /// and line ends. Most names are imported without, which spares parsing a file.
 fn may_be_renamed(text: &str) -> bool {
@@ -103,6 +116,9 @@ total as_
                 ("total".to_string(), 6, 34),
             ]
         );
+        let is_alias = |at| is_alias_at(python, Language::Python, at);
+        assert!(is_alias((1, 27)) && is_alias((6, 34)));
+        assert!(!is_alias((1, 18)) && !is_alias((3, 13)) && !is_alias((6, 25)));
         let rust = "\
 use core::total as t;
 pub use crate::{one::total as

@@ -1,16 +1,21 @@
 from __future__ import annotations
 from dataclasses import replace
 from functools import partial
+from operator import methodcaller
+from threading import Thread
 from typing import TYPE_CHECKING, cast, get_type_hints
 from pkg.core import AppError, Base, Color, Item, Point, Row, Saver, counter, deco, opened, pick, total  # =AppError =Base =Color =Item =deco =opened =pick =total =counter
 import pkg.core as pc
 if TYPE_CHECKING:
     from pkg.core import Item as Thing  # =Item
 
-half = partial(total, rate=1)  # =total ?rate
+half = partial(total, rate=1)  # =total =rate
+later(total, rate=1)  # =total ~rate
+Thread(target=total, args=([1],), kwargs={"rate": 1})  # =total =rate
 table = {"t": total}  # =total
 table["t"]([1])
 total([1], rate=2)  # =total =rate
+total([1], **{"rate": 2})  # =total =rate
 (lambda f=total: f([1]))()  # =total
 [total([n]) for n in range(2)]  # =total
 print(f"{total([1])} {total([2])!r}")  # =total
@@ -19,6 +24,10 @@ print(f"{total([1])} {total([2])!r}")  # =total
 @deco  # =deco
 def f(a: Item, b: "Item" = Item(1)) -> "list[Item]":  # =Item
     return [a, b]
+
+
+def later(job, *given, **options):
+    return job(*given, **options)
 
 
 def g(a: "Thing") -> Thing:  # @Item
@@ -45,6 +54,7 @@ with opened() as one:  # =opened
 m = it.cost  # =cost
 m()
 getattr(it, "cost")()  # =cost
+methodcaller("cost")(it)  # ~cost
 
 match it:
     case Item(price=p):  # =Item =price

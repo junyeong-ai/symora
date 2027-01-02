@@ -1,7 +1,7 @@
 from functools import partial
 import pkg
 
-half = partial(pkg.Item, price=1)  # =Item ~price
+half = partial(pkg.Item, price=1)  # =Item =price
 
 
 def untyped(thing):

@@ -19,7 +19,7 @@ pub use call_sites::called_names;
 pub use class_attributes::{ClassAttribute, DeclaredAs, attribute_at, attribute_of};
 pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, methods_named};
 pub use grammar::grammar;
-pub use import_aliases::import_aliases;
+pub use import_aliases::{import_aliases, is_alias_at};
 pub use line_starts::LineStarts;
 pub use module_exports::{module_export, name_given_to};
 pub use module_imports::{

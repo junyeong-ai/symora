@@ -112,6 +112,16 @@ impl<'a> PythonModule<'a> {
         found
     }
 
+    /// Whether what stands at a position is what an import takes, or a module it names.
+    pub fn is_imported_at(&self, (line, column): (u32, u32)) -> bool {
+        let at = LineStarts::new(self.content).byte(line, column);
+        let root = self.tree.root_node();
+        let name = at.and_then(|at| root.named_descendant_for_byte_range(at, at + 1));
+        std::iter::successors(name, Node::parent)
+            .take(4)
+            .any(|node| matches!(node.kind(), "import_statement" | "import_from_statement"))
+    }
+
     fn each_identifier(&self, mut visit: impl FnMut(Node<'_>)) {
         let mut pending = vec![self.tree.root_node()];
         while let Some(node) = pending.pop() {
@@ -206,18 +216,20 @@ impl<'a> PythonModule<'a> {
         repeated.collect()
     }
 
-    /// Where the text of each string that `is_wanted` starts.
-    pub fn strings(&self, is_wanted: impl Fn(&str) -> bool) -> Vec<(u32, u32)> {
+    /// Each string's text, and where it starts.
+    pub fn strings(&self) -> Vec<(&'a str, (u32, u32))> {
         let mut found = Vec::new();
         let mut pending = vec![self.tree.root_node()];
         while let Some(node) = pending.pop() {
-            if node.kind() == "string_content" && is_wanted(&self.content[node.byte_range()]) {
-                found.push(scalar_start(self.content, node));
+            if node.kind() == "string_content" {
+                found.push((
+                    &self.content[node.byte_range()],
+                    scalar_start(self.content, node),
+                ));
             }
             let mut cursor = node.walk();
             pending.extend(node.named_children(&mut cursor));
         }
-        found.sort();
         found
     }
 

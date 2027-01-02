@@ -19,6 +19,18 @@ const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
 /// builtins, `setattr` of `pytest`'s `monkeypatch` and `object` of `mock.patch`.
 const TAKES_AN_ATTRIBUTE: [&str; 5] = ["getattr", "hasattr", "setattr", "delattr", "object"];
 
+/// The functions of `operator` given the names of attributes of an object that comes
+/// later.
+const NAMES_AN_ATTRIBUTE: [&str; 2] = ["attrgetter", "methodcaller"];
+
+/// The functions that hand their keywords to the function they are given first: of
+/// `functools`, `concurrent.futures` and `asyncio`.
+const HANDS_KEYWORDS_ON: [&str; 4] = ["partial", "partialmethod", "submit", "to_thread"];
+
+/// The keywords by which a call is given those of a function it is to call, as a
+/// `Thread` and a `multiprocessing` pool are.
+const GIVES_KEYWORDS: [&str; 2] = ["kwargs", "kwds"];
+
 /// What holds a declaration, and so what it is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holder {
@@ -198,7 +210,7 @@ pub enum Through {
 pub enum Form {
     /// `order.total`, or `getattr(order, "total")`
     Attribute,
-    /// `Order(total=3)`
+    /// `Order(total=3)`, `Order(**{"total": 3})` or `partial(Order, total=3)`
     Keyword,
     /// `replace(order, total=3)`
     Change,
@@ -214,6 +226,9 @@ pub struct QualifiedName {
     pub through: Through,
     /// The last name of what it is reached through.
     pub by: Option<String>,
+    /// Of a keyword, the last names of what its call is given and is a method of: one
+    /// that is called in turn may be what takes it.
+    pub beside: Vec<String>,
 }
 
 /// How the name at a position is reached through something else; `None` where it
@@ -323,6 +338,7 @@ fn member_taken(content: &str, name: Node) -> Option<QualifiedName> {
         form: Form::Attribute,
         through: Through::Unnamed,
         by: None,
+        beside: Vec::new(),
     })
 }
 
@@ -340,20 +356,24 @@ fn is_member(name: Node) -> bool {
     name.kind() == "property_identifier" || name.parent().is_some_and(makes_a_member)
 }
 
-fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
+fn qualified<'t>(content: &str, name: Node<'t>) -> Option<QualifiedName> {
     if !matches!(name.kind(), "identifier" | "string_content") {
         return None;
     }
     let parent = name.parent()?;
     let is_field = |field| parent.child_by_field_name(field) == Some(name);
-    let called = |callee: Option<Node>| match callee {
-        Some(callee) => Through::Class(scalar_start(content, callee)),
-        None => Through::Unnamed,
+    let called_in = |node: Node<'t>| {
+        std::iter::successors(node.parent(), Node::parent).find(|node| node.kind() == "call")
     };
+    let mut call = None;
     let (form, through, by) = match parent.kind() {
         "attribute" if is_field("attribute") => {
             let object = parent.child_by_field_name("object")?;
             (Form::Attribute, through(content, object), last_name(object))
+        }
+        "string" if parent.parent()?.kind() == "pair" => {
+            let given = call.insert(called_in(parent)?);
+            keyword_in(content, parent, *given)?
         }
         "string" => {
             let arguments = parent
@@ -362,6 +382,15 @@ fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
             let callee = (arguments.parent()?)
                 .child_by_field_name("function")
                 .and_then(python_callee)?;
+            if NAMES_AN_ATTRIBUTE.contains(&&content[callee.byte_range()]) {
+                return Some(QualifiedName {
+                    at: scalar_start(content, name),
+                    form: Form::Attribute,
+                    through: Through::Unnamed,
+                    by: None,
+                    beside: Vec::new(),
+                });
+            }
             let object = parent.prev_named_sibling()?;
             let is_second = object.prev_named_sibling().is_none();
             if !is_second || !TAKES_AN_ATTRIBUTE.contains(&&content[callee.byte_range()]) {
@@ -375,30 +404,96 @@ fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
             (Form::Attribute, through(content, object), Some(object))
         }
         "keyword_argument" if is_field("name") => {
-            let call = std::iter::successors(parent.parent(), Node::parent)
-                .find(|node| node.kind() == "call")?;
-            match copied_by(content, call) {
-                Some(object) => (Form::Change, through(content, object), last_name(object)),
-                None => {
-                    let callee = call.child_by_field_name("function").and_then(python_callee);
-                    (Form::Keyword, called(callee), callee)
-                }
-            }
+            keyword_of(content, *call.insert(called_in(parent)?))
         }
         "keyword_pattern" if parent.named_child(0) == Some(name) => {
             let pattern = std::iter::successors(parent.parent(), Node::parent)
                 .find(|node| node.kind() == "class_pattern")?;
             let class = pattern.named_child(0).and_then(last_child);
-            (Form::Pattern, called(class), class)
+            (Form::Pattern, called_at(content, class), class)
         }
         _ => return None,
     };
+    let text = |node: Node| content[node.byte_range()].to_string();
     Some(QualifiedName {
         at: scalar_start(content, name),
         form,
         through,
-        by: by.map(|by| content[by.byte_range()].to_string()),
+        by: by.map(text),
+        beside: call.into_iter().flat_map(beside).map(text).collect(),
     })
+}
+
+/// What a keyword of `call` is of: of what the call copies, of the function it hands it
+/// to, or of what is called.
+fn keyword_of<'t>(content: &str, call: Node<'t>) -> (Form, Through, Option<Node<'t>>) {
+    if let Some(object) = copied_by(content, call) {
+        return (Form::Change, through(content, object), last_name(object));
+    }
+    let callee = call.child_by_field_name("function").and_then(python_callee);
+    let hands_on =
+        callee.is_some_and(|callee| HANDS_KEYWORDS_ON.contains(&&content[callee.byte_range()]));
+    let given = given_first(call)
+        .filter(|_| hands_on)
+        .and_then(python_callee);
+    let called = given.or(callee);
+    (Form::Keyword, called_at(content, called), called)
+}
+
+/// What the keyword is of that `string` names as a key of a dictionary which `call`
+/// takes its keywords from, or those of the function it is given; `None` where the
+/// dictionary is a value as any other.
+fn keyword_in<'t>(
+    content: &str,
+    string: Node,
+    call: Node<'t>,
+) -> Option<(Form, Through, Option<Node<'t>>)> {
+    let pair = string.parent()?;
+    let dictionary = pair.parent().filter(|node| node.kind() == "dictionary")?;
+    let given = dictionary.parent()?;
+    let is_of_call = given.parent().and_then(|arguments| arguments.parent()) == Some(call);
+    if !is_of_call || pair.child_by_field_name("key") != Some(string) {
+        return None;
+    }
+    let name_of = |argument: Node| {
+        let name = argument.child_by_field_name("name")?;
+        Some(&content[name.byte_range()])
+    };
+    match given.kind() {
+        "dictionary_splat" => Some(keyword_of(content, call)),
+        "keyword_argument" if GIVES_KEYWORDS.contains(&name_of(given)?) => {
+            let arguments = call.child_by_field_name("arguments")?;
+            let mut cursor = arguments.walk();
+            let target = (arguments.named_children(&mut cursor))
+                .find(|argument| name_of(*argument) == Some("target"))
+                .and_then(|target| target.child_by_field_name("value"));
+            let called = target.or_else(|| given_first(call)).and_then(python_callee);
+            Some((Form::Keyword, called_at(content, called), called))
+        }
+        _ => None,
+    }
+}
+
+fn called_at(content: &str, called: Option<Node>) -> Through {
+    called.map_or(Through::Unnamed, |called| {
+        Through::Class(scalar_start(content, called))
+    })
+}
+
+/// The last names of the arguments of `call` and of the object it calls a method of.
+fn beside(call: Node) -> Vec<Node> {
+    let function = call.child_by_field_name("function");
+    let object = function.and_then(|function| function.child_by_field_name("object"));
+    let mut names: Vec<Node> = object.and_then(last_name).into_iter().collect();
+    if let Some(arguments) = call.child_by_field_name("arguments") {
+        let mut cursor = arguments.walk();
+        let given = arguments.named_children(&mut cursor);
+        names.extend(given.filter_map(|argument| match argument.kind() {
+            "keyword_argument" => argument.child_by_field_name("value").and_then(last_name),
+            _ => last_name(argument),
+        }));
+    }
+    names
 }
 
 fn through(content: &str, object: Node) -> Through {
@@ -444,6 +539,11 @@ fn copied_by<'t>(content: &str, call: Node<'t>) -> Option<Node<'t>> {
     if !COPIES_WITH_CHANGES.contains(&&content[callee.byte_range()]) {
         return None;
     }
+    given_first(call)
+}
+
+/// The first argument of `call`, where it is given by its place.
+fn given_first(call: Node) -> Option<Node> {
     let arguments = call.child_by_field_name("arguments")?;
     let mut cursor = arguments.walk();
     let first = (arguments.named_children(&mut cursor)).find(|node| node.kind() != "comment");
@@ -690,6 +790,10 @@ match x:
 getattr(a.b, \"price\", None)
 mock.patch.object(C, 'price')
 getattr(\"price\", a, \"price\"); other(a, \"price\"); [a, \"price\"]
+partial(m.C, price=1); pool.submit(f(), price=1)
+f(1, **{\"price\": 1}); f({\"price\": 1}); f(**{\"a\": \"price\"}); f(a={\"price\": 1})
+Thread(target=m.g, kwargs={\"price\": 1}); apply(g, kwds={\"price\": 1})
+attrgetter(\"a\", 'price')
 ";
         let by = |name: &str| Some(name.to_string());
         let expected = [
@@ -709,8 +813,22 @@ getattr(\"price\", a, \"price\"); other(a, \"price\"); [a, \"price\"]
             (13, Attribute, Value((13, 20)), by("a")),
             (14, Attribute, Value((14, 11)), by("b")),
             (15, Attribute, Value((15, 19)), by("C")),
+            (17, Keyword, Class((17, 11)), by("C")),
+            (17, Keyword, Class((17, 29)), by("submit")),
+            (18, Keyword, Class((18, 1)), by("f")),
+            (19, Keyword, Class((19, 17)), by("g")),
+            (19, Keyword, Class((19, 48)), by("g")),
+            (20, Attribute, Unnamed, None),
         ];
         assert_eq!(reached(content), expected);
+    }
+
+    #[test]
+    fn what_a_call_is_given_may_be_what_takes_its_keywords() {
+        let content = "job.delay(m.f, g(1), *rest, price=1, key=h, **options)\nprice(price=1)\n";
+        let found = qualified_names(content, Language::Python, "price").into_iter();
+        let beside: Vec<Vec<String>> = found.map(|found| found.beside).collect();
+        assert_eq!(beside, [vec!["job", "f", "g", "h"], vec![]]);
     }
 
     /// The first parameter of a method is an instance of its class, and of a

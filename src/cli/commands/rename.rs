@@ -23,15 +23,17 @@ use crate::cli::{ErrorCode, LocationArg, OutputError, ParsedLocation};
 use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
-    Holder, PythonModule, WrittenName, attribute_at, can_hold_name, declared_in_package_too,
-    holder_of, identifier_at, imports_name, module_name,
+    Holder, PythonModule, QualifiedName, Through, WrittenName, attribute_at, can_hold_name,
+    declared_in_package_too, holder_of, identifier_at, imports_name, is_alias_at,
+    is_identifier_char, module_name, qualified_at, qualified_names,
 };
-use crate::infra::file_filter::FileFilter;
+use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
     RenameResult, TextEdit,
 };
 use crate::models::symbol::{Language, Location, Symbol, SymbolKind};
+use crate::services::lsp::LspService;
 use crate::services::lsp::helpers::ProjectSource;
 use crate::services::symbols::SymbolExtractor;
 
@@ -128,10 +130,11 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     match answer.data {
         None => ctx.print_error(
             OutputError::invalid(format!(
-                "No renameable symbol at {}:{}:{}",
+                "No renameable symbol at {}:{}:{}{}",
                 ctx.relative_path(&loc.file),
                 loc.line,
-                loc.column
+                loc.column,
+                declared_outside(app, &loc).await?
             ))
             .with_hint(
                 "Point at an identifier — `symora hover` or `symora def` at the position shows \
@@ -208,6 +211,19 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Where what is at `loc` is declared, if the project does not hold it, for the end of a
+/// sentence that says it is not renamed.
+async fn declared_outside(app: &App, loc: &ParsedLocation) -> Result<String> {
+    let named = app.lsp.goto_definition(&loc.file, loc.line, loc.column);
+    let outside = (named.await?.data)
+        .map(|named| named.location)
+        .filter(|at| !ProjectSource::of(app.root()).holds(&at.file));
+    Ok(outside.map_or_else(String::new, |at| {
+        let file = LocationOutput::from_location(&at, app.root()).file;
+        format!(": it is declared in {file}, which is no source of this project")
+    }))
 }
 
 /// A hint of the methods that implement a renamed Go interface method and keep
@@ -370,14 +386,36 @@ async fn whole_rename(
     let symbols = lsp.find_symbols(&loc.file, options.clone()).await?;
     let anchor = anchor_at(lsp, loc, &symbols, loc.line, loc.column, options).await?;
     let declared = Location::point(anchor.file, anchor.line, anchor.column);
+    if !renamed.edits(&declared) || !declared.file.starts_with(app.root()) {
+        let Some((alias, name)) = alias_among(app.root(), renamed, new_name) else {
+            let declaring = declaring_name(lsp, loc, &declared).await?;
+            if let Some(at) = declaring.filter(|at| at.file.starts_with(app.root()))
+                && let (answer, kept) = Box::pin(whole_rename(app, &at, new_name)).await?
+                && answer.data.is_some()
+            {
+                return Ok((answer, kept));
+            }
+            return Err(keeps_its_declaration(
+                app.root(),
+                loc,
+                &declared,
+                renamed,
+                new_name,
+            ));
+        };
+        add_uses_through_module(app, &alias, &name, new_name, renamed).await?;
+        add_strings(lsp, app.root(), renamed, new_name).await?;
+        let holders = [module_name(&alias.file)].into();
+        let kept = kept_in_text(app.root(), renamed, &name, &holders);
+        return Ok((answer, kept.into_iter().collect()));
+    }
     let content = std::fs::read_to_string(&declared.file)?;
     let at = (declared.line, declared.column);
     let Some(name) = identifier_at(&content, at) else {
         return Ok((answer, Vec::new()));
     };
-    // A name of its own that an import gives the symbol is renamed alone.
-    let family = match holder_of(&content, Language::Python, (declared.line, declared.column)) {
-        _ if !renamed.edits(&declared) => Family::default(),
+    let holder = holder_of(&content, Language::Python, at);
+    let family = match &holder {
         Some(Holder::Callable(function)) => {
             let at = Location::point(declared.file.clone(), function.line, function.column);
             let members = parameters_in_family(lsp, app.root(), &at, &function.name, name).await?;
@@ -406,11 +444,24 @@ async fn whole_rename(
         }
     }
     let mut kept = family.kept;
-    if renamed.edits(&declared) {
-        let files = std::iter::once(&declared).chain(&family.members);
-        let files: BTreeSet<&Path> = files.map(|at| at.file.as_path()).collect();
-        kept.extend(add_alternatives(app, files, name, new_name, renamed).await?);
-    }
+    let files = std::iter::once(&declared).chain(&family.members);
+    let files: BTreeSet<&Path> = files.map(|at| at.file.as_path()).collect();
+    kept.extend(add_alternatives(app, files, name, new_name, renamed).await?);
+    let places = add_strings(lsp, app.root(), renamed, new_name).await?;
+    kept.extend(kept_alternatives(app, renamed, &places, name, new_name).await?);
+    let holders = match holder {
+        Some(Holder::Class(_)) => {
+            classes_declaring(std::iter::once(&declared).chain(&family.members))?
+        }
+        Some(Holder::Module) => modules_holding(app.root(), renamed),
+        _ => BTreeSet::new(),
+    };
+    kept.extend(kept_in_text(app.root(), renamed, name, &holders));
+    Ok((answer, kept))
+}
+
+/// Where `renamed` writes `new_name`.
+fn places_of(renamed: &RenameResult, new_name: &str) -> Vec<Location> {
     let places = renamed.changes.iter().flat_map(|change| {
         let edits = (change.edits.iter()).filter(|edit| edit.new_text == new_name);
         edits.map(|edit| {
@@ -418,18 +469,199 @@ async fn whole_rename(
             Location::point(change.file.clone(), at.line + 1, at.character + 1)
         })
     });
-    let places: Vec<Location> = places.collect();
-    let exports = exports_of(lsp, app.root(), places.iter().cloned()).await?;
+    places.collect()
+}
+
+/// Add to `renamed` the edits of the strings that name what it renames, and return
+/// where it writes the name in code.
+async fn add_strings(
+    lsp: &dyn LspService,
+    root: &Path,
+    renamed: &mut RenameResult,
+    new_name: &str,
+) -> Result<Vec<Location>, LspError> {
+    let places = places_of(renamed, new_name);
+    let exports = exports_of(lsp, root, places.iter().cloned()).await?;
     let strings = exports.into_iter().chain(repeated_names(&places));
     for (file, name) in strings {
         write_over(renamed, file, &name, new_name);
     }
-    if renamed.edits(&declared) {
-        kept.extend(kept_alternatives(app, renamed, &places, name, new_name).await?);
-        let class = attribute_at(&content, at).map(|attribute| attribute.class.name);
-        kept.extend(kept_strings(app.root(), renamed, name, class));
+    Ok(places)
+}
+
+/// Where an import gives the name that `renamed` edits, and that name: `t` in `from core
+/// import total as t`, which is renamed alone.
+fn alias_among(root: &Path, renamed: &RenameResult, new_name: &str) -> Option<(Location, String)> {
+    let places = places_of(renamed, new_name).into_iter();
+    let mut own = places.filter(|place| place.file.starts_with(root));
+    own.find_map(|place| {
+        let content = std::fs::read_to_string(&place.file).ok()?;
+        let at = (place.line, place.column);
+        let name =
+            identifier_at(&content, at).filter(|_| is_alias_at(&content, Language::Python, at))?;
+        Some((place.clone(), name.to_string()))
+    })
+}
+
+/// Where to ask for a rename that ty (1.5.0) gives no declaration of when asked at `loc`:
+/// at the import that gives a module the name, for `shop.build` after `from .orders
+/// import make as build`, and else at what is `declared`, for the `total` that `from core
+/// import total as total` takes. `None` where that is `loc`.
+async fn declaring_name(
+    lsp: &dyn LspService,
+    loc: &ParsedLocation,
+    declared: &Location,
+) -> Result<Option<ParsedLocation>, LspError> {
+    let content = std::fs::read_to_string(&loc.file)?;
+    let at = (loc.line, loc.column);
+    let Some(name) = identifier_at(&content, at) else {
+        return Ok(None);
+    };
+    let placed = |file: PathBuf, (line, column)| ParsedLocation {
+        file,
+        line,
+        column,
+        ..loc.clone()
+    };
+    if let Some(taken) = qualified_at(&content, at) {
+        for module in modules_of(lsp, &loc.file, &taken).await? {
+            let content = std::fs::read_to_string(&module)?;
+            let place = PythonModule::read(&content).and_then(|module| module.place_of(name));
+            if let Some(at) = place.filter(|at| is_alias_at(&content, Language::Python, *at)) {
+                return Ok(Some(placed(module, at)));
+            }
+        }
     }
-    Ok((answer, kept))
+    let content = std::fs::read_to_string(&declared.file)?;
+    let at = (declared.line, declared.column);
+    let is_loc = declared.covers(&loc.file, loc.line, loc.column);
+    let is_named = identifier_at(&content, at) == Some(name) && !is_loc;
+    Ok(is_named.then(|| placed(declared.file.clone(), at)))
+}
+
+/// The files of the modules that `taken`, in `file`, may be taken of: after `import shop`
+/// and `import shop.orders` the server leads from `shop` to both.
+async fn modules_of(
+    lsp: &dyn LspService,
+    file: &Path,
+    taken: &QualifiedName,
+) -> Result<Vec<PathBuf>, LspError> {
+    let Through::Value((line, column)) = taken.through else {
+        return Ok(Vec::new());
+    };
+    let named = lsp.goto_definition(file, line, column).await?.data;
+    let places = named.into_iter().flat_map(|named| named.candidates);
+    let modules = places.filter(|at| (at.line, at.column) == (1, 1));
+    Ok(modules.map(|at| at.file).collect())
+}
+
+/// Add to `renamed` the edits of the places that take `name` of the module to which the
+/// import at `alias` gives it ([`alias_through_module`]).
+async fn add_uses_through_module(
+    app: &App,
+    alias: &Location,
+    name: &str,
+    new_name: &str,
+    renamed: &mut RenameResult,
+) -> Result<(), LspError> {
+    let content = std::fs::read_to_string(&alias.file)?;
+    let place = PythonModule::read(&content).and_then(|module| module.place_of(name));
+    if place != Some((alias.line, alias.column)) {
+        return Ok(());
+    }
+    let files = FileFilter::new(app.root())
+        .discover_files(Language::Python.extensions())
+        .files;
+    let shares = crate::infra::in_shares(&files, |share| {
+        let taken = share.flat_map(|file| {
+            let content = std::fs::read_to_string(file).unwrap_or_default();
+            let taken = qualified_names(&content, Language::Python, name).into_iter();
+            taken.map(move |taken| (file.clone(), taken))
+        });
+        taken.collect::<Vec<_>>()
+    });
+    let taken: Vec<(PathBuf, QualifiedName)> = shares.into_iter().flatten().collect();
+    let modules: Vec<_> = futures::stream::iter(&taken)
+        .map(|(file, taken)| modules_of(app.lsp.as_ref(), file, taken))
+        .buffered(SERVER_QUERY_CONCURRENCY)
+        .try_collect()
+        .await?;
+    for ((file, taken), modules) in taken.iter().zip(modules) {
+        let (line, column) = taken.at;
+        let at = Location::point(file.clone(), line, column);
+        if modules.contains(&alias.file) && !renamed.edits(&at) {
+            let name = WrittenName {
+                name: name.to_string(),
+                line,
+                column,
+            };
+            write_over(renamed, at.file, &name, new_name);
+        }
+    }
+    Ok(())
+}
+
+/// The refusal of a rename that edits what uses a name and not what declares it: a module,
+/// which its file names, or what lies outside the project. ty (1.5.0) renames both.
+fn keeps_its_declaration(
+    root: &Path,
+    loc: &ParsedLocation,
+    declared: &Location,
+    renamed: &RenameResult,
+    new_name: &str,
+) -> LspError {
+    let content = std::fs::read_to_string(&loc.file).unwrap_or_default();
+    let name = identifier_at(&content, (loc.line, loc.column)).unwrap_or_default();
+    let file = LocationOutput::from_location(declared, root).file;
+    let is_imported = places_of(renamed, new_name).iter().any(|place| {
+        let content = std::fs::read_to_string(&place.file).unwrap_or_default();
+        PythonModule::read(&content)
+            .is_some_and(|module| module.is_imported_at((place.line, place.column)))
+    });
+    let why = match (declared.line, declared.column) {
+        (1, 1) => format!(
+            "`{name}` is the module {file} and takes its name from the file, so a rename of its \
+             uses alone would break them."
+        ),
+        _ => format!(
+            "`{name}` is declared in {file}, which the rename does not edit, so its uses would \
+             not find it."
+        ),
+    };
+    let instead = match is_imported {
+        true => format!(
+            " To call it `{new_name}` in one file, have its import say `as {new_name}` and edit \
+             its uses there."
+        ),
+        false => String::new(),
+    };
+    LspError::UnsupportedEdit(format!("{why}{instead} Nothing was changed"))
+}
+
+/// The names of the classes that declare the attributes `declared`.
+fn classes_declaring<'a>(
+    declared: impl Iterator<Item = &'a Location>,
+) -> Result<BTreeSet<String>, LspError> {
+    let mut classes = BTreeSet::new();
+    for at in declared {
+        let content = std::fs::read_to_string(&at.file)?;
+        let attribute = attribute_at(&content, (at.line, at.column));
+        classes.extend(attribute.map(|attribute| attribute.class.name));
+    }
+    Ok(classes)
+}
+
+/// The names of the modules that an edit shows to hold a global, and of the packages
+/// above them.
+fn modules_holding(root: &Path, renamed: &RenameResult) -> BTreeSet<String> {
+    let mut modules = BTreeSet::new();
+    for file in renamed.changes.iter().map(|change| &change.file) {
+        let within = file.strip_prefix(root).unwrap_or(file);
+        let packages = within.parent().into_iter().flat_map(Path::components);
+        modules.extend(packages.map(|name| name.as_os_str().to_string_lossy().into_owned()));
+        modules.insert(module_name(file));
+    }
+    modules
 }
 
 /// The strings that give what is declared at one of `places` its name once more.
@@ -447,61 +679,88 @@ fn repeated_names(places: &[Location]) -> Vec<(PathBuf, WrittenName)> {
     repeated
 }
 
-/// A hint of the strings that keep the old name and may stand for what was renamed:
-/// one that is the name, in a file that is edited, and one that ends a path to it
-/// through its `class` or a module that holds it, as `"shop.orders.make"` in `patch`.
-/// What the program does with a string is not known.
-fn kept_strings(
+/// The extensions of what is written for a reader and no program.
+const DOCUMENTS: [&str; 6] = ["md", "markdown", "mdx", "rst", "adoc", "txt"];
+
+/// A hint of the text that keeps the old name and may stand for what was renamed: a
+/// string that is the name in a file that is edited, and a path that comes to it from
+/// one of `holders`, as `shop.orders:Order.make` in `patch`, in `pyproject.toml` or in a
+/// Dockerfile. What a program does with text is not known.
+fn kept_in_text(
     root: &Path,
     renamed: &RenameResult,
     old_name: &str,
-    class: Option<String>,
+    holders: &BTreeSet<String>,
 ) -> Option<String> {
     let edited: BTreeSet<&Path> = (renamed.changes.iter())
         .map(|change| change.file.as_path())
         .collect();
-    let mut holders: BTreeSet<String> = edited.iter().map(|file| module_name(file)).collect();
-    holders.extend(class);
-    let strings_of = |file: &Path| {
+    let lines_of = |file: &Path| {
         let content = std::fs::read_to_string(file).unwrap_or_default();
-        let may_name = ['"', '\''].map(|quote| content.contains(&format!("{old_name}{quote}")));
-        let module = (may_name.contains(&true)).then(|| PythonModule::read(&content))??;
-        let strings = module.strings(|text| {
-            text.strip_suffix(old_name).is_some_and(|path| {
-                let holder = path
-                    .strip_suffix('.')
-                    .and_then(|path| path.rsplit('.').next());
-                path.is_empty() && edited.contains(file)
-                    || holder.is_some_and(|holder| holders.contains(holder))
-            })
-        });
-        let places = strings
-            .into_iter()
-            .map(|(line, column)| Location::point(file.to_path_buf(), line, column));
-        Some(places.filter(|at| !renamed.edits(at)).collect::<Vec<_>>())
+        let mut lines = BTreeSet::new();
+        if !content.contains(old_name) {
+            return lines;
+        }
+        let paths_in = |text: &str, first: u32| {
+            let lines = text.lines().zip(first..);
+            let named = lines.filter(|(line, _)| leads_to(line, old_name, holders));
+            named.map(|(_, line)| line).collect::<Vec<u32>>()
+        };
+        if Language::from_path(file) != Language::Python {
+            lines.extend(paths_in(&content, 1));
+            return lines;
+        }
+        let module = PythonModule::read(&content);
+        for (text, at) in module.iter().flat_map(PythonModule::strings) {
+            if text == old_name {
+                let is_kept = edited.contains(file)
+                    && !renamed.edits(&Location::point(file.to_path_buf(), at.0, at.1));
+                lines.extend(is_kept.then_some(at.0));
+            } else {
+                lines.extend(paths_in(text, at.0));
+            }
+        }
+        lines
     };
-    let files = FileFilter::new(root)
-        .discover_files(Language::Python.extensions())
-        .files;
+    let files = FileFilter::new(root).discover_files(&[]).files;
     let shares = crate::infra::in_shares(&files, |share| {
         share
-            .filter_map(|file| strings_of(file))
-            .flatten()
+            .flat_map(|file| {
+                lines_of(file)
+                    .into_iter()
+                    .map(move |line| (file.clone(), line))
+            })
             .collect::<Vec<_>>()
     });
-    let mut kept: Vec<Location> = shares.into_iter().flatten().collect();
-    kept.sort_by(|one, other| (&one.file, one.line).cmp(&(&other.file, other.line)));
-    let shown = kept.iter().map(|at| {
-        let at = LocationOutput::from_location(at, root);
-        format!("{}:{}", at.file, at.line)
+    let mut kept: Vec<(PathBuf, u32)> = shares.into_iter().flatten().collect();
+    // What a program reads comes before what only tells of it.
+    let is_document = |file: &Path| has_extension(file, &DOCUMENTS);
+    kept.sort_by(|(one, at), (other, beside)| {
+        (is_document(one), one, at).cmp(&(is_document(other), other, beside))
+    });
+    let shown = kept.iter().map(|(file, line)| {
+        let file = LocationOutput::from_path(file, *line, 1, root).file;
+        format!("{file}:{line}")
     });
     let shown: Vec<String> = shown.collect();
     (!shown.is_empty()).then(|| {
         format!(
-            "{} string(s) keep the old name: {}. Edit those that stand for what was renamed",
+            "{} line(s) keep the old name in a string or outside the code: {}. Edit those that \
+             stand for what was renamed",
             shown.len(),
             name_to_look_at(&shown)
         )
+    })
+}
+
+/// Whether `text` writes a path, its steps apart by `.` or `:`, that comes to `name` from
+/// one of `holders`.
+fn leads_to(text: &str, name: &str, holders: &BTreeSet<String>) -> bool {
+    let is_step = |c: char| is_identifier_char(c) || matches!(c, '.' | ':');
+    let paths = text.split(|c| !is_step(c));
+    paths.into_iter().any(|path| {
+        let steps: Vec<&str> = path.split(['.', ':']).collect();
+        (steps.windows(2)).any(|pair| pair[1] == name && holders.contains(pair[0]))
     })
 }
 

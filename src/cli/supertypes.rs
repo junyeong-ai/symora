@@ -29,7 +29,7 @@ use crate::cli::response::disclosure::name_some;
 use crate::cli::utils::{find_named_at_position, shell_arg};
 use crate::error::LspError;
 use crate::infra::ast::{
-    NamedSupertypes, PythonProtocol, attribute_at, attribute_of, python_protocols,
+    NamedSupertypes, PythonProtocol, attribute_at, attribute_of, identifier_at, python_protocols,
     supertypes_of_member, supertypes_of_type,
 };
 use crate::infra::file_filter::FileFilter;
@@ -151,6 +151,19 @@ impl Protocols {
 /// subclass's overrides it.
 pub(crate) fn is_private_to_its_class(language: Language, name: &str) -> bool {
     language == Language::Python && name.starts_with("__") && !name.ends_with("__")
+}
+
+/// Whether what is at `at` is one of the functions of `typing` that stand as a class's
+/// base and give it nothing to override.
+fn declares_no_member(at: &Location) -> bool {
+    let is_typing = ["typing.py", "typing_extensions.py"]
+        .iter()
+        .any(|module| at.file.ends_with(module));
+    is_typing
+        && std::fs::read_to_string(&at.file).is_ok_and(|content| {
+            identifier_at(&content, (at.line, at.column))
+                .is_some_and(|name| matches!(name, "NamedTuple" | "TypedDict"))
+        })
 }
 
 /// Where `class` declares the member `name` itself. The server lists none that a
@@ -308,6 +321,7 @@ impl<'a> Supertypes<'a> {
                 // A name can be given to something else before its type is
                 // declared, as `enum.py` gives `Enum` to `None`.
                 let mut supertype = None;
+                let mut is_memberless = false;
                 for at in named.iter().flat_map(|definition| &definition.candidates) {
                     let symbols = self.lsp.find_symbols(&at.file, options()).await?;
                     supertype = find_named_at_position(&symbols, at.line, at.column)
@@ -316,6 +330,10 @@ impl<'a> Supertypes<'a> {
                     if supertype.is_some() {
                         break;
                     }
+                    is_memberless |= language == Language::Python && declares_no_member(at);
+                }
+                if supertype.is_none() && is_memberless {
+                    continue;
                 }
                 let Some(supertype) = supertype else {
                     unread.get_or_insert_with(|| {

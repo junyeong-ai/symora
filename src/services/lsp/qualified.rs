@@ -302,8 +302,14 @@ impl Question<'_> {
         name: &QualifiedName,
     ) -> Result<Reached, LspError> {
         let client = self.client;
-        let makes_one = self.owner == Owner::Class || self.by == Some("__init__");
-        let may_be_handed_on = name.form == Form::Keyword && makes_one;
+        // A call may make one of its class, or call the function it is given.
+        let may_take_it = self.owner == Owner::Class
+            || self.by == Some("__init__")
+            || name
+                .beside
+                .iter()
+                .any(|given| Some(given.as_str()) == self.by);
+        let may_be_handed_on = name.form == Form::Keyword && may_take_it;
         let named = named_by_server(client, DEFINITION, file, content, name.at).await?;
         if let Some(named) = named.first()
             && !(may_be_handed_on && is_of_a_class(named).await?)
@@ -401,8 +407,8 @@ async fn is_of_a_class(at: &Location) -> Result<bool, LspError> {
     Ok(matches!(holder, Some(Holder::Class(_))))
 }
 
-/// Whether what is called `through` may hand a keyword it does not name to a class it
-/// makes an instance of: it takes any, or is not known. Of the builtins `dict`, its
+/// Whether what is called `through` may hand a keyword it does not name to what it calls
+/// in turn: it takes any, or is not known. Of the builtins `dict`, its
 /// `update` and `str.format` take any, and hand them to none.
 async fn hands_on(
     client: &LspClient,

@@ -906,30 +906,142 @@ fn a_python_member_a_renamed_use_may_run_as_well_is_told() {
     assert!(alone.contains("symora rename -- 'a.py:23:9'"), "{alone}");
 }
 
-/// What reads an attribute by a string made elsewhere cannot be told, so a rename says
-/// where its name stays as one: alone in a file it edits, or at the end of a path.
+/// What a program does with text cannot be told, so a rename says where the old name
+/// stays as it: alone in a file it edits, or in a path that comes to it, wherever the
+/// project writes one.
 #[test]
 #[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_string_that_keeps_the_old_name_of_a_python_rename_is_told() {
+fn text_that_keeps_the_old_name_of_a_python_rename_is_told() {
     require("ty");
     let repo = repository(&[
         (
             "node.py",
-            "class Node:\n    fields = (\"left\", \"right\")\n    left: int = 1\n",
+            "class Node:\n    fields = (\"left\", \"right\")\n    left: int = 1\n\n\n\
+             def main(): ...\n",
         ),
         ("other.py", "sides = [\"left\"]\n"),
         (
             "test_node.py",
-            "patch(\"node.Node.left\", 2)\npatch(\"other.left\", 2)\n",
+            "patch(\"node.Node.left\", 2)\npatch(\"other.left\", 2)\nrun(\"node:Node.left.real\")\n",
+        ),
+        ("README.md", "`Node.left` is a side, and left is left.\n"),
+        (
+            "pyproject.toml",
+            "[project.scripts]\nnode = \"node:main\"\nmain = \"other:main\"\n",
+        ),
+        (
+            "Dockerfile",
+            "FROM scratch\nCMD [\"uvicorn\", \"node:main\"]\n",
         ),
     ]);
-    let session = Session::new("a_string_that_keeps_the_old_name", repo.path());
-    let page = session.ask(&["rename", "node.py:3:5", "first", "--dry-run"]);
-    let hints = page["hints"].to_string();
-    assert!(
-        hints.contains("2 string(s) keep the old name: node.py:2, test_node.py:1."),
-        "{page}"
-    );
+    let session = Session::new("text_that_keeps_the_old_name", repo.path());
+    for (at, told) in [
+        (
+            "node.py:3:5",
+            "4 line(s) keep the old name in a string or outside the code: node.py:2, \
+             test_node.py:1, test_node.py:3, README.md:1.",
+        ),
+        (
+            "node.py:1:7",
+            "2 line(s) keep the old name in a string or outside the code: test_node.py:1, \
+             test_node.py:3.",
+        ),
+        (
+            "node.py:6:5",
+            "2 line(s) keep the old name in a string or outside the code: Dockerfile:2, \
+             pyproject.toml:2.",
+        ),
+    ] {
+        let page = session.ask(&["rename", at, "first", "--dry-run"]);
+        assert!(page["hints"].to_string().contains(told), "{page}");
+    }
+}
+
+/// A rename edits what declares the name or nothing. ty gives the uses alone of what a
+/// library declares, and of a module, which its file names.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_python_name_whose_declaration_stays_is_not_renamed() {
+    require("ty");
+    let repo = repository(&[
+        ("orders.py", "def make(): return 1\n"),
+        (
+            "app.py",
+            "import json as j\nimport orders\nfrom typing import cast\n\
+             j.dumps(1, indent=2)\ncast(int, orders.make())\n",
+        ),
+    ]);
+    let session = Session::new("a_name_whose_declaration_stays", repo.path());
+    for (at, why) in [
+        ("app.py:1:8", "is the module"),
+        ("app.py:2:8", "is the module orders.py"),
+        ("app.py:3:20", "have its import say `as renamed`"),
+        ("app.py:4:3", "json/__init__.py"),
+        ("app.py:4:12", "`indent` is declared in"),
+        ("app.py:5:1", "typing.py"),
+        ("app.py:5:6", "`int` is declared in"),
+    ] {
+        let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
+        assert_eq!(page["error"]["code"], "unsupported", "{at}: {page}");
+        let message = page["error"]["message"].as_str().unwrap();
+        assert!(message.contains(why), "{at}: {message}");
+    }
+    let page = session.ask(&["rename", "app.py:1:16", "renamed", "--dry-run"]);
+    assert_eq!(page["items"][0]["edit_count"], 2, "{page}");
+}
+
+/// What an import calls a name is renamed with every use of it, whichever of them is
+/// asked about: ty takes the one made through the module for a use of what is imported.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_name_a_package_gives_is_renamed_where_it_is_taken_of_the_package() {
+    require("ty");
+    let repo = repository(&[
+        (
+            "shop/__init__.py",
+            "from .orders import make as build\nfrom .orders import kept as kept\n__all__ = [\"build\"]\n",
+        ),
+        (
+            "shop/orders.py",
+            "def make(): return 1\ndef kept(): return 1\nbuild = 1\n",
+        ),
+        (
+            "app.py",
+            "import shop\nimport shop.orders\nfrom shop import build\nshop.build()\nbuild()\n\
+             shop.orders.build\nshop.kept()\n",
+        ),
+    ]);
+    let session = Session::new("a_name_a_package_gives", repo.path());
+    let edited = |at: &str| {
+        let page = session.ask(&["rename", at, "renamed", "--dry-run"]);
+        let items = page["items"].as_array().unwrap_or_else(|| panic!("{page}"));
+        let counts = items.iter().map(|item| {
+            let file = item["file"].as_str().unwrap().to_string();
+            (file, item["edit_count"].as_u64().unwrap())
+        });
+        counts.collect::<std::collections::BTreeMap<String, u64>>()
+    };
+    let file = |name: &str, count| (name.to_string(), count);
+    for at in [
+        "app.py:4:6",
+        "app.py:5:1",
+        "app.py:3:18",
+        "shop/__init__.py:1:29",
+    ] {
+        assert_eq!(
+            edited(at),
+            [file("app.py", 3), file("shop/__init__.py", 2)].into(),
+            "{at}"
+        );
+    }
+    let whole = [
+        file("app.py", 1),
+        file("shop/__init__.py", 2),
+        file("shop/orders.py", 1),
+    ];
+    for at in ["app.py:7:6", "shop/__init__.py:2:21", "shop/orders.py:2:5"] {
+        assert_eq!(edited(at), whole.clone().into(), "{at}");
+    }
 }
 
 /// ty assumes no operating system where it is asked about symbols, so a use on
