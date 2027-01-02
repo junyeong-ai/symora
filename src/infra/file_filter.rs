@@ -19,9 +19,10 @@
 //!   git precedence — a deeper file overrides a shallower one, `!` re-includes;
 //! - a hidden name, unless the search names a path, which brings in the hidden
 //!   ones within it;
-//! - a built-in default set ([`DEFAULT_IGNORE_PATTERNS`]: `node_modules`,
-//!   `target`, …) applied ONLY when the project ships no root `.gitignore`, which
-//!   is trusted to declare its own ignores. Such a name is a guess, so one file
+//! - where packages are installed ([`INSTALLED_INTO`]);
+//! - a built-in default set ([`DEFAULT_IGNORE_PATTERNS`]: `target`, `build`, …)
+//!   applied ONLY when the project ships no root `.gitignore`, which is trusted to
+//!   declare its own ignores. Such a name may be one the project chose, so one file
 //!   git tracks in a directory has the rest of it read too, where a hidden or an
 //!   ignored directory is read only as far as git tracks it.
 //!
@@ -450,9 +451,9 @@ impl Policy {
     /// walk, so each source is matched against this element exactly, never its
     /// parents.
     fn verdict_of(&self, element: &Path, is_dir: bool) -> Verdict {
-        let has_default_name = (element.file_name())
+        let name = (element.file_name())
             .and_then(|name| name.to_str())
-            .is_some_and(matches_default_pattern);
+            .unwrap_or_default();
         let symora = match &self.symora_ignore {
             Some(rules) => rules.matched(element, is_dir),
             None => Match::None,
@@ -466,7 +467,7 @@ impl Policy {
                 .next_back()
                 .is_some_and(is_hidden_component)
         {
-            return match has_default_name {
+            return match matches_default_pattern(name) {
                 true => Verdict::LeftOut,
                 false => Verdict::UnlessTracked,
             };
@@ -480,10 +481,14 @@ impl Policy {
                 }
             }
         }
-        match self.apply_defaults && has_default_name && !symora.is_whitelist() {
+        match self.is_left_out_by_name(name) && !symora.is_whitelist() {
             true => Verdict::ByDefaultName,
             false => Verdict::Read,
         }
+    }
+
+    fn is_left_out_by_name(&self, name: &str) -> bool {
+        INSTALLED_INTO.contains(&name) || self.apply_defaults && matches_default_pattern(name)
     }
 
     fn dir_name_ignored_anywhere(&self, name: &str) -> bool {
@@ -503,7 +508,7 @@ impl Policy {
         if self.symora_ignore.as_ref().is_some_and(probes_ignored) {
             return true;
         }
-        self.apply_defaults && matches_default_pattern(name)
+        self.is_left_out_by_name(name)
     }
 
     /// The directories from `path`'s parent up to and including the root, deepest
@@ -587,9 +592,12 @@ fn matches_default_pattern(name: &str) -> bool {
     })
 }
 
+/// Where Node and Python look for what is installed. A virtual environment need not be
+/// named by any `.gitignore`, and what it holds is never the project's source.
+pub(crate) const INSTALLED_INTO: [&str; 3] = ["node_modules", "site-packages", "dist-packages"];
+
 pub(crate) const DEFAULT_IGNORE_PATTERNS: &[&str] = &[
     // Dependencies
-    "node_modules",
     "vendor",
     ".venv",
     "venv",
@@ -831,21 +839,27 @@ mod tests {
     fn defaults_apply_only_without_a_root_gitignore() {
         let temp = TempDir::new().unwrap();
         let root = temp.path();
-        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
-        touch(&root.join("node_modules/pkg/index.js"));
+        let installed = [
+            root.join("node_modules/pkg/index.js"),
+            root.join("env/lib/python3.15/site-packages/pkg.py"),
+        ];
+        for file in installed.iter().chain([&root.join("build/made.rs")]) {
+            touch(file);
+        }
         touch(&root.join("main.rs"));
 
         let filter = FileFilter::new(root);
-        assert!(filter.is_ignored(&root.join("node_modules")));
+        assert!(filter.is_ignored(&root.join("build")));
         assert!(!filter.is_ignored(&root.join("main.rs")));
         assert!(!filter.has_gitignore());
 
-        // A root .gitignore that does NOT mention node_modules → defaults off,
-        // the tracked dir is indexed (the project's policy is authoritative).
+        // The project's own policy is authoritative, which need not say that what
+        // is installed is not its source.
         fs::write(root.join(".gitignore"), "secrets/\n").unwrap();
         let filter = FileFilter::new(root);
-        assert!(!filter.is_ignored(&root.join("node_modules")));
+        assert!(!filter.is_ignored(&root.join("build")));
         assert!(filter.has_gitignore());
+        assert!(installed.iter().all(|file| filter.is_ignored(file)));
     }
 
     /// What is read of the code in `files` under a root git holds, whose own

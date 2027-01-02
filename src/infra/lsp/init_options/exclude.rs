@@ -21,7 +21,8 @@
 //! hidden-directory class, the project's own `.gitignore` / `.symora/ignore`
 //! directories, found by walking the tree with that same predicate (so a
 //! directory ignored only by a nested `.gitignore` is excluded too), and the
-//! built-in default directories (only when the project ships no `.gitignore`).
+//! directories left out by name: where packages are installed, and the built-in
+//! defaults (only when the project ships no `.gitignore`).
 //! A directory that holds a file git tracks is read under any name, so it is not
 //! excluded, save a hidden one: most servers cannot be told of one without being
 //! told of them all ([`tracked_hidden_globs`] is for one that can).
@@ -38,7 +39,9 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::infra::file_filter::{DEFAULT_IGNORE_PATTERNS, FileFilter, has_extension};
+use crate::infra::file_filter::{
+    DEFAULT_IGNORE_PATTERNS, FileFilter, INSTALLED_INTO, has_extension,
+};
 
 /// Exclude globs projecting [`FileFilter::is_ignored`] into the glob form a
 /// language server's `exclude` expects. A name-only ignore becomes `**/<name>`
@@ -85,22 +88,19 @@ pub(super) fn lsp_exclude_globs(filter: &FileFilter) -> Vec<String> {
         }
     }
 
-    // Tier 3 — the built-in default directories, applied ONLY when the project
-    // ships no root `.gitignore` (`FileFilter::has_gitignore()` is false), exactly
-    // as `FileFilter::is_ignored` gates them. Emitted by name, so one not yet on
-    // disk (a `node_modules` created after init) is still excluded, unless a
-    // directory of the name is read, as one git tracks is; the walk above has
-    // then given the paths of the others. Names only — file/glob entries
+    // Tier 3 — the directories left out by name, the built-in defaults ONLY when
+    // the project ships no root `.gitignore` (`FileFilter::has_gitignore()` is
+    // false), exactly as `FileFilter::is_ignored` gates them. Emitted by name, so
+    // one not yet on disk (a `node_modules` created after init) is still excluded,
+    // unless a directory of the name is read, as one git tracks is; the walk above
+    // has then given the paths of the others. Names only — file/glob entries
     // (`*.log`, `gradle-wrapper.jar`) carry no source, and hidden names are
     // already covered by Tier 1.
-    if !filter.has_gitignore() {
-        for &pattern in DEFAULT_IGNORE_PATTERNS {
-            if !pattern.contains('.')
-                && !pattern.contains('*')
-                && !unignored_names.contains(pattern)
-            {
-                globs.insert(format!("**/{pattern}"));
-            }
+    let defaults = DEFAULT_IGNORE_PATTERNS.iter();
+    let defaults = defaults.filter(|name| !filter.has_gitignore() && !name.contains(['.', '*']));
+    for name in INSTALLED_INTO.iter().chain(defaults) {
+        if !unignored_names.contains(*name) {
+            globs.insert(format!("**/{name}"));
         }
     }
 

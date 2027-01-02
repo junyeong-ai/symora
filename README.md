@@ -249,7 +249,7 @@ flowchart LR
 | 하위 클래스가 재정의한 메서드의 이름을 바꿀 때 | Python, TypeScript, Rust, C++에서는 `rename`이 재정의 관계에 있는 선언을 함께 바꿉니다. Python에서는 하위 클래스가 `self`로 대입하는 속성과 재정의한 메서드의 같은 매개변수도 함께 바꾸고, 옛 이름이 남는 자리는 `hints`에 적습니다. Go에서는 인터페이스 메서드를 바꿀 때 구현한 메서드가 빠질 수 있고, 빠진 것을 `hints`에 적습니다 |
 | 운영체제나 빌드별로 따로 선언한 이름을 바꿀 때 | Go와 Python에서는 `rename`이 같은 사용처가 부르는 선언을 함께 바꾸고, 그대로 둔 선언은 `hints`에 적습니다. Rust와 C/C++에서는 지금 빌드에 들어가는 선언만 바꾸고, 나머지가 있는 파일을 `hints`에 적습니다 |
 | 새 이름을 쓸 수 없거나 이미 쓰고 있을 때 | 그 언어의 이름이 될 수 없으면 거부합니다. 같은 자리에서 그 이름을 이미 쓰고 있으면 `hints`가 어디인지 알려 줍니다 |
-| Python에서 라이브러리나 모듈의 이름을 바꿀 때 | 사용처만 바뀌면 코드가 깨지므로 거부하고, 이름이 정해지는 곳을 알려 줍니다 |
+| 라이브러리가 선언한 이름이나 Python 모듈의 이름을 바꿀 때 | 사용처만 바뀌면 코드가 깨지므로 거부하고, 이름이 정해지는 곳을 알려 줍니다 |
 | 이름 변경 대상이 빠졌을 수 있을 때 | `rename`은 적용을 거부합니다. `unconfirmed`일 때만 미리보기를 검토한 뒤 `--accept-unconfirmed`로 적용할 수 있습니다. `timed_out`이면 다시 실행하고, `partial`이면 `hint`대로 빠진 파일을 해결합니다 |
 | 이름을 바꾼 뒤 옛 이름이 남았는지 볼 때 | 타입을 알 수 없는 값, 문자열, 주석에는 옛 이름이 남을 수 있고, 진단에도 나오지 않습니다. Python에서는 바꾼 선언의 경로를 적은 문자열과 설정 파일의 줄을 `hints`에 적습니다. 나머지는 `rg --hidden`으로 옛 이름을 찾으세요 |
 | 고친 뒤 확인할 때 | `edit`은 문법에 맞던 파일이 편집으로 깨지면 그 위치를 `syntax_error`에 적습니다(C/C++ 제외). `edit`의 `--with-diagnostics`는 그 파일을, `edit replace-body`와 `insert-*`의 `--verify-callers`는 참조하는 파일까지 진단합니다 |
@@ -272,7 +272,7 @@ Claude Code 스킬을 설치합니다. 설치 스크립트를 썼다면 이미 �
 
 명령을 실행한 폴더 아래에서 git이 추적하는 파일을 읽으므로, 저장소의 맨 위 폴더에서 실행하세요. 하위 폴더에서 실행하면 그 밖의 사용처는 세지 않습니다. Python, TypeScript, JavaScript, Go, Rust에서는 사용처가 있을 수 있는 바깥 파일을 `hints`에 적고, `rename`과 `edit delete --expect-no-references`를 거부합니다.
 
-추적하지 않는 파일은 `.gitignore`에 걸리거나 숨김이면 빠집니다. 실행한 폴더에 `.gitignore`가 없으면 `node_modules`, `build`, `tmp`처럼 흔히 소스가 아닌 이름의 폴더도 빠집니다. 추적하지 않는 숨김 파일은 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. 추적하는 파일을 빼려면 `.symora/ignore`에 적으세요.
+추적하지 않는 파일은 `.gitignore`에 걸리거나, 숨김이거나, `node_modules`와 `site-packages`에 설치된 것이면 빠집니다. 실행한 폴더에 `.gitignore`가 없으면 `build`, `tmp`처럼 흔히 소스가 아닌 이름의 폴더도 빠집니다. 추적하지 않는 숨김 파일은 `search symbols render --path .storybook`처럼 경로를 지정하면 읽습니다. 추적하는 파일을 빼려면 `.symora/ignore`에 적으세요.
 
 빠진 파일에 있는 참조와 호출은 세지 않습니다. language server가 그런 파일에서 사용처를 찾으면 `hints`에 파일을 적고, `rename`은 그 파일도 고칩니다. 추적하는 파일이라도 Java, C#, PHP, Ruby의 숨김 폴더에 있는 것과, Go에서 별도 모듈이 아닌 숨김 폴더에 있는 것은 세지 못합니다.
 
