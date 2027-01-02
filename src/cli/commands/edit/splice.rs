@@ -29,11 +29,25 @@ pub(super) struct LineSplice {
 }
 
 impl LineSplice {
-    fn apply(&self, lines: &[String]) -> Vec<String> {
-        let mut out = Vec::with_capacity(lines.len() - self.removed + self.new_lines.len());
-        out.extend_from_slice(&lines[..self.at]);
-        out.extend(self.new_lines.iter().cloned());
-        out.extend_from_slice(&lines[self.at + self.removed..]);
+    /// `text` with the change made, the new lines ended by `eol` and every other as it is.
+    /// What ends without a line ending goes on doing so.
+    fn apply(&self, text: &str, eol: &str) -> String {
+        let lines: Vec<&str> = text.split_inclusive('\n').collect();
+        let (before, rest) = lines.split_at(self.at);
+        let mut out = before.concat();
+        if !self.new_lines.is_empty() && !out.is_empty() && !out.ends_with('\n') {
+            out.push_str(eol);
+        }
+        for line in &self.new_lines {
+            out.push_str(line);
+            out.push_str(eol);
+        }
+        out.push_str(&rest[self.removed..].concat());
+        if !text.ends_with('\n')
+            && let Some(ended) = out.strip_suffix('\n')
+        {
+            out.truncate(ended.strip_suffix('\r').unwrap_or(ended).len());
+        }
         out
     }
 
@@ -61,13 +75,12 @@ impl LineSplice {
     }
 }
 
-/// A file loaded for editing: validated up front, split into lines once,
-/// rendered back with its original line-ending style and trailing-newline
-/// behaviour preserved.
+/// A file loaded for editing: validated up front and split into lines once.
 pub(super) struct FileDocument {
     pub(super) file: PathBuf,
     pub(super) content: String,
     pub(super) lines: Vec<String>,
+    /// What ends most of its lines, and so a new one.
     pub(super) eol: &'static str,
 }
 
@@ -88,28 +101,6 @@ impl FileDocument {
         })
     }
 
-    /// The byte order mark the file opens with, if any, and its lines without it: it
-    /// stays ahead of whatever becomes the first.
-    fn unmarked(&self) -> (&'static str, Vec<String>) {
-        let mut lines = self.lines.clone();
-        let rest = (lines.first()).and_then(|first| first.strip_prefix(BYTE_ORDER_MARK));
-        match rest.map(str::to_string) {
-            Some(rest) => {
-                lines[0] = rest;
-                (BYTE_ORDER_MARK, lines)
-            }
-            None => ("", lines),
-        }
-    }
-
-    fn render(&self, lines: &[String]) -> String {
-        let mut out = lines.join(self.eol);
-        if self.content.ends_with('\n') && !out.is_empty() {
-            out.push_str(self.eol);
-        }
-        out
-    }
-
     /// Apply one splice: write (or preview) and build the typed output.
     pub(super) fn commit(
         &self,
@@ -128,8 +119,10 @@ impl FileDocument {
             });
         }
 
-        let (mark, lines) = self.unmarked();
-        let new_content = format!("{mark}{}", self.render(&splice.apply(&lines)));
+        // A byte order mark stays ahead of whatever becomes the first line.
+        let text = self.content.trim_start_matches(BYTE_ORDER_MARK);
+        let mark = &self.content[..self.content.len() - text.len()];
+        let new_content = format!("{mark}{}", splice.apply(text, self.eol));
         let bytes_changed = new_content.len() as i64 - self.content.len() as i64;
         let preview_id = guard.check(
             app.root(),
@@ -198,12 +191,12 @@ pub(super) fn to_lines(text: &str) -> Vec<String> {
     text.lines().map(String::from).collect()
 }
 
-/// Detect the line ending style used in content
+/// What ends most lines of `content`.
 fn detect_line_ending(content: &str) -> &'static str {
-    if content.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
+    let carried = content.matches("\r\n").count();
+    match 2 * carried > content.matches('\n').count() {
+        true => "\r\n",
+        false => "\n",
     }
 }
 
@@ -214,29 +207,29 @@ mod tests {
 
     #[test]
     fn replace_body_splice_replaces_inclusive_span() {
-        let original = lines(&["line1", "fn process() {", "    body", "}", "line5"]);
+        let original = "line1\nfn process() {\n    body\n}\nline5\n";
         let splice = LineSplice {
             at: 1,
             removed: 3,
             new_lines: lines(&["fn process() { new() }"]),
         };
         assert_eq!(
-            splice.apply(&original),
-            lines(&["line1", "fn process() { new() }", "line5"])
+            splice.apply(original, "\n"),
+            "line1\nfn process() { new() }\nline5\n"
         );
     }
 
     #[test]
     fn insert_splices_do_not_remove_lines() {
-        let original = lines(&["line1", "fn process() {", "}", "line4"]);
+        let original = "line1\nfn process() {\n}\nline4\n";
         let before = LineSplice {
             at: 1,
             removed: 0,
             new_lines: lines(&["// hello"]),
         };
         assert_eq!(
-            before.apply(&original),
-            lines(&["line1", "// hello", "fn process() {", "}", "line4"])
+            before.apply(original, "\n"),
+            "line1\n// hello\nfn process() {\n}\nline4\n"
         );
         let after = LineSplice {
             at: 3,
@@ -244,9 +237,33 @@ mod tests {
             new_lines: lines(&["// trailer"]),
         };
         assert_eq!(
-            after.apply(&original),
-            lines(&["line1", "fn process() {", "}", "// trailer", "line4"])
+            after.apply(original, "\n"),
+            "line1\nfn process() {\n}\n// trailer\nline4\n"
         );
+    }
+
+    #[test]
+    fn a_line_no_edit_is_of_keeps_its_ending() {
+        let splice = |at, removed, new: &[&str]| LineSplice {
+            at,
+            removed,
+            new_lines: lines(new),
+        };
+        let original = "a\nb\r\nc\nd";
+        let eol = detect_line_ending(original);
+        assert_eq!((eol, detect_line_ending("a\r\nb\r\nc\n")), ("\n", "\r\n"));
+        for (splice, expected) in [
+            (splice(0, 1, &["x", "y"]), "x\ny\nb\r\nc\nd"),
+            (splice(3, 1, &["x"]), "a\nb\r\nc\nx"),
+            (splice(4, 0, &["x"]), "a\nb\r\nc\nd\nx"),
+            (splice(3, 1, &[]), "a\nb\r\nc"),
+            (splice(2, 2, &[]), "a\nb"),
+            (splice(0, 4, &[]), ""),
+        ] {
+            assert_eq!(splice.apply(original, eol), expected);
+        }
+        assert_eq!(splice(0, 0, &["x"]).apply("", "\n"), "x");
+        assert_eq!(splice(1, 0, &["x"]).apply("a\n\n", "\n"), "a\nx\n\n");
     }
 
     /// The hunk is derived from the splice, so an insert shows exactly
