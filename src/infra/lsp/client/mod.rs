@@ -431,6 +431,7 @@ pub struct LspClient {
     file_watching: bool,
     watched_files: std::sync::Mutex<WatchRegistry>,
     watched_backlog: Arc<std::sync::Mutex<Backlog>>,
+    unread: indexing::Unread,
     clang_builds: clang_builds::ClangBuilds,
     held_projects: tsc_projects::HeldProjects,
     joined_modules: go_workspace::JoinedModules,
@@ -498,6 +499,7 @@ impl LspClient {
             file_watching,
             watched_files: std::sync::Mutex::new(WatchRegistry::default()),
             watched_backlog: Arc::default(),
+            unread: indexing::Unread::default(),
             clang_builds: clang_builds::ClangBuilds::default(),
             held_projects: tsc_projects::HeldProjects::default(),
             joined_modules: go_workspace::JoinedModules::default(),
@@ -1750,37 +1752,45 @@ impl LspClient {
     /// Whether the server would go on answering from before `changes`, whatever
     /// it is told of them. tsc (7.1.2) keeps what a package link led to until it
     /// hears of the very files it read through it, and a watch reports the link
-    /// alone. clangd reads the sources it indexed again only as it starts.
+    /// alone. clangd reads the sources it indexed again only as it starts. gopls takes a
+    /// package at a time ([`Self::open_added_packages`]).
     pub fn is_outdated_by(&self, changes: &[FileChange]) -> bool {
         match self.language {
             Language::TypeScript | Language::JavaScript => touches_package_link(changes),
             Language::Cpp => clang_builds::concern_sources(changes),
+            Language::Go => go_workspace::adds_many_packages(changes),
             _ => false,
         }
     }
 
-    /// Tell the server about the changes on disk its watchers asked for.
-    /// They join its [`Backlog`], so the caller never waits on the server and
-    /// no budget of anyone's cuts them off while it lives.
     /// Whether the server asked to be told of one of `changes`.
     pub fn watches(&self, changes: &[FileChange]) -> bool {
         let watched = self.watched_files.lock();
         !(watched.expect("watch registry poisoned").select(changes)).is_empty()
     }
 
+    /// Tell the server about the changes on disk its watchers asked for.
+    /// They join its [`Backlog`], so the caller never waits on the server and
+    /// no budget of anyone's cuts them off while it lives.
     pub fn did_change_watched_files(&self, changes: &[FileChange]) {
         self.held_projects.note(changes);
-        self.joined_modules.note(changes);
-        self.linked_projects.note(changes);
+        if self.language == Language::Go {
+            self.joined_modules.note(changes);
+        }
+        let is_watched = |change: &FileChange| self.watches(std::slice::from_ref(change));
+        self.linked_projects.note(changes, is_watched);
         self.package_imports.note(changes);
         self.sources.note(changes, self.language);
-        let events = self
+        let mut events = self
             .watched_files
             .lock()
             .expect("watch registry poisoned")
             .select(changes);
         if events.is_empty() {
             return;
+        }
+        if self.language == Language::Rust {
+            self.unread.note(&mut events);
         }
         let start_flush = self
             .watched_backlog
@@ -1797,15 +1807,20 @@ impl LspClient {
         }
     }
 
-    /// Wait until the server has been written the changes on disk reported so
-    /// far, so that what it is asked next it answers from them.
-    pub async fn hear_of_changes(&self) {
+    /// Wait until the server answers from the changes on disk reported so far. One
+    /// that is still loading the workspace is waited for where a question needs it
+    /// ([`Self::await_indexing_signal`]).
+    pub async fn hear_of_changes(&self) -> Result<(), LspError> {
         let mut flushing = self
             .watched_backlog
             .lock()
             .expect("watched-file backlog poisoned")
             .flushing();
         let _ = flushing.wait_for(|flushing| !flushing).await;
+        match self.answers_from_workspace() {
+            true => self.await_read().await,
+            false => Ok(()),
+        }
     }
 
     pub fn config(&self) -> &crate::config::LspRuntimeConfig {

@@ -224,7 +224,7 @@ impl LspManager {
                     } else if !client.follows_ignore_rules().await {
                         self.withdraw(server, &client);
                     } else {
-                        client.hear_of_changes().await;
+                        client.hear_of_changes().await?;
                         return Ok(client);
                     }
                     continue;
@@ -1074,8 +1074,8 @@ exec sleep 600
         }
 
         /// Runs `scenario` under [`WAITED_OUT_SECS`] and, when it returns
-        /// `false` because its fake had not [started](FakeServer::started) by
-        /// the time its start ended, once more under [`START_BUDGET_SECS`].
+        /// `false` because its fake had not [started](FakeServer::started)
+        /// while there was budget left, once more under [`START_BUDGET_SECS`].
         /// The scenario judges that from the fake, never from what the pool
         /// answered, so a pool that gives up before its server starts fails
         /// under either budget.
@@ -1382,6 +1382,7 @@ exec sleep 600
             waited_out(async |budget| {
                 let fake = FakeServer::new();
                 let manager = fake.budgeted("hang", 0, fake.daemon(&ServerLimit::new(1)), budget);
+                let begun = tokio::time::Instant::now();
                 // Abandoned once the server has run, so the leak check below is
                 // about a process that existed rather than one the start budget
                 // killed before it could record itself.
@@ -1400,7 +1401,8 @@ exec sleep 600
                     }
                 })
                 .await;
-                if !fake.started() {
+                let is_waited_out = begun.elapsed() >= Duration::from_secs(budget);
+                if !fake.started() || finished.is_some() && is_waited_out {
                     return false;
                 }
                 assert!(

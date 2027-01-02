@@ -12,13 +12,47 @@
 //! (`tsc_projects`) and asked where each package name leads
 //! (`package_imports`): an import can also reach built code by its path, and
 //! nothing tsc answers says so.
+//!
+//! rust-analyzer goes on answering from before a change it has been told of until it has
+//! read the file, which it does apart from the questions it takes meanwhile ([`Unread`]).
+//! The others take a change as they are told of it.
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::models::lsp::{Indexed, IndexingDegradation};
+use crate::error::LspError;
+use crate::infra::lsp::protocol::{FileEvent, error_codes};
+use crate::models::lsp::{Indexed, IndexingDegradation, path_to_uri, uri_to_path};
 
 use super::{InitializeResult, LspClient, bump_content_generation};
+
+/// How long rust-analyzer is given to read a file before it is asked again whether it has.
+const READ_CHECK_INTERVAL: Duration = Duration::from_millis(2);
+
+/// The source rust-analyzer was told of last, until it is seen to have read it. It reads
+/// files in the order it is told of them, so this one speaks for those before it: for a
+/// manifest as well, which has it report that it is loading the workspace.
+#[derive(Default)]
+pub(super) struct Unread(Mutex<Option<Arc<Path>>>);
+
+impl Unread {
+    /// Put the sources last in what is `told`, and wait for the last of them.
+    pub(super) fn note(&self, told: &mut [FileEvent]) {
+        let is_source = |event: &FileEvent| event.uri.ends_with(".rs");
+        told.sort_by_key(is_source);
+        if let Some(last) = told.last().filter(|last| is_source(last)) {
+            *self.source() = Some(uri_to_path(&last.uri).into());
+        }
+    }
+
+    fn source(&self) -> std::sync::MutexGuard<'_, Option<Arc<Path>>> {
+        self.0.lock().expect("unread source poisoned")
+    }
+}
 
 /// Workspace readiness reported by a healthy server's structured status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +164,11 @@ struct ServerStatus {
 }
 
 impl LspClient {
+    /// Whether the server answers from the workspace, or says nothing of when it will.
+    pub fn answers_from_workspace(&self) -> bool {
+        self.indexing_status().state.is_usable()
+    }
+
     pub(super) fn indexing_status(&self) -> IndexingStatus {
         *self
             .indexing_status
@@ -196,6 +235,33 @@ impl LspClient {
         self.held_projects.outdate();
     }
 
+    /// Wait until the server has read every source it was told of.
+    pub(super) async fn await_read(&self) -> Result<(), LspError> {
+        loop {
+            let Some(path) = self.unread.source().clone() else {
+                return Ok(());
+            };
+            let on_disk = tokio::fs::read_to_string(&path).await;
+            let uri = serde_json::json!({ "uri": path_to_uri(&path) });
+            let held = self.request::<String>("rust-analyzer/viewFileText", Some(uri));
+            let is_read = match (on_disk, held.await) {
+                (_, Err(e)) if e.error_code() == error_codes::METHOD_NOT_FOUND => true,
+                (_, Err(e)) if !matches!(e, LspError::ServerError { .. }) => return Err(e),
+                // It holds every line ending as a single feed.
+                (Ok(text), held) => held.is_ok_and(|held| held == text.replace("\r\n", "\n")),
+                (Err(e), held) if e.kind() == std::io::ErrorKind::NotFound => held.is_err(),
+                (Err(_), _) => true,
+            };
+            if is_read {
+                // Told of it again meanwhile, it is to read it again.
+                let mut unread = self.unread.source();
+                unread.take_if(|unread| Arc::ptr_eq(unread, &path));
+            } else {
+                tokio::time::sleep(READ_CHECK_INTERVAL).await;
+            }
+        }
+    }
+
     pub async fn await_indexing_signal(&self) -> Option<IndexingDegradation> {
         let state = self.indexing_state();
         if state.is_usable() {
@@ -213,7 +279,10 @@ impl LspClient {
             notified.as_mut().enable();
             let current = self.indexing_state();
             if current.is_usable() {
-                return current.degradation();
+                return match tokio::time::timeout_at(deadline, self.await_read()).await {
+                    Ok(Ok(())) => self.indexing_state().degradation(),
+                    _ => Some(IndexingDegradation::TimedOut),
+                };
             }
             tokio::select! {
                 _ = &mut notified => {},

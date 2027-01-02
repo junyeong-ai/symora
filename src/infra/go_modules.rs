@@ -16,6 +16,21 @@ use super::file_filter::FileFilter;
 
 pub const MANIFEST: &str = "go.mod";
 
+/// Whether `./...` at `root` takes in the package of `file`, as the `go` command reads it.
+pub fn is_in_a_package(file: &Path, root: &Path) -> bool {
+    let directories = file
+        .parent()
+        .and_then(|directory| directory.strip_prefix(root).ok());
+    directories.is_some_and(|directories| {
+        directories.iter().all(|name| {
+            !name.as_encoded_bytes().starts_with(b".")
+                && !name.as_encoded_bytes().starts_with(b"_")
+                && name != "testdata"
+                && name != "vendor"
+        })
+    })
+}
+
 /// How many manifests are read at once.
 const CONCURRENT_READS: usize = 8;
 

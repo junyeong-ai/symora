@@ -2198,6 +2198,87 @@ fn rust_analyzer_finds_the_uses_in_crates_the_root_workspace_leaves_out() {
     assert_eq!(refs["items"][0]["file"], "tools/gen/src/lib.rs", "{refs}");
 }
 
+/// rust-analyzer goes on answering from before a change for some milliseconds after it is
+/// told of it, so an edit is followed by a question often enough to meet them.
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn rust_analyzer_is_asked_once_it_has_read_an_edit() {
+    require("rust-analyzer");
+    let uses = |count: usize| format!("pub fn f() {{{}}}\n", " crate::area(1);".repeat(count));
+    let repo = repository(&[
+        (
+            "Cargo.toml",
+            "[package]\nname = \"shape\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        (
+            "src/lib.rs",
+            "mod uses;\npub fn area(radius: u32) -> u32 {\n    3 * radius * radius\n}\n",
+        ),
+        ("src/uses.rs", &uses(1)),
+    ]);
+    let session = Session::new(
+        "rust_analyzer_is_asked_once_it_has_read_an_edit",
+        repo.path(),
+    );
+    let question = ["refs", "src/lib.rs:2"];
+    session.settled(
+        &question,
+        |page| page["count"] == 1 && page.get("indexing").is_none(),
+        "rust-analyzer loads the crate",
+    );
+    let wrong: Vec<String> = (2..60)
+        .filter_map(|count| {
+            std::fs::write(repo.path().join("src/uses.rs"), uses(count)).unwrap();
+            let page = session.ask(&question);
+            (page["count"] != count).then(|| format!("{count} uses: {page}"))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A crate that joins a workspace whose root is no package is where rust-analyzer watches
+/// nothing.
+#[test]
+#[ignore = "requires rust-analyzer; run: cargo test --test lang_fixtures -- --ignored"]
+fn rust_analyzer_reads_a_crate_that_joins_its_workspace() {
+    require("rust-analyzer");
+    let package = |name: &str, rest: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{rest}")
+    };
+    let repo = repository(&[
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/*\"]\nresolver = \"2\"\n",
+        ),
+        ("crates/shape/Cargo.toml", &package("shape", "")),
+        (
+            "crates/shape/src/lib.rs",
+            "pub fn area(radius: u32) -> u32 {\n    3 * radius * radius\n}\n",
+        ),
+    ]);
+    let session = Session::new(
+        "rust_analyzer_reads_a_crate_that_joins_its_workspace",
+        repo.path(),
+    );
+    let question = ["refs", "crates/shape/src/lib.rs:1"];
+    session.settled(
+        &question,
+        |page| page["count"] == 0 && page.get("indexing").is_none(),
+        "rust-analyzer loads the workspace",
+    );
+    let joining = repo.path().join("crates/disc");
+    std::fs::create_dir_all(joining.join("src")).unwrap();
+    let depends = "[dependencies]\nshape = { path = \"../shape\" }\n";
+    std::fs::write(joining.join("Cargo.toml"), package("disc", depends)).unwrap();
+    std::fs::write(
+        joining.join("src/lib.rs"),
+        "pub fn unit() -> u32 {\n    shape::area(1)\n}\n",
+    )
+    .unwrap();
+    let page = session.ask(&question);
+    assert_eq!(page["count"], 1, "{page}");
+}
+
 /// rust-analyzer reads a file as one module of each crate that holds it, and
 /// answers at a declaration for one of them: a helper the integration tests
 /// share, and a member of the root's workspace that another one builds.

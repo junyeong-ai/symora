@@ -34,7 +34,8 @@ use super::Session;
 
 type Lines = BTreeSet<(String, u32)>;
 
-/// A file of this stem joins the sample while its server runs.
+/// A file of this stem, and a directory of this name, joins the sample while its server
+/// runs.
 const LATE: &str = "added";
 
 /// The lines that mark one name.
@@ -86,8 +87,9 @@ impl Sample {
     }
 
     fn without_late(&self) -> Self {
+        let is_late = |part: &std::ffi::OsStr| Path::new(part).file_stem() == Some(LATE.as_ref());
         let mut files = self.files.clone();
-        files.retain(|name, _| Path::new(name).file_stem().is_none_or(|stem| stem != LATE));
+        files.retain(|name, _| !Path::new(name).iter().any(is_late));
         Self { files, ..*self }
     }
 
@@ -232,8 +234,8 @@ impl Sample {
     }
 }
 
-/// Hold a running server to the sample: at first, and after a file joins it,
-/// every line moves, the file leaves, and all of it goes back.
+/// Hold a running server to the sample: at first, and after files join it,
+/// every line moves, the files leave, and all of it goes back.
 pub fn assert_every_use_is_answered(session: &Session, sample: &Sample, prepare: impl Fn(&Path)) {
     let root = session.root.as_path();
     let whole = sample;
@@ -254,9 +256,9 @@ pub fn assert_every_use_is_answered(session: &Session, sample: &Sample, prepare:
     let moved_first = moved.without_late();
     let mut before = &first;
     for (change, now) in [
-        ("a file joins", whole),
+        ("files join", whole),
         ("every line moves", &moved),
-        ("the file leaves", &moved_first),
+        ("the files leave", &moved_first),
         ("everything goes back", &first),
     ] {
         now.write(root, Some(before));

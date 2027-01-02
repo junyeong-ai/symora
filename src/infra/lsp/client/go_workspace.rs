@@ -6,19 +6,28 @@
 //! the tree and gopls is told to read it. It joins the modules questions were
 //! asked about and those that use them, and no other: gopls loads every
 //! module it joins, and one that contradicts another leaves gopls without any.
+//!
+//! gopls (0.25.0) reads a file that appears in a package it holds. A package that
+//! appears it reads once a file of it is opened and asked about, as an editor does.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 
 use super::{GivenProjects, LspClient};
 use crate::error::LspError;
-use crate::infra::go_modules::{GoCommand, GoModule, GoModules, MANIFEST, workspace_of};
+use crate::infra::file_filter::FileFilter;
+use crate::infra::go_modules::{
+    GoCommand, GoModule, GoModules, MANIFEST, is_in_a_package, workspace_of,
+};
 use crate::infra::lsp::configuration::CONFIGURATION_METHOD;
+use crate::infra::lsp::protocol::FileChangeType;
 use crate::infra::lsp::watch::{FileChange, PathKind};
+use crate::models::lsp::path_to_uri;
+use crate::models::symbol::Language;
 
 /// The section gopls asks for, by the name it gives itself.
 pub(super) const GOPLS: &str = "gopls";
@@ -26,11 +35,17 @@ pub(super) const GOPLS: &str = "gopls";
 /// The most modules joined.
 const MAX_JOINED_MODULES: usize = 20;
 
+/// The most packages that are opened where they appear at once. gopls loads each of them
+/// apart, and all there are together as it starts.
+const MAX_OPENED_PACKAGES: usize = 50;
+
 #[derive(Default)]
 pub(super) struct JoinedModules {
     /// Counts the changes that can alter which modules the tree holds.
     changes: AtomicU64,
     workspace: tokio::sync::Mutex<Option<Workspace>>,
+    /// A file of each directory that files were added to since gopls was last asked.
+    added: Mutex<BTreeMap<PathBuf, PathBuf>>,
 }
 
 struct Workspace {
@@ -65,7 +80,27 @@ impl JoinedModules {
         if changes.iter().any(concerns) {
             self.outdate();
         }
+        (self.added()).extend(packages_added_by(changes));
     }
+
+    fn added(&self) -> std::sync::MutexGuard<'_, BTreeMap<PathBuf, PathBuf>> {
+        self.added.lock().expect("added packages poisoned")
+    }
+}
+
+/// A file of each directory that `changes` add Go files to.
+fn packages_added_by(changes: &[FileChange]) -> BTreeMap<PathBuf, PathBuf> {
+    let added = changes.iter().filter(|change| {
+        change.change == FileChangeType::Created
+            && Language::from_path(&change.path) == Language::Go
+    });
+    let placed = added.map(|change| (change.path.with_file_name(""), change.path.clone()));
+    placed.collect()
+}
+
+/// Whether more packages appear in `changes` than gopls is to be told of one by one.
+pub(super) fn adds_many_packages(changes: &[FileChange]) -> bool {
+    packages_added_by(changes).len() > MAX_OPENED_PACKAGES
 }
 
 impl Workspace {
@@ -102,6 +137,41 @@ impl LspClient {
     /// build.
     pub async fn answers_for_one_build(&self) -> bool {
         self.server_name().await.as_deref() == Some(GOPLS)
+    }
+
+    /// Have gopls read the packages added to the tree.
+    pub async fn open_added_packages(&self) -> Result<(), LspError> {
+        let added = self.joined_modules.added().clone();
+        if added.is_empty() {
+            return Ok(());
+        }
+        let rules = FileFilter::new(&self.root);
+        let read_at_start =
+            |file: &&PathBuf| is_in_a_package(file, &self.root) && !rules.is_ignored(file);
+        let opened = added.values().filter(read_at_start);
+        futures::future::try_join_all(opened.map(|file| self.open_package(file))).await?;
+        (self.joined_modules.added()).retain(|directory, file| added.get(directory) != Some(file));
+        Ok(())
+    }
+
+    async fn open_package(&self, file: &Path) -> Result<(), LspError> {
+        let Ok(content) = tokio::fs::read_to_string(file).await else {
+            return Ok(());
+        };
+        let uri = path_to_uri(file);
+        self.sync_document(&uri, &content).await?;
+        let start = serde_json::json!({
+            "textDocument": { "uri": uri },
+            "position": { "line": 0, "character": 0 },
+        });
+        match self
+            .request::<Value>("textDocument/hover", Some(start))
+            .await
+        {
+            // It refuses where the file is of no package in this build.
+            Ok(_) | Err(LspError::ServerError { .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// Have gopls join the module of `file` with those that use it.

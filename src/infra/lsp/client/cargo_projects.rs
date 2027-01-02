@@ -10,6 +10,10 @@
 //! answer of it unconfirmed.
 //!
 //! A list the user configures, or a `rust-project.json`, is left as it is.
+//!
+//! It asks to be told of changes in the crates it holds, so a crate that appears beside
+//! them it reads only when it is asked to read the workspace again. It is asked for no
+//! other: a second reading right after its own drops what the first one found (1.101.0).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -24,6 +28,7 @@ use super::{GivenProjects, IndexingEvent, LspClient, ProjectScope};
 use crate::error::LspError;
 use crate::infra::cargo_workspaces::{CargoWorkspace, CargoWorkspaces, MANIFEST, manifests};
 use crate::infra::lsp::configuration::{CONFIGURATION_METHOD, RUST_ANALYZER};
+use crate::infra::lsp::protocol::FileChangeType;
 use crate::infra::lsp::watch::{FileChange, PathKind};
 use crate::models::lsp::{IndexingDegradation, path_to_uri};
 use crate::models::symbol::Language;
@@ -44,6 +49,10 @@ const LOAD_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) struct LinkedProjects {
     /// Counts the changes that can alter which workspaces the tree holds.
     changes: AtomicU64,
+    /// Counts the manifests that appeared where the server watches nothing, and those of
+    /// them it has read.
+    appeared: AtomicU64,
+    read: AtomicU64,
     links: tokio::sync::Mutex<Option<Links>>,
 }
 
@@ -64,13 +73,19 @@ impl LinkedProjects {
         self.changes.fetch_add(1, Ordering::AcqRel);
     }
 
-    pub(super) fn note(&self, changes: &[FileChange]) {
-        let concerns = |change: &FileChange| {
-            change.kind != PathKind::File
-                || change.path.file_name().is_some_and(|name| name == MANIFEST)
-        };
+    pub(super) fn note(&self, changes: &[FileChange], is_watched: impl Fn(&FileChange) -> bool) {
+        let concerns =
+            |change: &FileChange| change.kind != PathKind::File || change.path.ends_with(MANIFEST);
         if changes.iter().any(concerns) {
             self.outdate();
+        }
+        let appears = |change: &FileChange| {
+            change.change == FileChangeType::Created
+                && change.path.ends_with(MANIFEST)
+                && !is_watched(change)
+        };
+        if changes.iter().any(appears) {
+            self.appeared.fetch_add(1, Ordering::AcqRel);
         }
     }
 }
@@ -216,7 +231,24 @@ impl LspClient {
     /// The manifest of the package `file` is in, as the server names it.
     async fn manifest_of(&self, file: &Path) -> Result<Option<Value>, LspError> {
         let document = serde_json::json!({ "textDocument": { "uri": path_to_uri(file) } });
-        self.request(PROJECT_METHOD, Some(document)).await
+        match self.request(PROJECT_METHOD, Some(document)).await {
+            // It says so, by no code of its own, of a file it has not read.
+            Err(LspError::ServerError { message, .. }) if message.starts_with("file not found") => {
+                Ok(None)
+            }
+            answer => answer,
+        }
+    }
+
+    /// Have the server read the crates that appeared where it watches nothing.
+    async fn read_added_crates(&self) -> Result<(), LspError> {
+        let appeared = self.linked_projects.appeared.load(Ordering::Acquire);
+        if self.linked_projects.read.load(Ordering::Acquire) != appeared {
+            self.apply_indexing_event(IndexingEvent::ServerBusy);
+            (self.request::<Value>("rust-analyzer/reloadWorkspace", None)).await?;
+            (self.linked_projects.read).store(appeared, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// The tree's workspaces and what is linked of them, read again after a
@@ -225,7 +257,11 @@ impl LspClient {
         &self,
         links: &'a mut Option<Links>,
     ) -> Result<Option<&'a mut Links>, LspError> {
-        if !self.answers_for_one_crate().await || !self.chooses_projects() {
+        if !self.answers_for_one_crate().await {
+            return Ok(None);
+        }
+        self.read_added_crates().await?;
+        if !self.chooses_projects() {
             return Ok(None);
         }
         let changes = self.linked_projects.changes.load(Ordering::Acquire);

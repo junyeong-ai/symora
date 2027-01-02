@@ -149,6 +149,7 @@ pub(super) async fn hold_declarations(
     let spells = move |text: &str| words.are_spelled_in(text);
     if !client.searches_loaded_projects().await {
         let indexed = client.index_builds().await?.waited;
+        client.open_added_packages().await?;
         let unlinked = client.unlinked_packages().await?;
         if unlinked.is_empty() {
             return Ok(indexed);

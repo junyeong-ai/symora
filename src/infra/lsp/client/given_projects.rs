@@ -37,7 +37,11 @@ impl LspClient {
     ) -> Result<GivenProjects, LspError> {
         match (self.server_name().await.as_deref(), scope) {
             (Some(RUST_ANALYZER), _) => self.link_projects(file, scope).await,
-            (Some(GOPLS), ProjectScope::Using) => self.join_modules(file).await,
+            (Some(GOPLS), ProjectScope::Using) => {
+                let given = self.join_modules(file).await?;
+                self.open_added_packages().await?;
+                Ok(given)
+            }
             (Some(CLANGD), ProjectScope::Using) => self.index_builds().await,
             _ => Ok(GivenProjects::default()),
         }
