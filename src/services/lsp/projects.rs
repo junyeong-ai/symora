@@ -75,17 +75,8 @@ impl<'a> UsesOf<'a> {
 /// What came of giving a server the files that may use a symbol.
 #[derive(Default)]
 pub(super) struct GivenUses {
-    waited: Option<IndexingDegradation>,
+    pub waited: Option<IndexingDegradation>,
     pub left_out: Vec<LeftOut>,
-}
-
-impl GivenUses {
-    /// The degradation of an answer about the symbol.
-    pub fn degradation(&self) -> Option<IndexingDegradation> {
-        let is_short = !self.left_out.is_empty();
-        self.waited
-            .max(is_short.then_some(IndexingDegradation::Partial))
-    }
 }
 
 /// Have the server hold every file that may use the symbol.

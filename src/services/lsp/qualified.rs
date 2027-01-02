@@ -209,14 +209,14 @@ async fn imports(
             let module = PythonModule::read(&content);
             let places = module.map(|module| module.imported(names));
             (
-                words_of_python_imports(&content),
+                words_of_python_imports(file, &content, None),
                 places.unwrap_or_default(),
             )
         }
         _ if imports_by_path(file, &content, module) => return Ok(true),
         _ => {
             let places = imported_at(file, &content, names);
-            (words_of_module_imports(file, &content), places)
+            (words_of_module_imports(file, &content, None), places)
         }
     };
     places.extend(taken_at(&content, language, names, &words));

@@ -84,6 +84,17 @@ pub enum LeftOutCause {
     /// The server names uses in them, and they are not the project's source:
     /// its ignore rules leave them out, or they lie outside its root.
     NotSource,
+    /// They may use the symbol, and lie outside the root in the repository whose top
+    /// directory is `top`, where a command that counts them runs.
+    OutsideRoot { top: PathBuf },
+}
+
+impl LeftOutCause {
+    /// Whether the files were not searched, which `indexing` says. Of the others the
+    /// server said what it had to say.
+    pub fn is_partial(&self) -> bool {
+        !matches!(self, Self::Unread | Self::NotSource)
+    }
 }
 
 impl<T> Indexed<T> {
@@ -102,6 +113,9 @@ impl<T> Indexed<T> {
     }
 
     pub fn leaving_out(mut self, left_out: Vec<LeftOut>) -> Self {
+        if left_out.iter().any(|part| part.cause.is_partial()) {
+            self.indexing = self.indexing.max(Some(IndexingDegradation::Partial));
+        }
         self.left_out = left_out;
         self
     }

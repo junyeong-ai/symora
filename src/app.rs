@@ -8,7 +8,9 @@ use crate::models::config::SymoraConfig;
 use crate::services::config::{ConfigService, DefaultConfigService};
 #[cfg(unix)]
 use crate::services::daemon_lsp::DaemonLspService;
-use crate::services::lsp::{DefaultLspService, DeterministicLspService, LspService};
+use crate::services::lsp::{
+    DefaultLspService, DeterministicLspService, LspService, SurroundingsLspService,
+};
 
 pub struct App {
     root: PathBuf,
@@ -87,7 +89,7 @@ impl App {
         let lsp = in_process();
         let lsp = match wiring.deterministic {
             true => Arc::new(DeterministicLspService::new(lsp)),
-            false => lsp,
+            false => SurroundingsLspService::around(&root, lsp),
         };
 
         tracing::info!(

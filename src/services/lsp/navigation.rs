@@ -44,7 +44,7 @@ pub(super) async fn find_references(
                 let mut given =
                     give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(given.degradation()));
+                let indexing = client.indexing_query(waited.max(given.waited));
 
                 let params = serde_json::json!({
                     "textDocument": { "uri": uri },
@@ -261,7 +261,7 @@ pub(super) async fn find_implementations(
                 };
                 let given = give_uses(&client, max_file_size, of).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(given.degradation()));
+                let indexing = client.indexing_query(waited.max(given.waited));
 
                 let params = TextDocumentPositionParams {
                     text_document: TextDocumentIdentifier::new(&uri),

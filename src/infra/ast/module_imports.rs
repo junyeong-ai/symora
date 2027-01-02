@@ -6,6 +6,7 @@ use std::path::Path;
 
 use tree_sitter::Node;
 
+use super::imported_words::may_lead_within;
 use super::is_identifier_char;
 use super::module_exports::parse_module;
 use crate::models::symbol::Language;
@@ -153,10 +154,32 @@ pub fn imported_at(file: &Path, content: &str, names: &BTreeSet<String>) -> Vec<
 }
 
 /// Every word that [`imported_at`] may find in the code of `file`, told without parsing
-/// it: before each quoted path that an import can be of, back to the word its statement
-/// opens with.
-pub fn words_of_module_imports(file: &Path, content: &str) -> BTreeSet<String> {
+/// it. Of the imports by a relative path, those of a module outside `within` are passed
+/// over, where that is given.
+pub fn words_of_module_imports(
+    file: &Path,
+    content: &str,
+    within: Option<&Path>,
+) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
+    for (named, specifier) in imports_told(content) {
+        let module = word_of(file, specifier);
+        let is_beyond =
+            |within| is_relative(specifier) && !may_lead_within(Path::new(&module), within);
+        if within.is_some_and(is_beyond) {
+            continue;
+        }
+        let named = named.split(|c| !is_identifier_char(c));
+        words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
+        words.insert(module);
+    }
+    words
+}
+
+/// What each quoted path that an import can be of stands after, back to the word its
+/// statement opens with, and the path.
+fn imports_told(content: &str) -> Vec<(&str, &str)> {
+    let mut imports = Vec::new();
     let mut after = 0;
     for (quote, mark) in content.match_indices(['"', '\'']) {
         if quote < after {
@@ -178,12 +201,10 @@ pub fn words_of_module_imports(file: &Path, content: &str) -> BTreeSet<String> {
             .iter()
             .filter_map(|word| before.rfind(&format!("{word} ")))
             .max();
-        let named = before[opens.unwrap_or(before.len())..].split(|c| !is_identifier_char(c));
-        words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
-        words.insert(word_of(file, &rest[..end]));
+        imports.push((&before[opens.unwrap_or(before.len())..], &rest[..end]));
         after = quote + 1 + end + 1;
     }
-    words
+    imports
 }
 
 /// Whether an import gives the file `name`.
@@ -323,7 +344,7 @@ mod tests {
                        const area = 1;\n";
         let file = Path::new("/src/lib/use.ts");
         let imported = |names: &[&str]| {
-            let words = words_of_module_imports(file, content);
+            let words = words_of_module_imports(file, content, None);
             assert!(names.iter().all(|name| words.contains(*name)), "{words:?}");
             let names = names.iter().map(|name| name.to_string()).collect();
             let mut found = imported_at(file, content, &names);

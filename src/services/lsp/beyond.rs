@@ -32,6 +32,7 @@ use super::position::PositionConverter;
 use super::projects::{definitions, files_matching, references};
 use super::qualified::uses_by_qualifier;
 use super::specializations::{is_primary_template, uses_of_specializations};
+use super::unresolved::importing_unresolved;
 use super::using_declarations::{uses_by_typedef, uses_by_using};
 
 /// A symbol as it is declared.
@@ -127,7 +128,7 @@ pub(super) struct Beside {
 
 pub(super) struct Beyond {
     pub uses: Vec<LspLocation>,
-    pub left_out: Option<LeftOut>,
+    pub left_out: Vec<LeftOut>,
 }
 
 /// What the references `answered` leave out of the uses of a symbol.
@@ -159,7 +160,7 @@ pub(super) async fn add_by_name(
     client: &LspClient,
     declared: &Declared,
     known: &mut Vec<LspLocation>,
-) -> Result<Option<LeftOut>, LspError> {
+) -> Result<Vec<LeftOut>, LspError> {
     if declared.language() == Language::Python {
         for at in &declared.others {
             let content = tokio::fs::read_to_string(&at.file).await?;
@@ -175,7 +176,9 @@ pub(super) async fn add_by_name(
     let by_using = uses_by_using(client, declared, known).await?;
     add_locations(known, by_using.uses);
     let files = [by_qualifier.unread, by_using.unread].concat();
-    unread(client, declared, known, files).await
+    let mut left_out = importing_unresolved(client, declared, known).await?;
+    left_out.extend(unread(client, declared, known, files).await?);
+    Ok(left_out)
 }
 
 /// Add to `locations` those of `more` it does not hold.

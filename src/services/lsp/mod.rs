@@ -16,7 +16,10 @@ mod qualified;
 mod rename;
 mod service;
 mod specializations;
+mod surroundings;
 mod symbols;
+mod traces;
+mod unresolved;
 mod using_declarations;
 
 use std::path::Path;
@@ -33,6 +36,7 @@ use crate::models::symbol::{Language, Location, Symbol};
 
 pub use deterministic::DeterministicLspService;
 pub use service::DefaultLspService;
+pub use surroundings::SurroundingsLspService;
 
 /// The LSP service every command speaks to. Workspace-dependent queries —
 /// anything whose answer scales with how much of the workspace the server

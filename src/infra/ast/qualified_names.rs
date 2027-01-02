@@ -626,12 +626,13 @@ pub fn may_qualify(content: &str, language: Language, name: &str) -> bool {
     })
 }
 
-/// The keywords of `content` that a server may name nothing at though it has the
-/// type they are of, told without parsing it: each name before a `=` between a
+/// The attributes that `content` names where a server may name nothing though it has
+/// the type they are of, told without parsing it: each name before a `=` between a
 /// `case` that opens a line and the colon that closes its clause, or in a call
-/// that copies with changes. Those of a guard, of a call among the arguments and
-/// after a variable named `case` are among them.
-pub fn keywords_read_past(content: &str) -> BTreeSet<String> {
+/// that copies with changes, and each string given to what takes an attribute by one.
+/// The keywords of a guard, of a call among the arguments and after a variable named
+/// `case` are among them.
+pub fn attributes_read_past(content: &str) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     for (at, word) in content.match_indices("case") {
         let line = content[..at].rsplit('\n').next().unwrap_or_default();
@@ -643,16 +644,55 @@ pub fn keywords_read_past(content: &str) -> BTreeSet<String> {
         }
     }
     for function in COPIES_WITH_CHANGES {
-        for (at, word) in content.match_indices(function) {
-            let arguments = content[at + word.len()..].trim_start().strip_prefix('(');
-            if let Some(arguments) = arguments
-                && !content[..at].ends_with(is_identifier_char)
-            {
-                read_keywords(arguments, ')', &mut names);
-            }
+        for arguments in given_to(content, function) {
+            read_keywords(arguments, ')', &mut names);
+        }
+    }
+    for function in TAKES_AN_ATTRIBUTE {
+        for arguments in given_to(content, function) {
+            read_strings(arguments, &mut names);
         }
     }
     names
+}
+
+/// The text from the arguments on of each call of `function`, by its last name.
+fn given_to<'a>(content: &'a str, function: &'a str) -> impl Iterator<Item = &'a str> {
+    let calls = content.match_indices(function).filter(|(at, _)| {
+        let before = &content[..*at];
+        !before.ends_with(is_identifier_char)
+    });
+    calls.filter_map(|(at, word)| content[at + word.len()..].trim_start().strip_prefix('('))
+}
+
+/// Add to `names` the strings of `arguments` that are identifiers, up to the bracket
+/// that closes them.
+fn read_strings(arguments: &str, names: &mut BTreeSet<String>) {
+    let mut rest = arguments;
+    let mut depth = 0_usize;
+    while let Some(first) = rest.chars().next() {
+        let length = match first {
+            ')' if depth == 0 => return,
+            '#' => rest.find('\n').unwrap_or(rest.len()),
+            '"' | '\'' => {
+                let length = string_length(rest, first);
+                let text = rest[..length].trim_matches(first);
+                if !text.is_empty() && text.chars().all(is_identifier_char) {
+                    names.insert(text.to_string());
+                }
+                length
+            }
+            _ => {
+                match first {
+                    '(' | '[' | '{' => depth += 1,
+                    ')' | ']' | '}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+                first.len_utf8()
+            }
+        };
+        rest = &rest[length..];
+    }
 }
 
 /// Add to `names` the keywords of `text` up to an `end` in no bracket.
@@ -945,7 +985,7 @@ attrs.evolve(
     evolved=1,
 )
 ";
-        let names = keywords_read_past(source);
+        let names = attributes_read_past(source);
         let names: Vec<&str> = names.iter().map(String::as_str).collect();
         let expected = [
             "after", "copied", "cost", "evolved", "guard", "nested", "price", "rate", "size", "tag",

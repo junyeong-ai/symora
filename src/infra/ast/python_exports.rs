@@ -6,12 +6,13 @@
 //! checker refusing the other or `case Order(total)` matching nothing.
 
 use std::collections::BTreeSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use tree_sitter::{Node, Tree};
 
 use super::call_sites::{python_callee, scalar_start};
 use super::class_attributes::{ClassAttribute, attribute_at, attribute_of};
+use super::imported_words::may_lead_within;
 use super::supertypes::{WrittenName, parse};
 use super::{LineStarts, is_identifier_char};
 use crate::models::symbol::Language;
@@ -112,6 +113,43 @@ impl<'a> PythonModule<'a> {
         found
     }
 
+    /// The modules that absolute imports name to take one of `names`, as they are
+    /// written, and where the last word of each stands.
+    pub fn modules_giving(&self, names: &BTreeSet<String>) -> Vec<(&'a str, (u32, u32))> {
+        let text = |node: Node| &self.content[node.byte_range()];
+        let mut found = Vec::new();
+        self.each_node(|statement| {
+            let mut cursor = statement.walk();
+            let named = statement.named_children(&mut cursor).map(|name| {
+                let aliased = name.child_by_field_name("name");
+                aliased.unwrap_or(name)
+            });
+            let named: Vec<Node> = named.filter(|name| name.kind() == "dotted_name").collect();
+            let gives = |name: &Node| {
+                let last = text(*name).rsplit('.').next().unwrap_or_default();
+                names.contains(last.trim())
+            };
+            let modules: Vec<Node> = match statement.kind() {
+                "import_statement" => named.into_iter().filter(gives).collect(),
+                "import_from_statement" => {
+                    let module = statement.child_by_field_name("module_name");
+                    let is_given = named.iter().any(gives);
+                    let absolute = module.filter(|module| module.kind() == "dotted_name");
+                    absolute.filter(|_| is_given).into_iter().collect()
+                }
+                _ => return,
+            };
+            for module in modules {
+                if let Some(last) =
+                    module.named_child(module.named_child_count().wrapping_sub(1) as u32)
+                {
+                    found.push((text(module), scalar_start(self.content, last)));
+                }
+            }
+        });
+        found
+    }
+
     /// Whether what stands at a position is what an import takes, or a module it names.
     pub fn is_imported_at(&self, (line, column): (u32, u32)) -> bool {
         let at = LineStarts::new(self.content).byte(line, column);
@@ -123,14 +161,35 @@ impl<'a> PythonModule<'a> {
     }
 
     fn each_identifier(&self, mut visit: impl FnMut(Node<'_>)) {
-        let mut pending = vec![self.tree.root_node()];
-        while let Some(node) = pending.pop() {
+        self.each_node(|node| {
             if node.kind() == "identifier" {
                 visit(node);
             }
+        });
+    }
+
+    fn each_node(&self, mut visit: impl FnMut(Node<'_>)) {
+        let mut pending = vec![self.tree.root_node()];
+        while let Some(node) = pending.pop() {
+            visit(node);
             let mut cursor = node.walk();
             pending.extend(node.named_children(&mut cursor));
         }
+    }
+
+    /// Where a `from … import name` binds a global to `name`, as it is given.
+    pub fn globals_imported(&self, name: &str) -> Vec<(u32, u32)> {
+        let mut found = Vec::new();
+        self.each_statement(|node| {
+            if node.kind() == "import_from_statement" {
+                let mut cursor = node.walk();
+                let given = node.children_by_field_name("name", &mut cursor);
+                let given = given.filter(|given| &self.content[given.byte_range()] == name);
+                found.extend(given.map(|given| scalar_start(self.content, given)));
+            }
+        });
+        found.sort();
+        found
     }
 
     /// Where each `from … import *` names its module, by the last word of it.
@@ -177,21 +236,6 @@ impl<'a> PythonModule<'a> {
                 named
                     .filter(|entry| globals.contains(&text(*entry)))
                     .map(|entry| WrittenName::of(self.content, entry)),
-    /// Where a `from … import name` binds a global to `name`, as it is given.
-    pub fn globals_imported(&self, name: &str) -> Vec<(u32, u32)> {
-        let mut found = Vec::new();
-        self.each_statement(|node| {
-            if node.kind() == "import_from_statement" {
-                let mut cursor = node.walk();
-                let given = node.children_by_field_name("name", &mut cursor);
-                let given = given.filter(|given| &self.content[given.byte_range()] == name);
-                found.extend(given.map(|given| scalar_start(self.content, given)));
-            }
-        });
-        found.sort();
-        found
-    }
-
             );
         });
         entries.sort_by_key(|entry| (entry.line, entry.column));
@@ -276,12 +320,17 @@ impl<'a> PythonModule<'a> {
     }
 }
 
-/// Every word of the imports of `content`, told without parsing it: those of a line
-/// that opens with `import` or `from`, and to the end of a bracket it opens or a
-/// backslash goes on from.
-pub fn words_of_python_imports(content: &str) -> BTreeSet<String> {
+/// Every word of the imports of the code of `file`, told without parsing it: those of a
+/// line that opens with `import` or `from`, and to the end of a bracket it opens or a
+/// backslash goes on from. Of the relative imports, those of a module outside `within`
+/// are passed over, where that is given.
+pub fn words_of_python_imports(
+    file: &Path,
+    content: &str,
+    within: Option<&Path>,
+) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
-    let (mut goes_on, mut is_bracketed) = (false, false);
+    let (mut goes_on, mut is_bracketed, mut is_passed) = (false, false, false);
     for line in content.lines() {
         let line = line.trim();
         let opens = ["import ", "from "]
@@ -291,12 +340,34 @@ pub fn words_of_python_imports(content: &str) -> BTreeSet<String> {
             continue;
         }
         let code = line.split('#').next().unwrap_or_default();
+        if !goes_on {
+            let module = relative_module(file, code);
+            is_passed = match (within, module) {
+                (Some(within), Some(module)) => !may_lead_within(&module, within),
+                _ => false,
+            };
+        }
         let named = code.split(|c| !is_identifier_char(c));
-        words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
+        words.extend(
+            named
+                .filter(|word| !(is_passed || word.is_empty()))
+                .map(str::to_string),
+        );
         is_bracketed = (is_bracketed || code.contains('(')) && !code.contains(')');
         goes_on = is_bracketed || code.ends_with('\\');
     }
     words
+}
+
+/// The path, without an extension, of the module that `statement` of `file` imports from
+/// by a relative name.
+fn relative_module(file: &Path, statement: &str) -> Option<PathBuf> {
+    let named = statement.strip_prefix("from ")?.split_whitespace().next()?;
+    let name = named.trim_start_matches('.');
+    let above = named.len() - name.len();
+    let package = file.ancestors().nth(above).filter(|_| above > 0)?;
+    let steps = name.split('.').filter(|step| !step.is_empty());
+    Some(steps.fold(package.to_path_buf(), |module, step| module.join(step)))
 }
 
 /// The statement of a module that binds a global to an identifier. `import a.b`
@@ -505,14 +576,14 @@ class A:
             .enumerate()
             .filter(|(_, line)| line.contains("import"))
         {
-            let words = words_of_python_imports(line);
+            let words = words_of_python_imports(Path::new("a.py"), line, None);
             assert!(
                 line.split([' ', ',', '.'])
                     .all(|word| word.is_empty() || words.contains(word))
             );
         }
         let split = "from a import (b,  # c\n  d\n)\ne = 1\nimport \\\n  f\nimportant = g\n";
-        let words = words_of_python_imports(split);
+        let words = words_of_python_imports(Path::new("a.py"), split, None);
         for word in ["a", "b", "d", "f"] {
             assert!(words.contains(word), "{word}");
         }

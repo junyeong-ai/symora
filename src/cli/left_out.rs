@@ -20,14 +20,18 @@ pub fn left_out_hints<'a>(
     let mut hints = Vec::new();
     let mut unread: BTreeMap<&str, BTreeSet<&PathBuf>> = BTreeMap::new();
     let mut beyond: BTreeSet<&PathBuf> = BTreeSet::new();
+    let mut outside: BTreeMap<&PathBuf, BTreeSet<&PathBuf>> = BTreeMap::new();
     for part in left_out {
-        match part.cause {
+        match &part.cause {
             LeftOutCause::Unread => {
                 for file in &part.files {
                     unread.entry(unread_place(file)).or_default().insert(file);
                 }
             }
             LeftOutCause::NotSource => beyond.extend(&part.files),
+            LeftOutCause::OutsideRoot { top } => {
+                outside.entry(top).or_default().extend(&part.files)
+            }
             _ => hints.push(hint_of(&part.cause, &part.files, root)),
         }
     }
@@ -36,6 +40,10 @@ pub fn left_out_hints<'a>(
     if !beyond.is_empty() {
         hints.push(hint_of(&LeftOutCause::NotSource, beyond, root));
     }
+    hints.extend(outside.into_iter().map(|(top, files)| {
+        let cause = LeftOutCause::OutsideRoot { top: top.clone() };
+        hint_of(&cause, files, top)
+    }));
     hints
 }
 
@@ -52,12 +60,16 @@ fn unread_place(file: &Path) -> &'static str {
     }
 }
 
-/// The part of what an answer leaves out that no marker beside its count says:
-/// `indexing` or a row's `refs_status` says the rest.
+/// The part of what an answer leaves out that no marker beside its count says, or that
+/// one remedy counts for every symbol asked about: `indexing` or a row's `refs_status`
+/// says the rest.
 pub fn unmarked(left_out: Vec<LeftOut>) -> impl Iterator<Item = LeftOut> {
-    left_out
-        .into_iter()
-        .filter(|part| matches!(part.cause, LeftOutCause::Unread | LeftOutCause::NotSource))
+    left_out.into_iter().filter(|part| {
+        matches!(
+            part.cause,
+            LeftOutCause::Unread | LeftOutCause::NotSource | LeftOutCause::OutsideRoot { .. }
+        )
+    })
 }
 
 impl Anchor {
@@ -81,6 +93,13 @@ fn hint_of<'a>(
 ) -> String {
     let files: Vec<&PathBuf> = files.into_iter().collect();
     let place = files.first().map_or("", |file| unread_place(file));
+    let remedy = match files.first().map(|file| Language::from_path(file)) {
+        Some(Language::Python) => {
+            "Install the package in the project's environment, or name the directory it is \
+             imported from in `environment.root` of ty.toml,"
+        }
+        _ => "Install or build the workspace's packages",
+    };
     let files: Vec<String> = files
         .into_iter()
         .map(|file| {
@@ -98,8 +117,8 @@ fn hint_of<'a>(
         ),
         LeftOutCause::Unresolved { package } => format!(
             "{count} file(s) use the name and import `{package}`, which resolves to nothing \
-             there, so their uses are not counted: {named}. Install or build the workspace's \
-             packages and ask again, or search the name in them with `rg`"
+             there, so their uses are not counted: {named}. {remedy} and ask again, or search \
+             the name in them with `rg`"
         ),
         LeftOutCause::Copied { package, directory } => format!(
             "{count} file(s) use the name and import `{package}`, which resolves to another copy \
@@ -124,6 +143,12 @@ fn hint_of<'a>(
         LeftOutCause::NotSource => format!(
             "{count} file(s) that are not the project's source, left out by its ignore rules or \
              outside its root, hold uses that are not counted: {named}"
+        ),
+        LeftOutCause::OutsideRoot { top } => format!(
+            "{count} file(s) elsewhere in the repository may use it and are not read from this \
+             directory, so their uses are not counted: {named}. Run the command in {} instead, \
+             with the path from there",
+            top.display()
         ),
     }
 }

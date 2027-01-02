@@ -85,7 +85,7 @@ async fn call_hierarchy(
                     false => GivenUses::default(),
                 };
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(given.degradation()));
+                let indexing = client.indexing_query(waited.max(given.waited));
 
                 let prepare_params = serde_json::json!({
                     "textDocument": { "uri": uri },

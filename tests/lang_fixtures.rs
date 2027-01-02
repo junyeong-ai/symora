@@ -1005,6 +1005,52 @@ fn a_python_name_whose_declaration_stays_is_not_renamed() {
     assert_eq!(page["items"][0]["edit_count"], 2, "{page}");
 }
 
+/// A package the environment does not hold leads from the files that import it to
+/// nothing, and the configuration the hint names has their uses counted.
+#[test]
+#[ignore = "requires ty; run: cargo test --test lang_fixtures -- --ignored"]
+fn python_uses_behind_an_import_that_leads_to_nothing_are_told() {
+    require("ty");
+    let repo = repository(&[
+        ("svc/src/cart/__init__.py", ""),
+        (
+            "svc/src/cart/shop.py",
+            "class Order:\n    def pay(self): ...\n\n\ndef settle(way): ...\n",
+        ),
+        (
+            "svc/tests/test_shop.py",
+            "from cart.shop import Order, settle\n\nOrder().pay()\nsettle(way=1)\n",
+        ),
+        ("other.py", "from missing import Order\n\nOrder().pay()\n"),
+    ]);
+    let session = Session::new("an_import_that_leads_to_nothing", repo.path());
+    let places = [
+        "svc/src/cart/shop.py:1:7",
+        "svc/src/cart/shop.py:2:9",
+        "svc/src/cart/shop.py:5:5",
+        "svc/src/cart/shop.py:5:12",
+    ];
+    for at in places {
+        let page = session.ask(&["refs", at]);
+        assert_eq!(page["indexing"], "partial", "{page}");
+        let told = page["hints"].to_string();
+        assert!(
+            told.contains("1 file(s) use the name and import `cart.shop`")
+                && told.contains("svc/tests/test_shop.py"),
+            "{told}"
+        );
+        let refused = session.ask(&["rename", at, "renamed"]);
+        assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+    }
+    let config = "[environment]\nroot = [\"./svc/src\"]\n";
+    std::fs::write(repo.path().join("ty.toml"), config).unwrap();
+    for at in places {
+        let page = session.ask(&["refs", at]);
+        assert_eq!(files(&page, "items"), ["svc/tests/test_shop.py"], "{page}");
+        assert!(page.get("indexing").is_none(), "{page}");
+    }
+}
+
 /// What an import calls a name is renamed with every use of it, whichever of them is
 /// asked about: ty takes the one made through the module for a use of what is imported.
 #[test]
@@ -2202,6 +2248,160 @@ fn an_impl_block_reads_as_an_impl_from_rust_analyzer_and_the_grammar() {
     assert_eq!(impls(&chosen), [7, 13], "{selected}");
 }
 
+/// A server reads the directory a command runs in. What the rest of the repository may
+/// use is told with where to count it, and keeps a rename and a checked delete from
+/// going ahead; a file there that imports another module of the same name is no use.
+#[test]
+#[ignore = "requires ty, tsc 7 and gopls; run: cargo test --test lang_fixtures -- --ignored"]
+fn uses_outside_the_directory_of_a_command_are_told() {
+    for server in ["ty", "tsc", "gopls"] {
+        require(server);
+    }
+    let config = "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"*.ts\"]}\n";
+    let repo = repository(&[
+        (
+            "py/shop/pricing.py",
+            "def pay(): ...\n\n\nclass Box:\n    def weigh(self): ...\n\n\ndef lonely(): ...\n",
+        ),
+        (
+            "scripts/run.py",
+            "from py.shop.pricing import Box, pay\n\npay()\nBox().weigh()\n",
+        ),
+        ("scripts/own/a.py", "from .b import lonely\n\nlonely()\n"),
+        ("scripts/own/b.py", "def lonely(): ...\n"),
+        (
+            "lib/package.json",
+            "{\"name\": \"@acme/lib\", \"type\": \"module\"}\n",
+        ),
+        ("lib/tsconfig.json", config),
+        (
+            "lib/index.ts",
+            "export function pay() {}\nexport class Box {\n  weigh() {}\n}\n\
+             export function lonely() {}\n",
+        ),
+        ("app/tsconfig.json", config),
+        (
+            "app/main.ts",
+            "import { Box, pay } from \"@acme/lib\";\npay();\nnew Box().weigh();\n",
+        ),
+        (
+            "app/own.ts",
+            "import { lonely } from \"./index.js\";\nlonely();\n",
+        ),
+        ("app/index.ts", "export function lonely() {}\n"),
+        ("core/go.mod", "module acme.com/core\n\ngo 1.22\n"),
+        (
+            "core/a.go",
+            "package core\n\nfunc Pay() {}\n\ntype Box struct{}\n\nfunc (Box) Weigh() {}\n\n\
+             func Lonely() {}\n",
+        ),
+        (
+            "cmd/go.mod",
+            "module acme.com/cmd\n\ngo 1.22\n\nrequire acme.com/core v0.0.0\n\n\
+             replace acme.com/core => ../core\n",
+        ),
+        (
+            "cmd/main.go",
+            "package main\n\nimport \"acme.com/core\"\n\nfunc main() {\n\tcore.Pay()\n\t\
+             core.Box{}.Weigh()\n}\n",
+        ),
+    ]);
+    let status = Command::new("git")
+        .args(["add", "--all"])
+        .current_dir(repo.path())
+        .status();
+    assert!(status.expect("git").success());
+    for (directory, file, used, unused, user) in [
+        (
+            "py",
+            "shop/pricing.py",
+            ["pay", "Box/weigh"],
+            "lonely",
+            "scripts/run.py",
+        ),
+        (
+            "lib",
+            "index.ts",
+            ["pay", "Box/weigh"],
+            "lonely",
+            "app/main.ts",
+        ),
+        ("core", "a.go", ["Pay", "Weigh"], "Lonely", "cmd/main.go"),
+    ] {
+        let session = Session::new(
+            &format!("uses_outside_the_directory_{directory}"),
+            &repo.path().join(directory),
+        );
+        for symbol in used {
+            let page = session.ask(&["refs", file, "--symbol", symbol]);
+            assert_eq!(page["indexing"], "partial", "{directory}: {page}");
+            let told = page["hints"].to_string();
+            assert!(
+                told.contains(&format!("not counted: {user}. Run")),
+                "{told}"
+            );
+            for refused in [
+                session.ask(&["rename", file, "--symbol", symbol, "Renamed"]),
+                session.ask(&[
+                    "edit",
+                    "delete",
+                    file,
+                    "--symbol",
+                    symbol,
+                    "--expect-no-references",
+                ]),
+            ] {
+                assert_eq!(refused["error"]["code"], "precondition_failed", "{refused}");
+                let hint = refused["error"]["hint"].as_str().unwrap();
+                assert!(hint.contains(user), "{hint}");
+            }
+        }
+        let page = session.ask(&["refs", file, "--symbol", unused]);
+        assert_eq!(page["count"], 0, "{page}");
+        assert_ne!(page["indexing"], "partial", "{page}");
+    }
+}
+
+/// tsc renames the importers of what a module exports by its name and by `default` too,
+/// and goes on exporting it by the old name.
+#[test]
+#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
+fn a_typescript_export_is_renamed_with_its_importers() {
+    require("tsc");
+    let repo = repository(&[
+        (
+            "tsconfig.json",
+            "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"*.ts\"]}\n",
+        ),
+        (
+            "a.ts",
+            "function pay() {}\nexport { pay };\nexport default pay;\n\
+             function kept() {}\nexport { kept };\n",
+        ),
+        (
+            "b.ts",
+            "import given, { kept, pay } from \"./a.js\";\ngiven();\nkept();\npay();\n",
+        ),
+        ("c.ts", "export { pay } from \"./a.js\";\n"),
+    ]);
+    let session = Session::new("an_export_renamed_with_its_importers", repo.path());
+    for (at, name) in [("a.ts:1:10", "charge"), ("a.ts:4:10", "held")] {
+        let page = session.ask(&["rename", at, name, "--accept-unconfirmed"]);
+        assert!(page["count"].as_u64() > Some(0), "{page}");
+    }
+    let read = |file: &str| std::fs::read_to_string(repo.path().join(file)).unwrap();
+    assert_eq!(
+        read("a.ts"),
+        "function charge() {}\nexport { charge };\nexport default charge;\n\
+         function held() {}\nexport { held as kept };\n"
+    );
+    assert_eq!(
+        read("b.ts"),
+        "import given, { kept, charge } from \"./a.js\";\ngiven();\nkept();\ncharge();\n"
+    );
+    assert_eq!(read("c.ts"), "export { charge as pay } from \"./a.js\";\n");
+}
+
 /// Hold one language's server to its sample (see [`marked_uses`]).
 fn assert_marked_uses(
     language: &str,
@@ -2249,43 +2449,3 @@ fn every_marked_use_is_answered_in_cpp() {
     require("clangd");
     assert_marked_uses("cpp", "//", false, marked_uses::write_compile_commands);
 }
-/// tsc renames the importers of what a module exports by its name and by `default` too,
-/// and goes on exporting it by the old name.
-#[test]
-#[ignore = "requires tsc 7; run: cargo test --test lang_fixtures -- --ignored"]
-fn a_typescript_export_is_renamed_with_its_importers() {
-    require("tsc");
-    let repo = repository(&[
-        (
-            "tsconfig.json",
-            "{\"compilerOptions\": {\"module\": \"nodenext\"}, \"include\": [\"*.ts\"]}\n",
-        ),
-        (
-            "a.ts",
-            "function pay() {}\nexport { pay };\nexport default pay;\n\
-             function kept() {}\nexport { kept };\n",
-        ),
-        (
-            "b.ts",
-            "import given, { kept, pay } from \"./a.js\";\ngiven();\nkept();\npay();\n",
-        ),
-        ("c.ts", "export { pay } from \"./a.js\";\n"),
-    ]);
-    let session = Session::new("an_export_renamed_with_its_importers", repo.path());
-    for (at, name) in [("a.ts:1:10", "charge"), ("a.ts:4:10", "held")] {
-        let page = session.ask(&["rename", at, name, "--accept-unconfirmed"]);
-        assert!(page["count"].as_u64() > Some(0), "{page}");
-    }
-    let read = |file: &str| std::fs::read_to_string(repo.path().join(file)).unwrap();
-    assert_eq!(
-        read("a.ts"),
-        "function charge() {}\nexport { charge };\nexport default charge;\n\
-         function held() {}\nexport { held as kept };\n"
-    );
-    assert_eq!(
-        read("b.ts"),
-        "import given, { kept, charge } from \"./a.js\";\ngiven();\nkept();\ncharge();\n"
-    );
-    assert_eq!(read("c.ts"), "export { charge as pay } from \"./a.js\";\n");
-}
-

@@ -146,7 +146,7 @@ pub(super) async fn rename(
                 let mut given =
                     give_uses(&client, max_file_size, UsesOf::references(&file, position)).await?;
                 let waited = ensure_indexed(&client, &file, manager.root()).await?;
-                let indexing = client.indexing_query(waited.max(given.degradation()));
+                let indexing = client.indexing_query(waited.max(given.waited));
                 let result = request_rename(&client, &file, position, &new_name).await;
                 let is_refused = matches!(result, Err(LspError::ServerError { .. }));
                 if is_refused && waited.is_none() && client.reads_no_crate_with(&file).await? {

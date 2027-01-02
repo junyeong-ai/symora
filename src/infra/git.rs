@@ -91,12 +91,15 @@ impl Tracked {
     }
 }
 
+/// The top directory of the repository around `root`, or of the submodule.
+pub fn top_of(root: &Path) -> Option<&Path> {
+    root.ancestors().find(|dir| dir.join(".git").exists())
+}
+
 /// The index of the repository around `root`, which git writes anew when what
 /// it tracks changes.
 pub fn index_of(root: &Path) -> Option<PathBuf> {
-    let entry = (root.ancestors())
-        .map(|dir| dir.join(".git"))
-        .find(|entry| entry.exists())?;
+    let entry = top_of(root)?.join(".git");
     if entry.is_dir() {
         return Some(entry.join("index"));
     }

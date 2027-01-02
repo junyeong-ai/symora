@@ -3,6 +3,7 @@ pub mod class_attributes;
 mod go_declarations;
 pub mod grammar;
 pub mod import_aliases;
+mod imported_words;
 pub mod line_starts;
 pub mod module_exports;
 pub mod module_imports;
@@ -11,8 +12,8 @@ pub mod pattern;
 pub mod python_exports;
 pub mod qualified_names;
 pub mod supertypes;
-mod templates;
 mod syntax_errors;
+mod templates;
 pub mod test_regions;
 pub mod unread_names;
 
@@ -21,6 +22,7 @@ pub use class_attributes::{ClassAttribute, DeclaredAs, attribute_at, attribute_o
 pub use go_declarations::{GoInterface, declared_in_package_too, interface_at, methods_named};
 pub use grammar::grammar;
 pub use import_aliases::{import_aliases, is_alias_at};
+pub use imported_words::imported_words;
 pub use line_starts::LineStarts;
 pub use module_exports::{is_listed_export, module_export, name_given_to};
 pub use module_imports::{
@@ -30,7 +32,7 @@ pub use module_imports::{
 pub use names::can_hold_name;
 pub use python_exports::{PythonModule, module_name, words_of_python_imports};
 pub use qualified_names::{
-    Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify,
+    Form, Holder, QualifiedName, Through, attributes_read_past, holder_of, may_qualify,
     parameter_in_overloads, parameter_of, qualified_at, qualified_names, taken_at, taken_of,
     takes_any_keyword,
 };
@@ -38,9 +40,9 @@ pub use supertypes::{
     NamedSupertypes, PythonProtocol, WrittenName, final_generic_classes, is_brought_in_at,
     python_protocols, subtype_at, supertypes_of_member, supertypes_of_type, tags_with_typedef,
 };
+pub use syntax_errors::syntax_error_made;
 pub use templates::{TemplateDeclaration, is_primary_template_at, template_declarations};
 pub use test_regions::{has_test_regions, test_regions};
-pub use syntax_errors::syntax_error_made;
 pub use unread_names::{may_leave_names_unread, unread_names};
 
 pub fn is_identifier_char(c: char) -> bool {

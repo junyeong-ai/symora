@@ -12,8 +12,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use super::LspClient;
 use super::tsc_projects::source_extensions;
 use crate::infra::ast::{
-    WrittenName, final_generic_classes, keywords_read_past, may_leave_names_unread, taken_of,
-    words_of_module_imports, words_of_python_imports,
+    WrittenName, attributes_read_past, final_generic_classes, imported_words,
+    may_leave_names_unread,
 };
 use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::infra::go_builds::is_constrained;
@@ -60,8 +60,8 @@ impl BlindSpots {
 
 impl LspClient {
     /// The files where the server may read past a use of a symbol named `name`:
-    /// a Python class pattern or a call that copies with changes with that keyword, a
-    /// macro or conditional code in Rust and C++, and a Go file that some builds leave
+    /// a Python class pattern or a call that copies with changes with that keyword, or a
+    /// call given it by a string, a macro or conditional code in Rust and C++, and a Go file that some builds leave
     /// out.
     pub async fn blind_spots(&self, name: &str) -> Vec<PathBuf> {
         let may_name = |spot: &&BlindSpot| match &spot.names {
@@ -138,14 +138,14 @@ fn find(root: &Path, language: Language, at: u64) -> Found {
                 file: file.clone(),
                 names,
             }));
-            let words = match language {
-                Language::Python => words_of_python_imports(&text),
-                Language::TypeScript | Language::JavaScript => words_of_module_imports(file, &text),
-                _ => BTreeSet::new(),
-            };
-            let taken = taken_of(&text, &words);
-            for word in words.into_iter().chain(taken) {
-                found.importing.entry(word).or_default().push(file.clone());
+            // No other server is asked by what a file imports.
+            if matches!(
+                language,
+                Language::Python | Language::TypeScript | Language::JavaScript
+            ) {
+                for word in imported_words(file, &text, None) {
+                    found.importing.entry(word).or_default().push(file.clone());
+                }
             }
             if language == Language::Python {
                 let classes = final_generic_classes(&text).into_iter();
@@ -173,8 +173,8 @@ fn find(root: &Path, language: Language, at: u64) -> Found {
 fn names_read_past(language: Language, file: &Path, text: &str) -> Option<Names> {
     match language {
         Language::Python => {
-            let keywords = keywords_read_past(text);
-            (!keywords.is_empty()).then_some(Names::These(keywords))
+            let attributes = attributes_read_past(text);
+            (!attributes.is_empty()).then_some(Names::These(attributes))
         }
         Language::Rust | Language::Cpp => {
             may_leave_names_unread(text, language).then_some(Names::Any)
