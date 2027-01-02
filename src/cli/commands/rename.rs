@@ -24,7 +24,7 @@ use crate::constants::defaults::SERVER_QUERY_CONCURRENCY;
 use crate::error::LspError;
 use crate::infra::ast::{
     Holder, PythonModule, WrittenName, attribute_at, can_hold_name, declared_in_package_too,
-    holder_of, identifier_at,
+    holder_of, identifier_at, imports_name,
 };
 use crate::models::lsp::{
     FileChangeWithEdits, FindSymbolsOptions, Indexed, IndexingDegradation, Position, Range,
@@ -627,7 +627,7 @@ fn shares_an_edit(one: &RenameResult, other: &RenameResult) -> bool {
 }
 
 /// A hint of where `new_name` already names something that the renamed symbol
-/// would hide or be hidden by: a declaration or a Python import in a scope it
+/// would hide or be hidden by: a declaration or an import in a scope it
 /// shares ([`taken_beside`]), or a member of a class above or below its own. What
 /// runs then is another, and nothing says so. A local variable is not looked
 /// for.
@@ -704,10 +704,18 @@ fn taken_beside(
         let lines: Vec<String> = beside
             .map(|symbol| format!("{at}:{}", symbol.location.line))
             .collect();
+        let language = Language::from_path(file);
         let is_imported = || {
             is_global
-                && Language::from_path(file) == Language::Python
-                && PythonModule::read(content).is_some_and(|module| module.binds(new_name))
+                && match language {
+                    Language::Python => {
+                        PythonModule::read(content).is_some_and(|module| module.binds(new_name))
+                    }
+                    Language::TypeScript | Language::JavaScript => {
+                        imports_name(content, language, new_name)
+                    }
+                    _ => false,
+                }
         };
         match lines.is_empty() {
             false => taken.extend(lines),
@@ -873,6 +881,10 @@ mod tests {
             "import os.path\nfrom core import fetch\nfrom json import load, dump\n",
         );
         write(
+            "use.ts",
+            "import { load } from \"./a.js\";\nfunction fetch() {}\n",
+        );
+        write(
             "lib.rs",
             "fn fetch() {}\nmod tests {\n    fn load() {}\n}\nfn dump() {}\n",
         );
@@ -899,6 +911,7 @@ mod tests {
         assert_eq!(told("dump", &global).unwrap(), "use.py");
         assert_eq!(told("os", &global).unwrap(), "use.py");
         assert_eq!(told("path", &global), None);
+        assert_eq!(told("load", &[("use.ts", 2, 10)]).unwrap(), "use.ts");
         assert_eq!(told("stop", &global), None);
         assert_eq!(told("run", &[("core.py", 4, 9)]).unwrap(), "core.py:5");
         assert_eq!(told("stop", &[("core.py", 4, 9)]), None);

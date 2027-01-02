@@ -76,6 +76,33 @@ fn import_at(string: Node, specifier: &str, content: &str) -> ModuleImport {
     }
 }
 
+/// Whether an import gives the file `name`.
+pub fn imports_name(content: &str, language: Language, name: &str) -> bool {
+    let Some(tree) = parse_module(content, language) else {
+        return false;
+    };
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        let given = match node.kind() {
+            "program" | "import_statement" | "import_clause" | "named_imports" => None,
+            "namespace_import" | "import_require_clause" => node.named_child(0),
+            "import_specifier" => {
+                (node.child_by_field_name("alias")).or_else(|| node.child_by_field_name("name"))
+            }
+            "identifier" => Some(node),
+            _ => continue,
+        };
+        if given.is_some_and(|given| &content[given.byte_range()] == name) {
+            return true;
+        }
+        if given.is_none() {
+            let mut cursor = node.walk();
+            pending.extend(node.named_children(&mut cursor));
+        }
+    }
+    false
+}
+
 /// Where the code of `content` names one of `names`, in order: a comment or a
 /// string that spells one does not.
 pub fn names_in(content: &str, language: Language, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
@@ -128,6 +155,20 @@ fn default_of<'a>(statement: Node<'a>, content: &str) -> Option<Node<'a>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_names_an_import_gives_are_told_from_those_it_takes() {
+        let content = "import Box, { area, size as 크기 } from \"a\";\n\
+                       import * as all from \"b\";\nimport old = require(\"c\");\n\
+                       import type { Kind } from \"d\";\nconst local = area(1);\n";
+        let imports = |name| imports_name(content, Language::TypeScript, name);
+        for name in ["Box", "area", "크기", "all", "old", "Kind"] {
+            assert!(imports(name), "{name}");
+        }
+        for name in ["size", "local", "a"] {
+            assert!(!imports(name), "{name}");
+        }
+    }
 
     #[test]
     fn every_way_to_import_a_module_is_read_and_a_string_beside_them_is_not() {

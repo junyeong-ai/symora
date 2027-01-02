@@ -22,7 +22,7 @@ pub use grammar::grammar;
 pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
 pub use module_exports::{module_export, name_given_to};
-pub use module_imports::{ModuleImport, module_imports, names_in};
+pub use module_imports::{ModuleImport, imports_name, module_imports, names_in};
 pub use names::can_hold_name;
 pub use python_exports::{PythonModule, words_of_imports};
 pub use qualified_names::{
