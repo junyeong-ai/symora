@@ -2,11 +2,16 @@
 
 use std::collections::BTreeSet;
 use std::ops::RangeInclusive;
+use std::path::Path;
 
 use tree_sitter::Node;
 
+use super::is_identifier_char;
 use super::module_exports::parse_module;
 use crate::models::symbol::Language;
+
+/// The module a directory is imported as.
+const INDEX: &str = "index";
 
 /// An `import`, `export … from`, `import()` or `require` of a module.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,6 +79,111 @@ fn import_at(string: Node, specifier: &str, content: &str) -> ModuleImport {
         default: default_of(statement, content).map(|name| position(name, content)),
         lines: statement.start_position().row as u32 + 1..=statement.end_position().row as u32 + 1,
     }
+}
+
+/// The words that imports name the module at `file` by ([`word_of`]).
+pub fn names_of_module(file: &Path) -> Vec<String> {
+    let path = file.with_extension("");
+    let directory = path.parent().filter(|_| path.ends_with(INDEX));
+    let paths = [Some(path.as_path()), directory].into_iter().flatten();
+    let words = |path: &Path| {
+        let last = path.file_name().unwrap_or_default().to_string_lossy();
+        [path.to_string_lossy().into_owned(), last.into_owned()]
+    };
+    paths.flat_map(words).collect()
+}
+
+/// What tells which module `specifier` names where `file` imports it: the path to it of
+/// a relative one, and of another, which a configuration or a package leads to its
+/// module, the last part. Neither has the extension of a source file.
+fn word_of(file: &Path, specifier: &str) -> String {
+    let (path, name) = specifier.rsplit_once('/').unwrap_or(("", specifier));
+    let is_source = |extension: &str| {
+        [Language::TypeScript, Language::JavaScript]
+            .iter()
+            .any(|language| language.extensions().contains(&extension))
+    };
+    let name = match name.rsplit_once('.') {
+        Some((name, extension)) if is_source(extension) => name,
+        _ => name,
+    };
+    if !is_relative(specifier) {
+        return name.to_string();
+    }
+    let mut module = file.parent().unwrap_or(Path::new("")).to_path_buf();
+    for part in path.split('/').chain([name]) {
+        match part {
+            "" | "." => {}
+            ".." => _ = module.pop(),
+            part => module.push(part),
+        }
+    }
+    module.to_string_lossy().into_owned()
+}
+
+fn is_relative(specifier: &str) -> bool {
+    matches!(specifier.split('/').next(), Some("." | ".."))
+}
+
+/// Whether the code of `file` imports `module` by a relative path, which needs no
+/// server to tell.
+pub fn imports_by_path(file: &Path, content: &str, module: &Path) -> bool {
+    let names = names_of_module(module);
+    let imports = module_imports(content, Language::from_path(file), is_relative);
+    let mut modules = imports
+        .iter()
+        .map(|import| word_of(file, &import.specifier));
+    modules.any(|module| names.contains(&module))
+}
+
+/// Where the code of `file` imports one of `names`: what it takes, or a module by its
+/// word ([`word_of`]).
+pub fn imported_at(file: &Path, content: &str, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
+    let language = Language::from_path(file);
+    let imports = module_imports(content, language, |_| true);
+    let mut found = names_in(content, language, names);
+    found.retain(|(line, _)| imports.iter().any(|import| import.lines.contains(line)));
+    let modules = imports.iter();
+    found.extend(
+        modules
+            .filter(|import| names.contains(&word_of(file, &import.specifier)))
+            .map(|import| import.at),
+    );
+    found
+}
+
+/// Every word that [`imported_at`] may find in the code of `file`, told without parsing
+/// it: before each quoted path that an import can be of, back to the word its statement
+/// opens with.
+pub fn words_of_module_imports(file: &Path, content: &str) -> BTreeSet<String> {
+    let mut words = BTreeSet::new();
+    let mut after = 0;
+    for (quote, mark) in content.match_indices(['"', '\'']) {
+        if quote < after {
+            continue;
+        }
+        let before = content[after..quote].trim_end();
+        let called = before.strip_suffix('(').map(str::trim_end);
+        let takes = match called {
+            Some(called) => ["require", "import"]
+                .iter()
+                .any(|word| called.ends_with(word)),
+            None => ["from", "import"].iter().any(|word| before.ends_with(word)),
+        };
+        let rest = &content[quote + 1..];
+        let Some(end) = rest.find(mark).filter(|_| takes) else {
+            continue;
+        };
+        let opens = ["import", "export", "const", "let", "var"]
+            .iter()
+            .filter_map(|word| before.rfind(&format!("{word} ")))
+            .max();
+        let named = before[opens.unwrap_or(before.len())..].split(|c| !is_identifier_char(c));
+        words.extend(named.filter(|word| !word.is_empty()).map(str::to_string));
+        words.insert(word_of(file, &rest[..end]));
+        after = quote + 1 + end + 1;
+    }
+    words
 }
 
 /// Whether an import gives the file `name`.
@@ -198,6 +308,44 @@ mod tests {
                 ((7, 30), None, 7..=7),
             ]
         );
+    }
+
+    /// Each is found by its words alone too, which are all that tells of a file
+    /// without parsing it.
+    #[test]
+    fn what_an_import_takes_is_found_by_its_name_and_its_module_by_its_path() {
+        let content = "// don't\n\
+                       import area, { area as a, type Box } from \"./shape.js\";\n\
+                       export {\n  area } from '../lib/shape';\n\
+                       const { area: b,\n  Box: c } = require( '@x/shape' );\n\
+                       const d = await import('..'); const e = \"shape\" + area;\n\
+                       import * as all from './a.test';\n\
+                       const area = 1;\n";
+        let file = Path::new("/src/lib/use.ts");
+        let imported = |names: &[&str]| {
+            let words = words_of_module_imports(file, content);
+            assert!(names.iter().all(|name| words.contains(*name)), "{words:?}");
+            let names = names.iter().map(|name| name.to_string()).collect();
+            let mut found = imported_at(file, content, &names);
+            found.sort();
+            found
+        };
+        assert_eq!(imported(&["Box"]), [(2, 32), (6, 3)]);
+        assert_eq!(imported(&["/src/lib/shape"]), [(2, 44), (4, 16)]);
+        assert_eq!(imported(&["shape"]), [(6, 24)]);
+        assert_eq!(imported(&["/src"]), [(7, 25)]);
+        assert_eq!(imported(&["/src/lib/a.test"]), [(8, 23)]);
+        assert_eq!(imported(&["area"])[..4], [(2, 8), (2, 16), (4, 3), (5, 9)]);
+        for (module, is_imported) in [
+            ("/src/lib/shape.ts", true),
+            ("/src/index.tsx", true),
+            ("/src/lib/a.test.ts", true),
+            ("/src/lib/a.ts", false),
+            ("/x/shape.ts", false),
+        ] {
+            let found = imports_by_path(file, content, Path::new(module));
+            assert_eq!(found, is_imported, "{module}");
+        }
     }
 
     #[test]

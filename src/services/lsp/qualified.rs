@@ -1,13 +1,17 @@
-//! The uses of a Python name where ty names nothing at it.
+//! The uses of a name where the server names nothing at it.
 //!
 //! ty (1.5.0) leaves a name out of every answer, with nothing to say so, as an
 //! attribute of a value whose type it does not know or of an instance of a generic
 //! `@final` class, as a keyword of a class pattern or of `replace(order, total=0)`,
 //! and in code it takes not to run, where it still finds what is written alone. It
 //! says what the name is reached through all the same, as an object's class or a
-//! function that is called, and that tells what the name is. Where it does not, the
-//! file is told of if it uses the name, or imports something its module declares:
-//! anywhere else what is spelled the same may as well be of anything.
+//! function that is called, and that tells what the name is. tsc (7.1.2) leaves out a
+//! member of a value it has no type of, as a parameter of plain JavaScript, and says
+//! nothing else of it.
+//!
+//! Where nothing tells what the name is, as of a keyword that a call hands on, the file
+//! is told of if it uses the name, or imports something its module declares: anywhere
+//! else what is spelled the same may as well be of anything.
 
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
@@ -17,13 +21,16 @@ use futures::future::try_join_all;
 use crate::error::LspError;
 use crate::infra::ast::{
     Form, Holder, PythonModule, QualifiedName, Through, WrittenName, holder_of, identifier_at,
-    may_qualify, module_name, parameter_of, qualified_at, qualified_names,
+    imported_at, imports_by_path, may_qualify, module_export, module_name, names_of_module,
+    parameter_of, qualified_at, qualified_names, taken_at, takes_any_keyword,
+    words_of_module_imports, words_of_python_imports,
 };
 use crate::infra::file_filter::FileFilter;
 use crate::infra::lsp::LspClient;
 use crate::infra::lsp::protocol::LspLocation;
 use crate::models::lsp::uri_to_path;
-use crate::models::symbol::{Language, Location};
+use crate::models::symbol::{Language, Location, Symbol};
+use crate::services::symbols::SymbolExtractor;
 
 use super::attributes::{member_above, member_of};
 use super::beyond::{Beside, Declared, written_at};
@@ -34,11 +41,14 @@ use super::projects::{
     CONCURRENT_QUESTIONS, DEFINITION, TYPE_DEFINITION, definitions, files_matching, named_by_server,
 };
 
+/// Where typeshed declares the builtins and what they inherit.
+const BUILTINS: [&str; 2] = ["stdlib/builtins.pyi", "stdlib/typing.pyi"];
+
 /// What the name asked about is reached through.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Owner {
     Module,
-    /// A class, and an instance of it.
+    /// A class and an instance of it, or any other object.
     Class,
     /// A function, whose parameter it is.
     Function,
@@ -60,16 +70,16 @@ pub(super) async fn uses_by_qualifier(
     known: &[LspLocation],
 ) -> Result<Beside, LspError> {
     let mut beside = Beside::default();
-    if declared.language() != Language::Python {
-        return Ok(beside);
-    }
     let at = &declared.at;
     let content = tokio::fs::read_to_string(&at.file).await?;
-    let (owner, by) = match holder_of(&content, at.line, at.column) {
-        Some(Holder::Module) => (Owner::Module, module_name(&at.file)),
-        Some(Holder::Callable(function)) => (Owner::Function, function.name),
-        Some(Holder::Class(class)) => (Owner::Class, class.name),
-        Some(Holder::Body) | None => return Ok(beside),
+    let source = ProjectSource::of(client.root());
+    let (owner, by) = match holder_of(&content, declared.language(), (at.line, at.column)) {
+        Some(Holder::Module) => (Owner::Module, Some(module_name(&at.file))),
+        Some(Holder::Callable(function)) => (Owner::Function, Some(function.name)),
+        Some(Holder::Class(class)) => (Owner::Class, Some(class.name)),
+        // What a library declares, as an array's `map`, is spelled everywhere.
+        Some(Holder::Object) if source.holds(&at.file) => (Owner::Class, None),
+        Some(Holder::Object | Holder::Body) | None => return Ok(beside),
     };
     let files = Files::of(client, declared, owner, known).await?;
     let encoding = client.position_encoding().await;
@@ -82,7 +92,7 @@ pub(super) async fn uses_by_qualifier(
         client,
         declared,
         owner,
-        by: &by,
+        by: by.as_deref(),
         known: &known,
     };
     for asked in files.may_use.chunks(CONCURRENT_QUESTIONS) {
@@ -114,20 +124,30 @@ impl Files {
         known: &[LspLocation],
     ) -> Result<Self, LspError> {
         let name = declared.name.clone();
-        let reaches = move |text: &str| may_qualify(text, &name);
+        let language = declared.language();
+        let reaches = move |text: &str| may_qualify(text, language, &name);
         let modules: BTreeSet<&PathBuf> = declared.places().map(|at| &at.file).collect();
         let mut related: HashSet<PathBuf> = known.iter().map(|at| uri_to_path(&at.uri)).collect();
         related.extend(modules.iter().map(|file| file.to_path_buf()));
         for module in modules {
-            let content = tokio::fs::read_to_string(module).await?;
-            let mut given = BTreeSet::from([module_name(module)]);
+            let mut given: BTreeSet<String> = match language {
+                Language::Python => [module_name(module)].into(),
+                _ => names_of_module(module).into_iter().collect(),
+            };
             match owner {
                 // A package may give what a module in it declares.
                 Owner::Module => given.extend(packages_of(client.root(), module)),
                 Owner::Class | Owner::Function => {
-                    let module = PythonModule::read(&content);
-                    let declared = module.iter().flat_map(PythonModule::declared);
-                    given.extend(declared.map(str::to_string));
+                    let content = tokio::fs::read_to_string(module).await?;
+                    let declared = SymbolExtractor::shared().extract(module, &content, language);
+                    let is_given = |symbol: &Symbol| {
+                        let at = (symbol.location.line, symbol.location.column);
+                        symbol.container.is_none()
+                            && (language == Language::Python
+                                || module_export(&content, language, [at]).is_exported)
+                    };
+                    let global = declared.into_iter().filter(is_given);
+                    given.extend(global.map(|global| global.name));
                 }
             }
             let mut importing = client.importing(&given).await;
@@ -172,7 +192,8 @@ fn packages_of(root: &Path, module: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether an import of `file` names one of `names` that leads into `module`.
+/// Whether `file` imports one of `names` that leads into `module`, or takes it after a
+/// dot from what it imports.
 async fn imports(
     client: &LspClient,
     file: &Path,
@@ -182,8 +203,24 @@ async fn imports(
     let Ok(content) = tokio::fs::read_to_string(file).await else {
         return Ok(false);
     };
-    let places = PythonModule::read(&content).map(|module| module.imported(names));
-    for at in places.unwrap_or_default() {
+    let language = Language::from_path(file);
+    let (words, mut places) = match language {
+        Language::Python => {
+            let module = PythonModule::read(&content);
+            let places = module.map(|module| module.imported(names));
+            (
+                words_of_python_imports(&content),
+                places.unwrap_or_default(),
+            )
+        }
+        _ if imports_by_path(file, &content, module) => return Ok(true),
+        _ => {
+            let places = imported_at(file, &content, names);
+            (words_of_module_imports(file, &content), places)
+        }
+    };
+    places.extend(taken_at(&content, language, names, &words));
+    for at in places {
         let named = named_by_server(client, DEFINITION, file, &content, at).await?;
         if named.iter().any(|to| to.file == module) {
             return Ok(true);
@@ -209,8 +246,8 @@ struct Question<'a> {
     client: &'a LspClient,
     declared: &'a Declared,
     owner: Owner,
-    /// The name of what it is to be reached through.
-    by: &'a str,
+    /// The name of what it is to be reached through, where that has one.
+    by: Option<&'a str>,
     known: &'a HashSet<(PathBuf, u32, u32)>,
 }
 
@@ -226,12 +263,17 @@ impl Question<'_> {
         let Ok(content) = tokio::fs::read_to_string(file).await else {
             return Ok(found);
         };
-        let mut names = qualified_names(&content, &self.declared.name);
+        let language = Language::from_path(file);
+        let mut names = qualified_names(&content, language, &self.declared.name);
         names.retain(|name| {
             let (line, column) = name.at;
             !self.known.contains(&(file.to_path_buf(), line, column))
         });
         for asked in names.chunks(CONCURRENT_QUESTIONS) {
+            // What nothing names can be no use that is found, and one is enough to tell.
+            if found.is_unknown && asked.iter().all(|name| name.through == Through::Unnamed) {
+                break;
+            }
             let reached = asked.iter().map(|name| self.reach(file, &content, name));
             for (name, reached) in asked.iter().zip(try_join_all(reached).await?) {
                 match reached {
@@ -268,13 +310,17 @@ impl Question<'_> {
         if led.iter().any(|to| self.declared.is_at(to)) {
             return Ok(Reached::Asked);
         }
-        let is_by_name = name.by.as_deref() == Some(self.by);
-        let may_be = match self.owner {
-            Owner::Class => name.form != Form::Keyword || is_by_name,
-            Owner::Module => name.form == Form::Attribute && is_by_name,
-            Owner::Function => name.form == Form::Keyword && is_by_name,
-        };
-        Ok(match led.is_empty() && may_be {
+        let is_by_name = self.by.is_some() && name.by.as_deref() == self.by;
+        let may_be = led.is_empty()
+            && match (self.owner, name.form) {
+                (Owner::Module, form) => form == Form::Attribute && is_by_name,
+                (owner, Form::Keyword) => {
+                    let makes_one = owner == Owner::Class || self.by == Some("__init__");
+                    is_by_name || makes_one && hands_on(client, file, content, name.through).await?
+                }
+                (owner, _) => owner == Owner::Class,
+            };
+        Ok(match may_be {
             true => Reached::Unknown,
             false => Reached::Other,
         })
@@ -337,6 +383,41 @@ async fn argument_of(
             .await?
             .map(|member| member.name)),
     }
+}
+
+/// Whether what is called `through` may hand a keyword it does not name to a class it
+/// makes an instance of: it takes any, or is not known. Of the builtins `dict`, its
+/// `update` and `str.format` take any, and hand them to none.
+async fn hands_on(
+    client: &LspClient,
+    file: &Path,
+    content: &str,
+    through: Through,
+) -> Result<bool, LspError> {
+    let Through::Class(called) = through else {
+        return Ok(true);
+    };
+    let called = Box::pin(definitions(client, file, content, called)).await?;
+    let is_builtin =
+        |at: &&Location| (BUILTINS.iter()).any(|declaring| at.file.ends_with(declaring));
+    for at in called.iter().filter(|at| !is_builtin(at)) {
+        let takes_any = |at: Location| async move {
+            let content = tokio::fs::read_to_string(&at.file).await?;
+            Ok::<_, LspError>(takes_any_keyword(&content, (at.line, at.column)))
+        };
+        if takes_any(at.clone()).await? == Some(true) {
+            return Ok(true);
+        }
+        for constructor in ["__init__", "__new__"] {
+            // One may be another function by a name of its own.
+            if let Some(constructor) = member_of(client, at.clone(), constructor).await?
+                && takes_any(constructor.name).await? != Some(false)
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(called.is_empty())
 }
 
 /// The global `name` of the module at `module`, which the server gives by the first

@@ -82,6 +82,6 @@ later.total([1]); // =total
 (await import("./core.ts")).total([1]); // =total
 import("./core.ts").then(({ total: t }) => t([1])); // =total
 declare const any: any;
-if (globalThis.toString === undefined) any.cost(); // ?cost
+if (globalThis.toString === undefined) any.cost(); // ~cost
 export { total as last }; // =total
 export { c, k, kind };

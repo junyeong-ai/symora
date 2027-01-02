@@ -1,13 +1,14 @@
 //! What an answer about a symbol's uses does not cover, as its hints say it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use crate::cli::analysis::Anchor;
 use crate::cli::response::LocationOutput;
-use crate::cli::response::disclosure::name_some;
+use crate::cli::response::disclosure::name_to_look_at;
 use crate::cli::utils::shell_arg;
 use crate::models::lsp::{LeftOut, LeftOutCause};
+use crate::models::symbol::Language;
 use crate::services::lsp::helpers::ProjectSource;
 
 /// A hint for each cause that keeps files out of an answer. An answer about
@@ -17,24 +18,38 @@ pub fn left_out_hints<'a>(
     root: &Path,
 ) -> Vec<String> {
     let mut hints = Vec::new();
-    let mut unread: BTreeSet<&PathBuf> = BTreeSet::new();
+    let mut unread: BTreeMap<&str, BTreeSet<&PathBuf>> = BTreeMap::new();
     let mut beyond: BTreeSet<&PathBuf> = BTreeSet::new();
     for part in left_out {
         match part.cause {
-            LeftOutCause::Unread => unread.extend(&part.files),
+            LeftOutCause::Unread => {
+                for file in &part.files {
+                    unread.entry(unread_place(file)).or_default().insert(file);
+                }
+            }
             LeftOutCause::NotSource => beyond.extend(&part.files),
             _ => hints.push(hint_of(&part.cause, &part.files, root)),
         }
     }
-    for (cause, files) in [
-        (LeftOutCause::Unread, unread),
-        (LeftOutCause::NotSource, beyond),
-    ] {
-        if !files.is_empty() {
-            hints.push(hint_of(&cause, files, root));
-        }
+    let unread = unread.into_values();
+    hints.extend(unread.map(|files| hint_of(&LeftOutCause::Unread, files, root)));
+    if !beyond.is_empty() {
+        hints.push(hint_of(&LeftOutCause::NotSource, beyond, root));
     }
     hints
+}
+
+/// Where the server of `file`'s language may name nothing.
+fn unread_place(file: &Path) -> &'static str {
+    match Language::from_path(file) {
+        Language::Python => {
+            "in code it takes not to run, on a value whose type it does not say or as a keyword \
+             that a call hands on"
+        }
+        Language::TypeScript | Language::JavaScript => "on a value whose type it does not say",
+        Language::Go => "in code it takes not to be built",
+        _ => "in a macro's body or in code it takes not to be built",
+    }
 }
 
 /// The part of what an answer leaves out that no marker beside its count says:
@@ -64,6 +79,8 @@ fn hint_of<'a>(
     files: impl IntoIterator<Item = &'a PathBuf>,
     root: &Path,
 ) -> String {
+    let files: Vec<&PathBuf> = files.into_iter().collect();
+    let place = files.first().map_or("", |file| unread_place(file));
     let files: Vec<String> = files
         .into_iter()
         .map(|file| {
@@ -73,7 +90,7 @@ fn hint_of<'a>(
                 .to_string()
         })
         .collect();
-    let (count, named) = (files.len(), name_some(&files));
+    let (count, named) = (files.len(), name_to_look_at(&files));
     match cause {
         LeftOutCause::NotGiven => format!(
             "{count} file(s) spell the name and were not given to the language server, so their \
@@ -101,9 +118,8 @@ fn hint_of<'a>(
             )
         }
         LeftOutCause::Unread => format!(
-            "{count} file(s) spell the name where the language server names nothing, in a macro's \
-             body, in code it takes not to be built or run, or on a value whose type it does not \
-             say, so uses there are not counted: {named}. Search the name in them with `rg`"
+            "{count} file(s) spell the name where the language server names nothing, {place}, so \
+             uses there are not counted: {named}. Search the name in them with `rg`"
         ),
         LeftOutCause::NotSource => format!(
             "{count} file(s) that are not the project's source, left out by its ignore rules or \

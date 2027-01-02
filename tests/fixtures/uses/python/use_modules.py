@@ -19,6 +19,9 @@ again([1])  # @total
 importlib.import_module("pkg.core").total([1])  # =total
 getattr(pc, "total")([1])  # =total
 kinds = {"total": 1}  # ?total
+prices = dict(price=1)  # -price
+prices.update(price=2)  # -price
+"{price}".format(price=3)  # -price
 
 
 def local():

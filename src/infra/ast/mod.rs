@@ -22,12 +22,16 @@ pub use grammar::grammar;
 pub use import_aliases::import_aliases;
 pub use line_starts::LineStarts;
 pub use module_exports::{module_export, name_given_to};
-pub use module_imports::{ModuleImport, imports_name, module_imports, names_in};
+pub use module_imports::{
+    ModuleImport, imported_at, imports_by_path, imports_name, module_imports, names_in,
+    names_of_module, words_of_module_imports,
+};
 pub use names::can_hold_name;
-pub use python_exports::{PythonModule, module_name, words_of_imports};
+pub use python_exports::{PythonModule, module_name, words_of_python_imports};
 pub use qualified_names::{
     Form, Holder, QualifiedName, Through, holder_of, keywords_read_past, may_qualify,
-    parameter_in_overloads, parameter_of, qualified_at, qualified_names,
+    parameter_in_overloads, parameter_of, qualified_at, qualified_names, taken_at, taken_of,
+    takes_any_keyword,
 };
 pub use supertypes::{
     NamedSupertypes, PythonProtocol, WrittenName, final_generic_classes, is_brought_in_at,
@@ -46,7 +50,7 @@ pub fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> 
     let start = LineStarts::new(content).byte(line, column)?;
     let rest = &content[start..];
     let end = rest
-        .find(|character| !is_identifier_char(character))
+        .find(|character: char| !is_identifier_char(character) && character != '$')
         .unwrap_or(rest.len());
     (end > 0).then(|| &rest[..end])
 }

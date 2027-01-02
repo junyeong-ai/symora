@@ -1,4 +1,5 @@
-//! The files where a server may read past a use, and what each Python one imports.
+//! The files where a server may read past a use, and what each Python, TypeScript and
+//! JavaScript one imports.
 //!
 //! Both are the same whatever symbol is asked about. So they are found once and kept
 //! until a source changes: a command that asks about many symbols would otherwise
@@ -9,9 +10,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::LspClient;
+use super::tsc_projects::source_extensions;
 use crate::infra::ast::{
-    WrittenName, final_generic_classes, keywords_read_past, may_leave_names_unread,
-    words_of_imports,
+    WrittenName, final_generic_classes, keywords_read_past, may_leave_names_unread, taken_of,
+    words_of_module_imports, words_of_python_imports,
 };
 use crate::infra::file_filter::{FileFilter, has_extension};
 use crate::infra::go_builds::is_constrained;
@@ -30,7 +32,7 @@ struct Found {
     at: u64,
     spots: Vec<BlindSpot>,
     final_generic_classes: Vec<Location>,
-    /// The files whose imports hold each word.
+    /// The files that hold each word in an import, or after a dot of what one gives.
     importing: HashMap<String, Vec<PathBuf>>,
 }
 
@@ -48,7 +50,7 @@ enum Names {
 impl BlindSpots {
     pub(super) fn note(&self, changes: &[FileChange], language: Language) {
         let concerns = |change: &FileChange| {
-            change.kind != PathKind::File || has_extension(&change.path, language.extensions())
+            change.kind != PathKind::File || has_extension(&change.path, &extensions_of(language))
         };
         if changes.iter().any(concerns) {
             self.changes.fetch_add(1, Ordering::AcqRel);
@@ -79,7 +81,8 @@ impl LspClient {
             .await
     }
 
-    /// The Python files that may import one of `names`, as a module or from one.
+    /// The files that may import one of `names`, as a module or from one, or take it
+    /// after a dot from what they import.
     pub async fn importing(&self, names: &BTreeSet<String>) -> Vec<PathBuf> {
         let of_names = |found: &Found| {
             let files = names.iter().filter_map(|name| found.importing.get(name));
@@ -107,9 +110,17 @@ impl LspClient {
     }
 }
 
+/// The extensions of the files a server of `language` reads.
+fn extensions_of(language: Language) -> Vec<&'static str> {
+    match language {
+        Language::TypeScript | Language::JavaScript => source_extensions(),
+        _ => language.extensions().to_vec(),
+    }
+}
+
 fn find(root: &Path, language: Language, at: u64) -> Found {
     let sources = FileFilter::new(root)
-        .discover_files(language.extensions())
+        .discover_files(&extensions_of(language))
         .files;
     let shares = crate::infra::in_shares(&sources, |share| {
         let mut found = Found {
@@ -127,14 +138,20 @@ fn find(root: &Path, language: Language, at: u64) -> Found {
                 file: file.clone(),
                 names,
             }));
+            let words = match language {
+                Language::Python => words_of_python_imports(&text),
+                Language::TypeScript | Language::JavaScript => words_of_module_imports(file, &text),
+                _ => BTreeSet::new(),
+            };
+            let taken = taken_of(&text, &words);
+            for word in words.into_iter().chain(taken) {
+                found.importing.entry(word).or_default().push(file.clone());
+            }
             if language == Language::Python {
                 let classes = final_generic_classes(&text).into_iter();
                 let place =
                     |class: WrittenName| Location::point(file.clone(), class.line, class.column);
                 found.final_generic_classes.extend(classes.map(place));
-                for word in words_of_imports(&text) {
-                    found.importing.entry(word).or_default().push(file.clone());
-                }
             }
         }
         found

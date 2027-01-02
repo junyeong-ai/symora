@@ -89,18 +89,6 @@ impl<'a> PythonModule<'a> {
         places.into_iter().min()
     }
 
-    /// The globals the module declares and takes from no other.
-    pub fn declared(&self) -> BTreeSet<&'a str> {
-        let mut names = BTreeSet::new();
-        self.each_identifier(|node| {
-            let statement = binding_global(node);
-            if statement.is_some_and(|statement| !statement.kind().contains("import")) {
-                names.insert(&self.content[node.byte_range()]);
-            }
-        });
-        names
-    }
-
     /// Where an import, at any depth, names one of `names`: what it takes, or a
     /// module by its last word.
     pub fn imported(&self, names: &BTreeSet<String>) -> Vec<(u32, u32)> {
@@ -264,7 +252,7 @@ impl<'a> PythonModule<'a> {
 /// Every word of the imports of `content`, told without parsing it: those of a line
 /// that opens with `import` or `from`, and to the end of a bracket it opens or a
 /// backslash goes on from.
-pub fn words_of_imports(content: &str) -> BTreeSet<String> {
+pub fn words_of_python_imports(content: &str) -> BTreeSet<String> {
     let mut words = BTreeSet::new();
     let (mut goes_on, mut is_bracketed) = (false, false);
     for line in content.lines() {
@@ -485,21 +473,19 @@ class A:
         for name in ["path", "core", "pkg", "total", "local", "price"] {
             assert!(!module.binds(name), "{name}");
         }
-        let declared: Vec<&str> = module.declared().into_iter().collect();
-        assert_eq!(declared, ["A", "Alias", "LIMIT", "rest", "run"]);
         for (_, line) in content
             .lines()
             .enumerate()
             .filter(|(_, line)| line.contains("import"))
         {
-            let words = words_of_imports(line);
+            let words = words_of_python_imports(line);
             assert!(
                 line.split([' ', ',', '.'])
                     .all(|word| word.is_empty() || words.contains(word))
             );
         }
         let split = "from a import (b,  # c\n  d\n)\ne = 1\nimport \\\n  f\nimportant = g\n";
-        let words = words_of_imports(split);
+        let words = words_of_python_imports(split);
         for word in ["a", "b", "d", "f"] {
             assert!(words.contains(word), "{word}");
         }

@@ -57,7 +57,12 @@ impl Declared {
     ) -> Result<Option<Self>, LspError> {
         let is_checked = matches!(
             Language::from_path(file),
-            Language::Python | Language::Rust | Language::Go | Language::Cpp
+            Language::Python
+                | Language::TypeScript
+                | Language::JavaScript
+                | Language::Rust
+                | Language::Go
+                | Language::Cpp
         );
         if !is_checked {
             return Ok(None);

@@ -79,6 +79,13 @@ def untyped(thing):
     return thing.cost()  # ~cost
 
 
+def made(**given):
+    return Item(**given)  # =Item
+
+
+made(price=3)  # ~price
+
+
 def maybe(thing: Item | None):  # =Item
     return thing.cost() if thing else 0  # =cost
 

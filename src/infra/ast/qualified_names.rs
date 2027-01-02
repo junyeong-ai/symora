@@ -1,7 +1,8 @@
-//! The places where Python code reaches a name through something else: after a
-//! dot, as a keyword, or in the string that `getattr` is given with an object.
+//! The places where code reaches a name through something else: in Python after a dot,
+//! as a keyword, or in the string that `getattr` is given with an object, and in
+//! TypeScript and JavaScript after a dot or as a key of a pattern.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use tree_sitter::Node;
 
@@ -18,24 +19,33 @@ const COPIES_WITH_CHANGES: [&str; 2] = ["replace", "evolve"];
 /// builtins, `setattr` of `pytest`'s `monkeypatch` and `object` of `mock.patch`.
 const TAKES_AN_ATTRIBUTE: [&str; 5] = ["getattr", "hasattr", "setattr", "delattr", "object"];
 
-/// What holds a Python declaration, and so what it is reached through.
+/// What holds a declaration, and so what it is reached through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Holder {
     Module,
     Class(WrittenName),
+    /// An object of TypeScript or JavaScript, whatever declares it.
+    Object,
     /// The function whose parameter it is, which a call names as a keyword.
     Callable(WrittenName),
     /// A function whose local variable it is, which nothing reaches from elsewhere.
     Body,
 }
 
-/// What holds the name declared at a position. An attribute assigned through
-/// `self` is its class's.
-pub fn holder_of(content: &str, line: u32, column: u32) -> Option<Holder> {
-    let tree = parse(content, Language::Python)?;
+/// What holds the name declared at a position. In Python an attribute assigned through
+/// `self` is its class's; in TypeScript and JavaScript only what an object holds has one.
+pub fn holder_of(content: &str, language: Language, (line, column): (u32, u32)) -> Option<Holder> {
+    let tree = parse(content, language)?;
     let at = LineStarts::new(content).byte(line, column)?;
     let root = tree.root_node();
     let name = root.named_descendant_for_byte_range(at, at + 1)?;
+    match language {
+        Language::Python => {}
+        Language::TypeScript | Language::JavaScript => {
+            return is_member(name).then_some(Holder::Object);
+        }
+        _ => return None,
+    }
     let is_attribute = (name.parent()).is_some_and(|parent| parent.kind() == "attribute");
     for node in std::iter::successors(name.parent(), Node::parent) {
         let holds = |part| {
@@ -71,6 +81,27 @@ pub fn parameter_of(content: &str, (line, column): (u32, u32), name: &str) -> Op
         .into_iter()
         .find(|parameter| &content[parameter.byte_range()] == name)
         .map(|parameter| WrittenName::of(content, parameter))
+}
+
+/// Whether the function whose name stands at a position takes any keyword, as one with
+/// a `**rest` does; `None` where no function is declared.
+pub fn takes_any_keyword(content: &str, (line, column): (u32, u32)) -> Option<bool> {
+    let tree = parse(content, Language::Python)?;
+    let at = LineStarts::new(content).byte(line, column)?;
+    let function = (tree.root_node())
+        .named_descendant_for_byte_range(at, at + 1)?
+        .parent()
+        .filter(|function| function.kind() == "function_definition")?;
+    let parameters = function.child_by_field_name("parameters")?;
+    let mut cursor = parameters.walk();
+    let mut named = parameters.named_children(&mut cursor);
+    Some(named.any(|parameter| {
+        let name = match parameter.kind() {
+            "typed_parameter" => parameter.named_child(0),
+            _ => Some(parameter),
+        };
+        name.is_some_and(|name| name.kind() == "dictionary_splat_pattern")
+    }))
 }
 
 /// Where the other declarations of an `@overload`ed function name the parameter declared
@@ -195,19 +226,21 @@ pub fn qualified_at(content: &str, (line, column): (u32, u32)) -> Option<Qualifi
 }
 
 /// Every place where `content` reaches `name` through something else, in order.
-pub fn qualified_names(content: &str, name: &str) -> Vec<QualifiedName> {
-    if !may_qualify(content, name) {
+pub fn qualified_names(content: &str, language: Language, name: &str) -> Vec<QualifiedName> {
+    if !may_qualify(content, language, name) {
         return Vec::new();
     }
-    let Some(tree) = parse(content, Language::Python) else {
+    let Some(tree) = parse(content, language) else {
         return Vec::new();
     };
     let mut found = Vec::new();
     let mut pending = vec![tree.root_node()];
     while let Some(node) = pending.pop() {
-        let is_name = matches!(node.kind(), "identifier" | "string_content");
-        if is_name && &content[node.byte_range()] == name {
-            found.extend(qualified(content, node));
+        if &content[node.byte_range()] == name {
+            found.extend(match language {
+                Language::Python => qualified(content, node),
+                _ => member_taken(content, node),
+            });
         }
         let mut cursor = node.walk();
         pending.extend(node.named_children(&mut cursor));
@@ -216,7 +249,101 @@ pub fn qualified_names(content: &str, name: &str) -> Vec<QualifiedName> {
     found
 }
 
+/// Where `content` takes one of `names`, after a dot, of what one of `imported` is or of
+/// what it takes of that: each path to it once.
+pub fn taken_at(
+    content: &str,
+    language: Language,
+    names: &BTreeSet<String>,
+    imported: &BTreeSet<String>,
+) -> Vec<(u32, u32)> {
+    fn parts(node: Node) -> Option<(Node, Node)> {
+        let (object, name) = match node.kind() {
+            "attribute" => ("object", "attribute"),
+            "member_expression" => ("object", "property"),
+            "nested_type_identifier" => ("module", "name"),
+            _ => return None,
+        };
+        (node.child_by_field_name(object)).zip(node.child_by_field_name(name))
+    }
+    let Some(tree) = parse(content, language) else {
+        return Vec::new();
+    };
+    let mut found = BTreeMap::new();
+    let mut pending = vec![tree.root_node()];
+    while let Some(node) = pending.pop() {
+        if let Some((object, name)) = parts(node)
+            && names.contains(&content[name.byte_range()])
+        {
+            let objects =
+                std::iter::successors(Some(object), |node| parts(*node).map(|(of, _)| of));
+            if (objects.last()).is_some_and(|root| imported.contains(&content[root.byte_range()])) {
+                let at = scalar_start(content, name);
+                let first = found.entry(&content[node.byte_range()]).or_insert(at);
+                *first = at.min(*first);
+            }
+        }
+        let mut cursor = node.walk();
+        pending.extend(node.named_children(&mut cursor));
+    }
+    found.into_values().collect()
+}
+
+/// Every name that [`taken_at`] may find, told without parsing `content`.
+pub fn taken_of(content: &str, imported: &BTreeSet<String>) -> BTreeSet<String> {
+    let mut taken = BTreeSet::new();
+    let mut last = 0..0;
+    for (dot, _) in content.match_indices('.') {
+        let before = content[..dot].trim_end_matches(is_identifier_char).len();
+        let goes_on = before < dot && last == (before..dot);
+        if goes_on || imported.contains(&content[before..dot]) {
+            let after = &content[dot + 1..];
+            let length = after
+                .find(|c| !is_identifier_char(c))
+                .unwrap_or(after.len());
+            last = dot + 1..dot + 1 + length;
+            taken.insert(content[last.clone()].to_string());
+        }
+    }
+    taken
+}
+
+/// `name` where TypeScript or JavaScript takes it of an object. What that is of is not
+/// told where the server names nothing at it: it has no type.
+fn member_taken(content: &str, name: Node) -> Option<QualifiedName> {
+    let is_taken = match name.kind() {
+        "shorthand_property_identifier_pattern" => true,
+        "property_identifier" => {
+            matches!(name.parent()?.kind(), "member_expression" | "pair_pattern")
+        }
+        _ => false,
+    };
+    is_taken.then(|| QualifiedName {
+        at: scalar_start(content, name),
+        form: Form::Attribute,
+        through: Through::Unnamed,
+        by: None,
+    })
+}
+
+/// Whether `name` is declared as a member of an object, as a parameter that a
+/// constructor makes one is.
+fn is_member(name: Node) -> bool {
+    let makes_a_member = |parameter: Node| {
+        let mut cursor = parameter.walk();
+        let mut children = parameter.children(&mut cursor);
+        matches!(
+            parameter.kind(),
+            "required_parameter" | "optional_parameter"
+        ) && children.any(|child| matches!(child.kind(), "accessibility_modifier" | "readonly"))
+    };
+    name.kind() == "property_identifier" || name.parent().is_some_and(makes_a_member)
+}
+
 fn qualified(content: &str, name: Node) -> Option<QualifiedName> {
+    if !matches!(name.kind(), "identifier" | "string_content") {
+        return None;
+    }
     let parent = name.parent()?;
     let is_field = |field| parent.child_by_field_name(field) == Some(name);
     let called = |callee: Option<Node>| match callee {
@@ -376,15 +503,22 @@ fn last_child(name: Node) -> Option<Node> {
 }
 
 /// Whether [`qualified_names`] may find `name` in `content`, told without parsing
-/// it: where a dot comes before it or a `=` after, or it is all of a string. Lines may
-/// end between the two, and a comment that ends one hides what it is, so next to one
-/// it may be either.
-pub fn may_qualify(content: &str, name: &str) -> bool {
+/// it: where it is a whole identifier, and in Python a dot comes before it or a `=`
+/// after, or it is all of a string. Lines may end between the two, and a comment that
+/// ends one hides what it is, so next to one it may be either.
+pub fn may_qualify(content: &str, language: Language, name: &str) -> bool {
     let is_space = |c: char| c.is_whitespace() || c == '\\';
     content.match_indices(name).any(|(at, _)| {
-        let line = content[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        let before = content[..at].trim_end_matches(is_space);
-        let after = content[at + name.len()..].trim_start_matches(is_space);
+        let (before, after) = (&content[..at], &content[at + name.len()..]);
+        if before.ends_with(is_identifier_char) || after.starts_with(is_identifier_char) {
+            return false;
+        }
+        if language != Language::Python {
+            return true;
+        }
+        let line = before.rfind('\n').map_or(0, |newline| newline + 1);
+        let before = before.trim_end_matches(is_space);
+        let after = after.trim_start_matches(is_space);
         let is_after_comment = before.len() < line
             && (before.rsplit('\n').next()).is_some_and(|above| above.contains('#'));
         let is_string = before.ends_with(['"', '\'']) && after.starts_with(['"', '\'']);
@@ -483,12 +617,12 @@ def total(first):
 
     #[test]
     fn a_declaration_is_held_by_its_class_module_or_function() {
-        let held = |line, column| match holder_of(SOURCE, line, column) {
+        let held = |line, column| match holder_of(SOURCE, Language::Python, (line, column)) {
             Some(Holder::Class(class)) => class.name,
             Some(Holder::Module) => "module".into(),
             Some(Holder::Callable(function)) => format!("{}()", function.name),
             Some(Holder::Body) => "body".into(),
-            None => "none".into(),
+            held => format!("{held:?}"),
         };
         let declared = [
             (1, 1, "module"),
@@ -518,11 +652,15 @@ def total(first):
             assert_eq!(parameter_of(content, (1, 5), name).unwrap().column, column);
         }
         assert!(parameter_of(content, (1, 5), "int").is_none());
+        assert_eq!(takes_any_keyword(content, (1, 5)), Some(true));
+        let named = "def f(a, *, b=1, *c): ...\ng = f\n";
+        assert_eq!(takes_any_keyword(named, (1, 5)), Some(false));
+        assert_eq!(takes_any_keyword(named, (2, 1)), None);
     }
 
     /// What `price` is reached through on each line of `content` that reaches it.
     fn reached(content: &str) -> Vec<(u32, Form, Through, Option<String>)> {
-        let found = qualified_names(content, "price").into_iter();
+        let found = qualified_names(content, Language::Python, "price").into_iter();
         found
             .map(|found| {
                 assert_eq!(qualified_at(content, found.at).as_ref(), Some(&found));
@@ -613,6 +751,24 @@ def four(self): self.price
     }
 
     #[test]
+    fn what_is_taken_of_an_import_is_found_by_its_path() {
+        let content = "\
+shop.Item; shop.Item(1); shop.orders.Item
+a.shop.Item; shop().Item; other.Item; shop.item.Box
+";
+        let set = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        let (names, imported) = (set(&["Item"]), set(&["shop"]));
+        for language in [Language::Python, Language::TypeScript] {
+            let taken = taken_at(content, language, &names, &imported);
+            assert_eq!(taken, [(1, 6), (1, 38)], "{language:?}");
+        }
+        assert_eq!(
+            taken_of(content, &imported),
+            set(&["Box", "Item", "item", "orders"])
+        );
+    }
+
+    #[test]
     fn a_file_is_parsed_wherever_a_name_may_be_qualified() {
         for (source, place) in [
             ("print(x.price)\n", (1, 9)),
@@ -622,12 +778,31 @@ def four(self): self.price
             ("f(price\n  =1)\n", (1, 3)),
             ("getattr(x, \"price\")\n", (1, 13)),
         ] {
-            let found = qualified_names(source, "price");
+            let found = qualified_names(source, Language::Python, "price");
             let places: Vec<(u32, u32)> = found.iter().map(|found| found.at).collect();
             assert_eq!(places, [place], "{source}");
         }
         let content = "price()\nf(price, 1)\n# x\nf(price)\n";
-        assert!(!may_qualify(content, "price"));
+        assert!(!may_qualify(content, Language::Python, "price"));
+    }
+
+    #[test]
+    fn a_member_is_taken_of_an_object_after_a_dot_or_by_a_pattern() {
+        let content = "\
+o.price; o?.price(); o[\"price\"]; // o.price
+const { price, price: p, [price]: q } = o;
+function f({ price = 1 }) { price; }
+const made = { price, price: price };
+class A { price = 1; constructor(readonly price, cost) { this.price; } }
+<A price={1}>price</A>;
+";
+        let taken = qualified_names(content, Language::TypeScript, "price").into_iter();
+        let taken: Vec<(u32, u32)> = taken.map(|taken| taken.at).collect();
+        let expected = [(1, 3), (1, 13), (2, 9), (2, 16), (3, 14), (5, 63)];
+        assert_eq!(taken, expected);
+        let is_member = |at| holder_of(content, Language::TypeScript, at).is_some();
+        assert!(is_member((5, 11)) && is_member((5, 43)) && is_member((4, 23)));
+        assert!(!is_member((5, 50)) && !is_member((3, 10)));
     }
 
     #[test]

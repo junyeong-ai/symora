@@ -376,7 +376,7 @@ async fn whole_rename(
         return Ok((answer, Vec::new()));
     };
     // A name of its own that an import gives the symbol is renamed alone.
-    let family = match holder_of(&content, declared.line, declared.column) {
+    let family = match holder_of(&content, Language::Python, (declared.line, declared.column)) {
         _ if !renamed.edits(&declared) => Family::default(),
         Some(Holder::Callable(function)) => {
             let at = Location::point(declared.file.clone(), function.line, function.column);
