@@ -193,10 +193,9 @@ pub fn workspace_of(modules: &[&GoModule]) -> String {
         .filter(|version| !version.is_empty());
     let mut text = version.map_or(String::new(), |version| format!("go {version}\n"));
     for module in modules {
-        text.push_str(&format!(
-            "use {:?}\n",
-            module.directory.display().to_string()
-        ));
+        let directory = module.directory.display().to_string();
+        let directory = directory.replace('\\', "\\\\").replace('"', "\\\"");
+        text.push_str(&format!("use \"{directory}\"\n"));
     }
     text
 }
@@ -223,4 +222,24 @@ async fn read_module(go: GoCommand, manifest: PathBuf) -> Option<GoModule> {
 
 fn canonical(path: PathBuf) -> PathBuf {
     path.canonicalize().unwrap_or(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Go reads an escape of Rust's, as `\\u{301}`, in no string.
+    #[test]
+    fn a_workspace_names_a_directory_as_go_reads_it() {
+        let module = |directory: &str, version: &str| GoModule {
+            directory: directory.into(),
+            version: version.to_string(),
+            replaces: Vec::new(),
+        };
+        let (accented, quoted) = (module("/De\u{301}v/a b", "1.9"), module("/a\"\\", "1.22.1"));
+        assert_eq!(
+            workspace_of(&[&accented, &quoted]),
+            "go 1.22.1\nuse \"/De\u{301}v/a b\"\nuse \"/a\\\"\\\\\"\n"
+        );
+    }
 }

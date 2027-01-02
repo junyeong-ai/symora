@@ -70,12 +70,22 @@ fn words_of_rust_paths(content: &str) -> BTreeSet<String> {
     for (at, keyword) in content.match_indices("use ") {
         let named = &content[at + keyword.len()..];
         let named = &named[..named.find(';').unwrap_or(named.len())];
-        if named.contains('*') {
-            let path = named.trim_start().trim_start_matches("::");
+        for path in paths_of(named.trim()).filter(|path| path.contains('*')) {
+            let path = path.trim_start().trim_start_matches("::");
             words.extend(path.split(|c| !is_identifier_char(c)).next().map(star_of));
         }
     }
     words
+}
+
+/// The paths that a `use` of Rust names: those in the braces it is whole of, or one.
+fn paths_of(named: &str) -> impl Iterator<Item = &str> {
+    let group = named.strip_prefix('{').and_then(|it| it.strip_suffix('}'));
+    let mut depth = 0;
+    group.unwrap_or(named).split(move |c| {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        c == ',' && depth == 0
+    })
 }
 
 #[cfg(test)]
@@ -102,6 +112,12 @@ mod tests {
             "import { pay } from \"@acme/prices\";\nimport * as shop from \"shop\";\nshop.charge(own);\n",
             &["prices", "pay", "charge"],
             &["own"],
+        );
+        words(
+            "a.rs",
+            "use {prices::{pay, *}, std::fmt};\nuse ::shop::*;\nuse {own::a, b};\n",
+            &["prices.*", "shop.*", "pay"],
+            &["std.*", "own.*", ".*"],
         );
         words(
             "a.go",

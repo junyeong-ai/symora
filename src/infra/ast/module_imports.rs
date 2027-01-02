@@ -84,9 +84,10 @@ fn import_at(string: Node, specifier: &str, content: &str) -> ModuleImport {
 
 /// The words that imports name the module at `file` by ([`word_of`]).
 pub fn names_of_module(file: &Path) -> Vec<String> {
-    let path = file.with_extension("");
+    let path = file.to_string_lossy();
+    let path = Path::new(without_extension(&path));
     let directory = path.parent().filter(|_| path.ends_with(INDEX));
-    let paths = [Some(path.as_path()), directory].into_iter().flatten();
+    let paths = [Some(path), directory].into_iter().flatten();
     let words = |path: &Path| {
         let last = path.file_name().unwrap_or_default().to_string_lossy();
         [path.to_string_lossy().into_owned(), last.into_owned()]
@@ -114,7 +115,8 @@ fn word_of(file: &Path, specifier: &str) -> String {
     module.to_string_lossy().into_owned()
 }
 
-/// `specifier` without the extension of a source file, where it has one.
+/// `specifier` without the extension of a source file, or of one that declares what
+/// another holds, where it has one.
 fn without_extension(specifier: &str) -> &str {
     let is_source = |extension: &str| {
         [Language::TypeScript, Language::JavaScript]
@@ -122,7 +124,7 @@ fn without_extension(specifier: &str) -> &str {
             .any(|language| language.extensions().contains(&extension))
     };
     match specifier.rsplit_once('.') {
-        Some((name, extension)) if is_source(extension) => name,
+        Some((name, extension)) if is_source(extension) => name.strip_suffix(".d").unwrap_or(name),
         _ => specifier,
     }
 }
@@ -353,6 +355,14 @@ mod tests {
             "/src/lib/a.test",
         ];
         assert_eq!(paths_imported(file, content), paths.map(PathBuf::from));
+        for (module, named) in [
+            ("/src/lib/shape.ts", ["/src/lib/shape", "shape"]),
+            ("/src/types/theme.d.ts", ["/src/types/theme", "theme"]),
+        ] {
+            assert_eq!(names_of_module(Path::new(module)), named);
+        }
+        let index = names_of_module(Path::new("/src/types/index.d.mts"));
+        assert!(index.contains(&"/src/types".to_string()), "{index:?}");
     }
 
     #[test]
