@@ -29,12 +29,12 @@ impl Traces {
         let place = (at.line, at.column);
         let name = identifier_at(content, place)?.to_string();
         let symbols = SymbolExtractor::shared().extract(&at.file, content, language);
-        let is_exported = |place| module_export(content, language, [place]).is_exported;
+        let export = |place| module_export(content, language, [place]);
         let is_global = |symbol: &&Symbol| {
             symbol.container.is_none()
                 && match language {
                     Language::TypeScript | Language::JavaScript => {
-                        is_exported((symbol.location.line, symbol.location.column))
+                        export((symbol.location.line, symbol.location.column)).is_exported
                     }
                     _ => true,
                 }
@@ -80,8 +80,17 @@ impl Traces {
             // Syntax calls it, as `+` does `__add__`, and names it nowhere.
             (_, Some(Holder::Class(_))) if name.starts_with("__") => return None,
             (_, Some(Holder::Class(_) | Holder::Object)) => false,
-            (_, None) if is_exported(place) => true,
-            (_, None) => return None,
+            (_, None) => {
+                let export = export(place);
+                if !export.is_exported {
+                    return None;
+                }
+                // Whoever imports it by `default` calls it what they like.
+                if export.is_nameless {
+                    spelled.clear();
+                }
+                true
+            }
         };
         match is_alone {
             true => _ = imported.insert(name),

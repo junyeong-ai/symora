@@ -2282,12 +2282,12 @@ fn uses_outside_the_directory_of_a_command_are_told() {
         (
             "lib/index.ts",
             "export function pay() {}\nexport class Box {\n  weigh() {}\n}\n\
-             export function lonely() {}\n",
+             export function lonely() {}\nexport default function settle() {}\n",
         ),
         ("app/tsconfig.json", config),
         (
             "app/main.ts",
-            "import { Box, pay } from \"@acme/lib\";\npay();\nnew Box().weigh();\n",
+            "import paid, { Box, pay } from \"@acme/lib\";\npay();\nnew Box().weigh();\npaid();\n",
         ),
         (
             "app/own.ts",
@@ -2320,18 +2320,18 @@ fn uses_outside_the_directory_of_a_command_are_told() {
         (
             "py",
             "shop/pricing.py",
-            ["pay", "Box/weigh"],
+            &["pay", "Box/weigh"][..],
             "lonely",
             "scripts/run.py",
         ),
         (
             "lib",
             "index.ts",
-            ["pay", "Box/weigh"],
+            &["pay", "Box/weigh", "settle"],
             "lonely",
             "app/main.ts",
         ),
-        ("core", "a.go", ["Pay", "Weigh"], "Lonely", "cmd/main.go"),
+        ("core", "a.go", &["Pay", "Weigh"], "Lonely", "cmd/main.go"),
     ] {
         let session = Session::new(
             &format!("uses_outside_the_directory_{directory}"),
