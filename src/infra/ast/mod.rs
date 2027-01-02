@@ -49,6 +49,8 @@ pub use templates::{TemplateDeclaration, is_primary_template_at, template_declar
 pub use test_regions::{declares_module_for_tests, has_test_regions, test_regions};
 pub use unread_names::{may_leave_names_unread, unread_names};
 
+use crate::models::symbol::Language;
+
 pub fn is_identifier_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
@@ -62,8 +64,9 @@ pub fn identifier_at(content: &str, (line, column): (u32, u32)) -> Option<&str> 
 }
 
 /// The column where the identifier that a position is in begins: the position's own
-/// outside any.
-pub fn identifier_start(content: &str, (line, column): (u32, u32)) -> u32 {
+/// outside any. A `$` before it is part of the name in some languages, and in others, as
+/// Bash and the strings of Kotlin, what has its value taken.
+pub fn identifier_start(content: &str, language: Language, (line, column): (u32, u32)) -> u32 {
     let text = content.lines().nth(line as usize - 1).unwrap_or_default();
     let before: Vec<char> = text.chars().take(column as usize - 1).collect();
     let is_in_one = text
@@ -71,9 +74,31 @@ pub fn identifier_start(content: &str, (line, column): (u32, u32)) -> u32 {
         .nth(before.len())
         .is_some_and(|c| !ends_identifier(c));
     let within = before.iter().rev().take_while(|c| !ends_identifier(**c));
-    column - if is_in_one { within.count() as u32 } else { 0 }
+    let within = if is_in_one { within.count() } else { 0 };
+    let has_sigil = within > 0
+        && before[before.len() - within] == '$'
+        && !matches!(
+            language,
+            Language::JavaScript | Language::TypeScript | Language::Java | Language::PHP
+        );
+    column - within as u32 + u32::from(has_sigil)
 }
 
 fn ends_identifier(character: char) -> bool {
     !is_identifier_char(character) && character != '$'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sigil_begins_a_name_where_the_language_has_it_in_names() {
+        let content = "echo \"$name\" a$b";
+        let start = |language, column| identifier_start(content, language, (1, column));
+        assert_eq!(start(Language::Bash, 9), 8);
+        assert_eq!(start(Language::TypeScript, 9), 7);
+        assert_eq!((start(Language::Bash, 7), start(Language::Bash, 8)), (7, 8));
+        assert_eq!(start(Language::Java, 16), 14);
+    }
 }

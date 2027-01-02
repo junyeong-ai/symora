@@ -88,7 +88,8 @@ pub async fn execute(args: RenameArgs, app: &App) -> Result<()> {
     let loc = match loc.column_explicit {
         true => {
             let content = std::fs::read_to_string(&loc.file)?;
-            let column = identifier_start(&content, (loc.line, loc.column));
+            let language = Language::from_path(&loc.file);
+            let column = identifier_start(&content, language, (loc.line, loc.column));
             ParsedLocation { column, ..loc }
         }
         false => declared_on(app, loc).await?,
